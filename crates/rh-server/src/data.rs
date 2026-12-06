@@ -1698,7 +1698,7 @@ async fn serve_tcp_user(
     sock: TcpStream,
     peer: SocketAddr,
 ) {
-    let _ = sock.set_nodelay(true);
+    rh_transport::configure_user_tcp(&sock);
     if !rt.healthy.load(Ordering::Relaxed) {
         // G5 1/N 归因:健康摘除此前零留痕,计数+单条 debug
         state.metrics.count_session_failure("health_fast_fail");

@@ -22,7 +22,10 @@ pub mod quic;
 #[cfg(target_os = "linux")]
 pub mod splice;
 pub mod tcp;
-pub use tcp::{bind_tcp_listener_addr, bind_tcp_listener_host, DEFAULT_TCP_LISTEN_BACKLOG};
+pub use tcp::{
+    bind_tcp_listener_addr, bind_tcp_listener_host, configure_user_tcp, DEFAULT_TCP_LISTEN_BACKLOG,
+    USER_TCP_KEEPALIVE_INTERVAL, USER_TCP_KEEPALIVE_TIME,
+};
 pub mod tls;
 pub mod udp_batch;
 pub mod ws;

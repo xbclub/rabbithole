@@ -313,6 +313,27 @@ fn set_tcp_keepalive(stream: &tokio::net::TcpStream) {
     let _ = s.set_tcp_keepalive(&ka);
 }
 
+/// 用户侧 / 目标侧转发 TCP 连接的默认 keepalive 空闲探测起点(60s)。
+pub const USER_TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
+
+/// 用户侧 / 目标侧转发 TCP 连接的默认 keepalive 探测间隔(15s)。
+/// 显式设间隔既能把 Linux 默认 75s 间隔压低到 ~3 分钟死链收敛,
+/// 也避免 Windows `SIO_KEEPALIVE_VALS` 在 `interval=None` 时传入 0ms。
+pub const USER_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// 统一配置用户侧/目标侧转发 TCP socket:关闭 Nagle 并开启 TCP keepalive。
+///
+/// 防止对端静默消失(切网/休眠/NAT 映射过期/扫描器只连不发 FIN)时
+/// 双向中继永挂、`conns_current` 与 fd 单调泄漏。
+/// 忽略瞬时 `setsockopt` 错误(如对端在 `accept()` 返回前已 RST),交由后续 I/O 自然收敛。
+pub fn configure_user_tcp(stream: &tokio::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(USER_TCP_KEEPALIVE_TIME)
+        .with_interval(USER_TCP_KEEPALIVE_INTERVAL);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
+}
+
 /// 载体 TCP socket 的 `SO_SNDBUF` 目标值(round-41,**默认 0 = 不触碰**)。
 ///
 /// 本项目此前**刻意**不碰 `SO_SNDBUF`/`SO_RCVBUF`(`splice.rs:1716` 红线:
@@ -1509,5 +1530,73 @@ mod listen_backlog_tests {
             "监听队列应抬高至 min({DEFAULT_TCP_LISTEN_BACKLOG}, somaxconn={somaxconn})={expected_min},实得 Send-Q={send_q}"
         );
         drop(l);
+    }
+}
+
+#[cfg(test)]
+mod user_tcp_keepalive_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn configure_user_tcp_enables_nodelay_and_keepalive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let server = accept.await.unwrap();
+
+        configure_user_tcp(&server);
+        configure_user_tcp(&client);
+
+        for sock in [&server, &client] {
+            let sref = socket2::SockRef::from(sock);
+            assert!(sref.tcp_nodelay().unwrap(), "TCP_NODELAY 应已开启");
+            assert!(sref.keepalive().unwrap(), "SO_KEEPALIVE 应已开启");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn configure_user_tcp_applies_time_and_interval() {
+        use std::os::fd::AsRawFd;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let server = accept.await.unwrap();
+
+        configure_user_tcp(&server);
+
+        let fd = server.as_raw_fd();
+        let get_tcp_opt = |opt: libc::c_int| -> libc::c_int {
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    opt,
+                    &mut val as *mut libc::c_int as *mut libc::c_void,
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt({opt}) failed");
+            val
+        };
+
+        #[cfg(target_os = "linux")]
+        let idle_opt = libc::TCP_KEEPIDLE;
+        #[cfg(target_os = "macos")]
+        let idle_opt = libc::TCP_KEEPALIVE;
+
+        assert_eq!(
+            get_tcp_opt(idle_opt),
+            USER_TCP_KEEPALIVE_TIME.as_secs() as libc::c_int
+        );
+        assert_eq!(
+            get_tcp_opt(libc::TCP_KEEPINTVL),
+            USER_TCP_KEEPALIVE_INTERVAL.as_secs() as libc::c_int
+        );
     }
 }

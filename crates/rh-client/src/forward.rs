@@ -455,7 +455,7 @@ pub async fn dial_target(
     )
     .await
     .map_err(|_| anyhow::anyhow!("dial {} timeout", addr))??;
-    stream.set_nodelay(true).ok();
+    rh_transport::configure_user_tcp(&stream);
     Ok(Box::new(stream))
 }
 

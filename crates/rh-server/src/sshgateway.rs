@@ -120,6 +120,7 @@ impl SshGateway {
             let state = self.state.clone();
             let keys = authorized_keys.clone();
             let cfg2 = scfg.clone();
+            rh_transport::configure_user_tcp(&sock);
             tokio::spawn(async move {
                 let forwards: ForwardMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
                 let peer_ip = sock
@@ -467,6 +468,7 @@ async fn forward_accept(
             }
             acc = l.accept() => {
                 let Ok((sock, peer)) = acc else { return };
+                rh_transport::configure_user_tcp(&sock);
                 let h = handle.clone();
                 let st2 = state.clone();
                 let reg = registered_addr.clone();

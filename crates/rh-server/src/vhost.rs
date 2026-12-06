@@ -19,7 +19,7 @@ pub async fn http_vhost_serve(state: Arc<AppState>, listener: tokio::net::TcpLis
             Ok((sock, peer)) => {
                 let st = state.clone();
                 tokio::spawn(async move {
-                    let _ = sock.set_nodelay(true);
+                    rh_transport::configure_user_tcp(&sock);
                     if let Err(e) = serve_http(st, sock, peer).await {
                         debug!(error = %e, "http vhost conn");
                     }
@@ -847,7 +847,7 @@ async fn serve_https(
     sock: TcpStream,
     peer: SocketAddr,
 ) -> anyhow::Result<()> {
-    let _ = sock.set_nodelay(true);
+    rh_transport::configure_user_tcp(&sock);
     // peek ClientHello 提取 SNI
     let sock = sock;
     let sni = match peek_sni(&sock).await {
@@ -1106,6 +1106,7 @@ async fn serve_tcpmux(
     peer: SocketAddr,
     passthrough: bool,
 ) -> anyhow::Result<()> {
+    rh_transport::configure_user_tcp(&sock);
     // 读 CONNECT 请求(终止符之后同批到达的字节须回灌,如 yamux 首帧/TLS ClientHello)
     // B5:整个头部读取必须有界。修前这里是裸 `read`,慢速 CONNECT
     // (逐字节滴流)可无限期占用一条连接与 fd。

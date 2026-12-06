@@ -119,6 +119,7 @@ pub async fn dial_plugin(plugin: &PluginSpec) -> anyhow::Result<BoxedIo> {
                 else {
                     return;
                 };
+                rh_transport::configure_user_tcp(&up);
                 let mut t = tls_stream;
                 let mut u = up;
                 // 与同文件 cp/copy_limited 的 64KiB 口径对齐;默认 8KiB 会让
@@ -155,7 +156,11 @@ const PLUGIN_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 
 async fn connect_with_timeout(addr: std::net::SocketAddr) -> anyhow::Result<tokio::net::TcpStream> {
     match tokio::time::timeout(PLUGIN_DIAL_TIMEOUT, tokio::net::TcpStream::connect(addr)).await {
-        Ok(r) => Ok(r?),
+        Ok(r) => {
+            let tcp = r?;
+            rh_transport::configure_user_tcp(&tcp);
+            Ok(tcp)
+        }
         Err(_) => Err(anyhow::anyhow!("plugin dial timeout: {addr}")),
     }
 }
@@ -290,7 +295,6 @@ fn expected_credential(auth: &Option<(String, String)>) -> Option<String> {
 async fn dial_proxy_destination(host: &str, port: u16) -> anyhow::Result<BoxedIo> {
     let addr = resolve_addr(host, port).await?;
     let tcp = connect_with_timeout(addr).await?;
-    tcp.set_nodelay(true).ok();
     Ok(Box::new(tcp))
 }
 
