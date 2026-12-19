@@ -106,23 +106,100 @@ struct Pending {
     framed: bytes::Bytes,
 }
 
+/// 全局共享 UDP 批收缓冲池(每只 UdpRecvBatch ≈ 2 MiB;进程级复用并支持 60s 空闲收缩,
+/// 避免多 UDP 代理/visitor 规则各自独立囤积 2 MiB 池槽)。
+struct GlobalRecvBatchPool {
+    bufs: std::sync::Mutex<Vec<rh_transport::udp_batch::UdpRecvBatch>>,
+    active: std::sync::atomic::AtomicBool,
+}
+
+impl GlobalRecvBatchPool {
+    const fn new() -> Self {
+        Self {
+            bufs: std::sync::Mutex::new(Vec::new()),
+            active: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn shrink_idle(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        if self.active.swap(false, Ordering::AcqRel) {
+            return 0;
+        }
+        let drained: Vec<_> = {
+            let mut g = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *g)
+        };
+        let n = drained.len();
+        drop(drained);
+        n
+    }
+}
+
+static GLOBAL_RECV_BATCH_POOL: GlobalRecvBatchPool = GlobalRecvBatchPool::new();
+
+/// 客户端 60s 周期维护入口:空闲时释放 UDP 批收缓冲池(每槽 2 MiB)。
+pub(crate) fn shrink_idle_udp_recv_pool() -> usize {
+    GLOBAL_RECV_BATCH_POOL.shrink_idle()
+}
+
+/// 进程内可注入池句柄:生产指向 `GLOBAL_RECV_BATCH_POOL`,单测可独立构造避免并行互踩。
 #[derive(Clone)]
-struct UdpRecvBatchPool(Arc<std::sync::Mutex<Vec<rh_transport::udp_batch::UdpRecvBatch>>>);
+struct UdpRecvBatchPool(UdpRecvPoolRef);
+
+#[derive(Clone)]
+enum UdpRecvPoolRef {
+    Global,
+    #[cfg(test)]
+    Local(Arc<std::sync::Mutex<Vec<rh_transport::udp_batch::UdpRecvBatch>>>),
+}
 
 struct PooledRecvBatch {
-    pool: Arc<std::sync::Mutex<Vec<rh_transport::udp_batch::UdpRecvBatch>>>,
+    pool: UdpRecvPoolRef,
     batch: Option<rh_transport::udp_batch::UdpRecvBatch>,
 }
 
 impl UdpRecvBatchPool {
+    fn global() -> Self {
+        Self(UdpRecvPoolRef::Global)
+    }
+
+    #[cfg(test)]
     fn new() -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Vec::new())))
+        Self(UdpRecvPoolRef::Local(Arc::new(std::sync::Mutex::new(
+            Vec::new(),
+        ))))
+    }
+
+    #[cfg(test)]
+    fn idle_len(&self) -> usize {
+        match &self.0 {
+            UdpRecvPoolRef::Global => GLOBAL_RECV_BATCH_POOL
+                .bufs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            UdpRecvPoolRef::Local(m) => m.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        }
     }
 
     fn acquire(&self) -> PooledRecvBatch {
-        let batch = {
-            let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            g.pop()
+        let batch = match &self.0 {
+            UdpRecvPoolRef::Global => {
+                GLOBAL_RECV_BATCH_POOL
+                    .active
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let mut g = GLOBAL_RECV_BATCH_POOL
+                    .bufs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                g.pop()
+            }
+            #[cfg(test)]
+            UdpRecvPoolRef::Local(m) => {
+                let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                g.pop()
+            }
         }
         .unwrap_or_else(|| rh_transport::udp_batch::UdpRecvBatch::new(UDP_RECV_BUF));
         PooledRecvBatch {
@@ -148,9 +225,23 @@ impl std::ops::DerefMut for PooledRecvBatch {
 impl Drop for PooledRecvBatch {
     fn drop(&mut self) {
         if let Some(batch) = self.batch.take() {
-            let mut g = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-            if g.len() < RECV_BATCH_POOL_MAX {
-                g.push(batch);
+            match &self.pool {
+                UdpRecvPoolRef::Global => {
+                    let mut g = GLOBAL_RECV_BATCH_POOL
+                        .bufs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if g.len() < RECV_BATCH_POOL_MAX {
+                        g.push(batch);
+                    }
+                }
+                #[cfg(test)]
+                UdpRecvPoolRef::Local(m) => {
+                    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.len() < RECV_BATCH_POOL_MAX {
+                        g.push(batch);
+                    }
+                }
             }
         }
     }
@@ -245,12 +336,30 @@ impl ChanReader {
                         "udp channel frame exceeds limit",
                     ));
                 }
-                let mut tmp = [0u8; 8192];
+                // 直接读入 fbuf 尾部空余(零 8KiB Future 栈占用与零二次拷贝)
+                fbuf.reserve(8192);
                 let n = std::future::poll_fn(|cx| {
-                    let mut rb = tokio::io::ReadBuf::new(&mut tmp);
+                    let spare = fbuf.spare_capacity_mut();
+                    let cap = spare.len().min(8192);
+                    let orig_ptr = spare.as_ptr().cast::<u8>();
+                    let mut rb = tokio::io::ReadBuf::uninit(&mut spare[..cap]);
                     match std::pin::Pin::new(&mut *r).poll_read(cx, &mut rb) {
                         std::task::Poll::Ready(Ok(())) => {
-                            std::task::Poll::Ready(Ok(Some(rb.filled().len())))
+                            let filled = rb.filled().len();
+                            if filled > 0 {
+                                assert_eq!(
+                                    rb.filled().as_ptr(),
+                                    orig_ptr,
+                                    "AsyncRead::poll_read replaced ReadBuf backing slice"
+                                );
+                                // SAFETY: orig_ptr == spare.as_ptr() 且 AsyncRead::poll_read
+                                // 保证已初始化 `filled` 字节且 <= cap <= spare.len()
+                                unsafe {
+                                    use bytes::BufMut as _;
+                                    fbuf.advance_mut(filled);
+                                }
+                            }
+                            std::task::Poll::Ready(Ok(Some(filled)))
                         }
                         std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
                         std::task::Poll::Pending => std::task::Poll::Ready(Ok(None)),
@@ -259,7 +368,7 @@ impl ChanReader {
                 .await?;
                 match n {
                     Some(0) | None => return Ok(None),
-                    Some(k) => fbuf.extend_from_slice(&tmp[..k]),
+                    Some(_) => {}
                 }
             },
             Self::Chunks { r, buf } => loop {
@@ -486,27 +595,23 @@ pub async fn run_proxy_side(channel: BoxedIo, spec: std::sync::Arc<ProxySpec>, p
     // 也就不存在"跨 await 持锁"和"全部会话等同一把锁"。
     let writer = tokio::spawn(writer_task(w, rx));
 
-    let recv_pool = UdpRecvBatchPool::new();
+    let recv_pool = UdpRecvBatchPool::global();
     let mut sessions: HashMap<std::net::SocketAddr, Session> = HashMap::new();
     let mut batch_items: Vec<(bytes::Bytes, std::net::SocketAddr)> =
         Vec::with_capacity(rh_transport::udp_batch::UDP_BATCH_MAX);
     let dummy_addr = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
-    // hello 之后已抵达的字节必须预置进读缓冲,**两条载体路径都要**。
-    //
-    // 修前只有 Chunks 路径做了(见上方 `ChanReader::Chunks { buf: prefix }`),
-    // Stream 路径的 fbuf 是空 `with_capacity(2048)` —— 而紧邻的注释却写着
-    // "Stream 路径用 fbuf",与代码不符。当时没有行为差异,因为唯一调用方
-    // (`session.rs::open_data_channel`)传入的 `buf.to_vec()` 恒为空
-    // (buf 只分配、未读)。但这是个陷阱:一旦将来有调用方传非空 prefix,
-    // mux 载体正常、非 mux 载体**静默丢数据**,丢的还是隧道建立后最先
-    // 到达的那几字节(往往是用户数据帧的帧头),表现为偶发解析失败,
-    // 极难归因。
-    //
-    // 修法取最小等价:Stream 路径的 fbuf 直接以 prefix 起头,与 Chunks
-    // 路径、以及拆分双任务之前的旧实现(两条路径都预置)一致。
-    let mut fbuf = read_buf_with_prefix(&prefix);
+    // Stream 路径用 fbuf 承接 prefix 与后续读帧;默认 Chunks 路径读缓冲在
+    // `ChanReader::Chunks { buf }` 内,无需多分配 64KiB 空缓冲。
+    let mut fbuf = if matches!(r, ChanReader::Stream(_)) {
+        read_buf_with_prefix(&prefix)
+    } else {
+        bytes::BytesMut::new()
+    };
     let mut last_alive = Instant::now();
     let mut last_ping = Instant::now();
+    let mut last_evict = Instant::now()
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or_else(Instant::now);
     let mut gc = tokio::time::interval(Duration::from_secs(60));
     gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let _ = gc.tick().await;
@@ -551,7 +656,7 @@ pub async fn run_proxy_side(channel: BoxedIo, spec: std::sync::Arc<ProxySpec>, p
                             while end < batch_items.len() && batch_items[end].1 == user {
                                 end += 1;
                             }
-                            if let Some(s) = get_session(&mut sessions, user, target, &tx, &recv_pool).await {
+                            if let Some(s) = get_session(&mut sessions, &mut last_evict, user, target, &tx, &recv_pool).await {
                                 let mut out_arr: [(&[u8], std::net::SocketAddr); rh_transport::udp_batch::UDP_BATCH_MAX] =
                                     [(&[], dummy_addr); rh_transport::udp_batch::UDP_BATCH_MAX];
                                 let mut out_len = 0usize;
@@ -603,6 +708,9 @@ pub async fn run_proxy_side(channel: BoxedIo, spec: std::sync::Arc<ProxySpec>, p
                         s.cancel.cancel();
                         drop(s); // 释放 Arc<UdpSocket>(任务侧仍有 clone,由 cancel 退出后释放)
                     }
+                }
+                if sessions.capacity() > 1024 && sessions.len() * 4 < sessions.capacity() {
+                    sessions.shrink_to_fit();
                 }
             }
             _ = probe.tick() => {
@@ -667,14 +775,36 @@ struct Session {
 
 async fn get_session(
     sessions: &mut HashMap<std::net::SocketAddr, Session>,
+    last_evict: &mut Instant,
     user: std::net::SocketAddr,
     target: std::net::SocketAddr,
     tx: &mpsc::Sender<Pending>,
     recv_pool: &UdpRecvBatchPool,
 ) -> Option<Arc<UdpSocket>> {
+    const MAX_UDP_SESSIONS: usize = 4096;
     if let Some(s) = sessions.get_mut(&user) {
         s.last = Instant::now();
         return Some(s.sock.clone());
+    }
+    if sessions.len() >= MAX_UDP_SESSIONS {
+        // 限频(>=1s)惰性淘汰闲置 >=60s 的会话,防止满表时高 PPS 伪造源端口触发逐包全表扫描
+        let now = Instant::now();
+        if now.duration_since(*last_evict) >= Duration::from_secs(1) {
+            *last_evict = now;
+            let stale: Vec<std::net::SocketAddr> = sessions
+                .iter()
+                .filter(|(_, s)| now.duration_since(s.last) >= Duration::from_secs(60))
+                .map(|(k, _)| *k)
+                .collect();
+            for k in stale {
+                if let Some(s) = sessions.remove(&k) {
+                    s.cancel.cancel();
+                }
+            }
+        }
+        if sessions.len() >= MAX_UDP_SESSIONS {
+            return None;
+        }
     }
     // 按目标地址族选择本地绑定(目标为 IPv6 时回退 IPv4 socket 必然发不出去)
     let bind_local = if target.is_ipv4() {
@@ -849,8 +979,13 @@ pub async fn run_visitor_side(
             return;
         }
     }
-    let mut fbuf = bytes::BytesMut::with_capacity(64 * 1024);
-    let mut recv_batch = rh_transport::udp_batch::UdpRecvBatch::new(UDP_RECV_BUF);
+    // 默认 Chunks 路径不触碰 fbuf;仅 Stream 路径按需分配 64KiB
+    let mut fbuf = if matches!(r, ChanReader::Stream(_)) {
+        bytes::BytesMut::with_capacity(64 * 1024)
+    } else {
+        bytes::BytesMut::new()
+    };
+    let recv_pool = UdpRecvBatchPool::global();
     let mut batch_items: Vec<(bytes::Bytes, std::net::SocketAddr)> =
         Vec::with_capacity(rh_transport::udp_batch::UDP_BATCH_MAX);
     let dummy_addr = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
@@ -864,25 +999,36 @@ pub async fn run_visitor_side(
     let _ = probe.tick().await;
     loop {
         tokio::select! {
-            rr = rh_transport::udp_batch::recv_from_batch(&sock, &mut recv_batch) => {
-                let Ok(count) = rr else { break };
-                if count == 0 {
-                    continue;
+            // 空闲挂起不驻留 2MiB UdpRecvBatch:socket 就绪后再从全局池临时借用并立刻归还
+            rr = sock.readable() => {
+                if rr.is_err() {
+                    break;
                 }
-                let total_data: usize = recv_batch.iter().map(|(pkt, _)| pkt.len()).sum();
-                let mut out = bytes::BytesMut::with_capacity(
-                    count * (frame::HEADER_LEN + 1 + 48) + total_data,
-                );
-                for (pkt, peer) in recv_batch.iter() {
-                    let slot = visitor_addr_slot(peer, addr_cache.len());
-                    if !matches!(&addr_cache[slot], Some((p, _)) if *p == peer) {
-                        addr_cache[slot] = Some((peer, peer.to_string()));
+                let out = {
+                    let mut recv_batch = recv_pool.acquire();
+                    match rh_transport::udp_batch::try_recv_from_batch(&sock, &mut recv_batch) {
+                        Ok(0) => continue,
+                        Ok(count) => {
+                            let total_data: usize = recv_batch.iter().map(|(pkt, _)| pkt.len()).sum();
+                            let mut out = bytes::BytesMut::with_capacity(
+                                count * (frame::HEADER_LEN + 1 + 48) + total_data,
+                            );
+                            for (pkt, peer) in recv_batch.iter() {
+                                let slot = visitor_addr_slot(peer, addr_cache.len());
+                                if !matches!(&addr_cache[slot], Some((p, _)) if *p == peer) {
+                                    addr_cache[slot] = Some((peer, peer.to_string()));
+                                }
+                                let addr_str = addr_cache[slot].as_ref().map(|(_, s)| s.as_str()).unwrap_or("");
+                                // N3:整批多帧一次写入同一个 BytesMut(每包仍为独立标准 UDP_PACKET 帧)
+                                append_udp_packet(&mut out, addr_str, pkt);
+                            }
+                            out.freeze()
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Err(_) => break,
                     }
-                    let addr_str = addr_cache[slot].as_ref().map(|(_, s)| s.as_str()).unwrap_or("");
-                    // N3:整批多帧一次写入同一个 BytesMut(每包仍为独立标准 UDP_PACKET 帧)
-                    append_udp_packet(&mut out, addr_str, pkt);
-                }
-                if tx.send(Pending { framed: out.freeze() }).await.is_err() {
+                };
+                if tx.send(Pending { framed: out }).await.is_err() {
                     break;
                 }
             }
@@ -1620,14 +1766,14 @@ mod session_leak_tests {
         let pool = UdpRecvBatchPool::new();
         let b1 = pool.acquire();
         drop(b1);
-        assert_eq!(pool.0.lock().unwrap().len(), 1);
+        assert_eq!(pool.idle_len(), 1);
 
         let mut held = Vec::new();
         for _ in 0..(RECV_BATCH_POOL_MAX + 3) {
             held.push(pool.acquire());
         }
-        assert_eq!(pool.0.lock().unwrap().len(), 0);
+        assert_eq!(pool.idle_len(), 0);
         drop(held);
-        assert_eq!(pool.0.lock().unwrap().len(), RECV_BATCH_POOL_MAX);
+        assert_eq!(pool.idle_len(), RECV_BATCH_POOL_MAX);
     }
 }

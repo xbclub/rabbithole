@@ -2,12 +2,11 @@
 //! vhost http/https/tcpmux 与 visitor 中继复用 get_channel + assign 指派。
 
 use crate::session::{RequestPurpose, Session};
-use crate::state::{AppState, ProxyRuntime, TcpPool};
+use crate::state::{AppState, ProxyRuntime};
 use rh_core::ratelimit::TokenBucket;
 use rh_protocol::message::{ChannelEntity, StartForward};
 use rh_protocol::{forward_flags, FrameType, ProxySpec};
 use rh_transport::{compress_stream, BoxedIo};
-use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -40,11 +39,11 @@ pub async fn bind_udp_socket(
 }
 
 pub async fn close_proxy_channels(rt: &Arc<ProxyRuntime>) {
-    // 池与通道由取消/关闭级联;此处显式清空池。
-    if let Some(p) = rt.pool.lock().await.as_ref() {
-        let mut ready = p.ready.lock().await;
-        ready.clear();
+    // 池与通道由取消/关闭级联;此处显式清空 TCP 池与 HTTP 上游空闲连接池。
+    if let Some(p) = rt.pool.get() {
+        p.clear_ready();
     }
+    rt.http_upstream.clear();
     // ★A2:UDP 通道 sender **不置 None**。
     //
     // 置 None 会让 udp_serve_loop 的 `new_rx.recv()` 立刻返回 None,泵直接
@@ -61,85 +60,51 @@ pub async fn close_proxy_channels(rt: &Arc<ProxyRuntime>) {
 
 // ---------------- TCP 池 ----------------
 
-/// 会话认领池(epoch 全局单调,仅允许向前):驱逐旧会话遗留的就绪条目。
-/// 会话重连/替换后,旧会话建立的通道对端已不可用,必须整体失效。
-async fn claim_pool(pool: &Arc<TcpPool>, sess: &Arc<Session>) {
-    let cur = pool.epoch.load(Ordering::Relaxed);
-    if sess.epoch > cur {
-        pool.epoch.store(sess.epoch, Ordering::Relaxed);
-        // B1:换 epoch 必须把旧会话遗留的在途计数清零。断连会打断在途
-        // CREATE,那些请求的 inflight 永不会减(交付路径已按 epoch 丢弃),
-        // 池会永久饥饿:ready+inflight 恒 ≥ want,再也不签发。
-        pool.inflight.store(0, Ordering::Relaxed);
-        let mut ready = pool.ready.lock().await;
-        let mut keep = VecDeque::with_capacity(ready.len());
-        for entry in ready.drain(..) {
-            if entry.0 == sess.epoch {
-                keep.push_back(entry);
-            }
-        }
-        *ready = keep; // 旧会话条目在此丢弃,级联关闭通道
-    }
-}
-
-/// 池水位维持(取一补一):池中+在途 < pool_size 时签发 CREATE。
-pub async fn tcp_refill(state: &Arc<AppState>, sess: &Arc<Session>, rt: &Arc<ProxyRuntime>) {
-    let Some(pool) = rt.pool.lock().await.clone() else {
-        return;
-    };
-    claim_pool(&pool, sess).await;
-    let ready = pool.ready.lock().await.len() as u64;
-    let inflight = pool.inflight.load(Ordering::Relaxed);
-    let want = pool.size as u64;
-    if ready + inflight >= want {
-        return;
-    }
-    let n = want - ready - inflight;
-    for _ in 0..n {
-        pool.inflight.fetch_add(1, Ordering::Relaxed);
-        // 过期回收钩子:请求 10s 内没等到通道(客户端在线但没回报)时,
-        // 条目会被 session 层摘除,这里负责把 inflight 还回去。
-        // 修前没有任何回收路径,每一次过期都让池永久少一个名额。
+/// 执行已原子预占的 `n` 条补池签发;任一条签发失败时把剩余未签发的 `(n - i)` 名额一次归还。
+async fn issue_refill_batch(
+    state: &Arc<AppState>,
+    sess: &Arc<Session>,
+    proxy_id: u64,
+    pool: &Arc<crate::state::TcpPool>,
+    n: u64,
+) {
+    for i in 0..n {
         let pool_for_expire = pool.clone();
         let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
-            let _ =
-                pool_for_expire
-                    .inflight
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                        Some(v.saturating_sub(1))
-                    });
+            pool_for_expire.release_inflight(1);
         });
         match state
             .issue_create_channel_with(
                 sess,
-                ChannelEntity::Proxy { proxy_id: rt.id },
-                RequestPurpose::TcpPool { proxy_id: rt.id },
+                ChannelEntity::Proxy { proxy_id },
+                RequestPurpose::TcpPool { proxy_id },
                 Some(hook),
             )
             .await
         {
             Some(_rid) => {}
             None => {
-                // ★签发失败必须显式归还计数。
-                //
-                // `issue_create_channel_with` 失败路径用的是
-                // `take_pending_request_quiet`(故意**不**触发钩子),因为
-                // 它假定调用方自己回收。所以这里不减就**谁都不减**:
-                // 修前只 `break`,一次签发失败让池永久少一个名额。
-                // 两边注释曾互相指认对方会减,实际都不减,靠"send 失败
-                // ⟹ 会话将死 ⟹ claim_pool 清零"侥幸自愈 —— 不该依赖。
-                let _ = pool
-                    .inflight
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                        Some(v.saturating_sub(1))
-                    });
+                // 归还本条及之后所有已预占但未签发的名额
+                pool.release_inflight(n - i);
                 break;
             }
         }
     }
 }
 
-/// 数据通道抵达:入池或直接交付等待者。
+/// 池水位维持(取一补一):原子预占差额后签发 CREATE,杜绝并发 TOCTOU 超额签发。
+pub async fn tcp_refill(state: &Arc<AppState>, sess: &Arc<Session>, rt: &Arc<ProxyRuntime>) {
+    let Some(pool) = rt.pool.get().cloned() else {
+        return;
+    };
+    let n = pool.reserve_refill(sess.epoch);
+    if n == 0 {
+        return;
+    }
+    issue_refill_batch(state, sess, rt.id, &pool, n).await;
+}
+
+/// 数据通道抵达:在锁内校验 epoch、减 inflight 并 FIFO 顺延交付存活等待者,否则入池。
 pub async fn tcp_on_channel(
     state: &Arc<AppState>,
     sess: &Arc<Session>,
@@ -150,97 +115,73 @@ pub async fn tcp_on_channel(
     let Some(rt) = state.proxies.get(proxy_id) else {
         return;
     };
-    let Some(pool) = rt.pool.lock().await.clone() else {
+    let Some(pool) = rt.pool.get().cloned() else {
         return;
     };
-    // ★先判 epoch,再减 inflight —— 顺序不能反。
-    //
-    // `claim_pool` 换 epoch 时会把 inflight `store(0)`(断连打断了在途
-    // CREATE,那些请求永远不会有人来减)。若本函数先无条件 `fetch_sub`,
-    // 旧会话的通道恰在清零之后到达,计数就从 0 回绕到 `u64::MAX`,
-    // 此后 `ready + inflight >= want` 恒成立 —— 预热池永久饥饿,
-    // 直到下一次换 epoch。原子减用 `fetch_update` 兜住下溢,双保险。
-    let owner = pool.epoch.load(Ordering::Relaxed);
-    if owner != 0 && owner != sess.epoch {
-        return; // 旧会话晚到的通道:不碰新 epoch 的计数
+    if !pool.deliver_or_push(sess.epoch, request_id, stream) {
+        return; // 旧会话晚到的通道:已在锁内拒绝并锁外关闭
     }
-    let _ = pool
-        .inflight
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            Some(v.saturating_sub(1))
-        });
-    // 有等待者直接交付;等待者已放弃(超时)则通道入池,不得丢弃
-    let deliver = {
-        let mut w = pool.waiters.lock().await;
-        w.pop()
-    };
-    match deliver {
-        Some((_, tx)) => {
-            if let Err(stream) = tx.send(stream) {
-                // 接收端已放弃:通道回到池或关闭
-                let mut ready = pool.ready.lock().await;
-                if ready.len() < pool.size {
-                    ready.push_back((sess.epoch, request_id, stream));
-                } else {
-                    drop(stream);
-                }
-            }
-        }
-        None => {
-            let mut ready = pool.ready.lock().await;
-            if ready.len() < pool.size {
-                ready.push_back((sess.epoch, request_id, stream));
-            } else {
-                // 超额:关闭
-                drop(stream);
-            }
+    // 取一补一(仅水位不足且抢到预占名额时才签发)
+    if pool.needs_refill() {
+        let n = pool.reserve_refill(sess.epoch);
+        if n > 0 {
+            issue_refill_batch(state, sess, rt.id, &pool, n).await;
         }
     }
-    // 取一补一
-    tcp_refill(state, sess, &rt).await;
 }
 
 /// 获取一条到客户端的数据通道(≤ pool_wait_timeout)。
 pub async fn get_channel(state: &Arc<AppState>, rt: &Arc<ProxyRuntime>) -> Option<BoxedIo> {
     let sess = state.sessions.get(&rt.client_id)?;
-    let pool = rt.pool.lock().await.clone()?;
-    claim_pool(&pool, &sess).await;
-    // 就绪直取(跳过旧会话遗留条目)
-    {
-        let mut ready = pool.ready.lock().await;
-        let owner = pool.epoch.load(Ordering::Relaxed);
-        while let Some((epoch, _rid, s)) = ready.pop_front() {
-            if epoch == owner {
-                // 注意:必须先释放 ready 锁再 refill(内部会再取同锁)
-                drop(ready);
-                tcp_refill(state, &sess, rt).await;
-                return Some(s);
+    let pool = rt.pool.get()?.clone();
+    // 同一同步临界区内完成 epoch 认领 + 「取就绪通道 或 原子登记 waiter 并 inflight += 1」。
+    let (waiter_id, rx) = match pool.pop_ready_or_wait(sess.epoch) {
+        Ok(s) => {
+            // 命中就绪通道立即返回给用户转发;先原子预占补池名额并同步 try_send
+            // 零 spawn 入队(99.9% 无阻塞无调度延迟),仅在控制队列满时才 spawn 异步补发。
+            if pool.needs_refill() {
+                let n = pool.reserve_refill(sess.epoch);
+                for i in 0..n {
+                    let pool_for_expire = pool.clone();
+                    let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+                        pool_for_expire.release_inflight(1);
+                    });
+                    match state.try_issue_create_channel_with(
+                        &sess,
+                        ChannelEntity::Proxy { proxy_id: rt.id },
+                        RequestPurpose::TcpPool { proxy_id: rt.id },
+                        Some(hook),
+                    ) {
+                        Ok(_rid) => {}
+                        Err(true) => {
+                            // 队列满:当前及剩余名额(n - i)一并转交异步补发,无悬空 pending
+                            let rem = n - i;
+                            let st = state.clone();
+                            let se = sess.clone();
+                            let pid = rt.id;
+                            let pl = pool.clone();
+                            tokio::spawn(async move {
+                                issue_refill_batch(&st, &se, pid, &pl, rem).await;
+                            });
+                            break;
+                        }
+                        Err(false) => {
+                            pool.release_inflight(n - i);
+                            break;
+                        }
+                    }
+                }
             }
-            // 旧会话条目:丢弃继续
+            return Some(s);
         }
-    }
-    // 等待新通道(签发后到达即交付)
-    let (tx, rx) = tokio::sync::oneshot::channel::<BoxedIo>();
-    let waiter_id = pool.waiter_seq.fetch_add(1, Ordering::Relaxed);
-    pool.waiters.lock().await.push((waiter_id, tx));
-    // 签发。R5:等待路径必须带过期回收钩子 —— 与 tcp_refill 同型
-    //(session.rs 注释:「客户端在线但 10s 不回报通道时,inflight 永久 +1
-    // → 池慢性饿死」)。修前这里用无钩子的 issue_create_channel,pending
-    // 过期被清扫时无人递减,池容量永久少一格;该钩子补上 inflight 归还
-    // 与 waiter 摘除。签发失败路径语义不变(自己归还)。
-    pool.inflight.fetch_add(1, Ordering::Relaxed);
+        Err(w) => w,
+    };
+    // 签发。R5:等待路径必须带过期回收钩子(inflight 已在 pop_ready_or_wait 锁内预增)。
     let pool_for_expire = pool.clone();
     let wid_for_expire = waiter_id;
     let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
-        let _ = pool_for_expire
-            .inflight
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1))
-            });
-        let pool = pool_for_expire;
-        tokio::spawn(async move {
-            pool.remove_waiter(wid_for_expire).await;
-        });
+        pool_for_expire.release_inflight(1);
+        pool_for_expire.remove_waiter(wid_for_expire);
     });
     let issued = state
         .issue_create_channel_with(
@@ -252,28 +193,15 @@ pub async fn get_channel(state: &Arc<AppState>, rt: &Arc<ProxyRuntime>) -> Optio
         .await
         .is_some();
     if !issued {
-        // R6:饱和递减(与 tcp_on_channel/tcp_refill 两兄弟位点对齐)——
-        // fetch_add 与此处之间跨着最长 2s 的 send_bounded await,期间
-        // 新会话 claim_pool 会把 inflight 清零,裸 fetch_sub 落在 0 上
-        // 回绕 u64::MAX,预热闸门恒真、池永久不再预热。
-        let _ = pool
-            .inflight
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1))
-            });
-        pool.remove_waiter(waiter_id).await;
+        pool.release_inflight(1);
+        pool.remove_waiter(waiter_id);
         return None;
     }
-    // 先取出标量再进入 match:读锁守卫不得作为 match 临时量跨 await 持有
-    let wait_ms = state
-        .limits
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .pool_wait_timeout_ms;
+    let wait_ms = state.pool_wait_timeout_ms.load(Ordering::Relaxed);
     match tokio::time::timeout(Duration::from_millis(wait_ms), rx).await {
         Ok(Ok(s)) => Some(s),
         _ => {
-            pool.remove_waiter(waiter_id).await;
+            pool.remove_waiter(waiter_id);
             None
         }
     }
@@ -511,9 +439,29 @@ pub(crate) async fn relay_user_channel<T: rh_transport::Io + 'static>(
     user: CountedUserIo<T>,
     channel: rh_transport::BoxedIo,
 ) {
-    relay_user_channel_impl(
+    relay_user_channel_impl_with_spec(
         state,
         rt,
+        None,
+        Box::new(user) as rh_transport::BoxedIo,
+        channel,
+        secondary_fastpath_enabled(),
+    )
+    .await
+}
+
+/// 已持有 `Arc<ProxySpec>` 时的次级数据面快路径入口,省去重复读取 `rt.spec` RwLock。
+pub(crate) async fn relay_user_channel_with_spec<T: rh_transport::Io + 'static>(
+    state: &Arc<AppState>,
+    rt: &Arc<ProxyRuntime>,
+    spec: Arc<rh_protocol::ProxySpec>,
+    user: CountedUserIo<T>,
+    channel: rh_transport::BoxedIo,
+) {
+    relay_user_channel_impl_with_spec(
+        state,
+        rt,
+        Some(spec),
         Box::new(user) as rh_transport::BoxedIo,
         channel,
         secondary_fastpath_enabled(),
@@ -522,9 +470,21 @@ pub(crate) async fn relay_user_channel<T: rh_transport::Io + 'static>(
 }
 
 /// enabled 参数化形态(kill-switch 测试注入;生产恒经 secondary_fastpath_enabled)。
+#[cfg(test)]
 async fn relay_user_channel_impl(
     state: &Arc<AppState>,
     rt: &Arc<ProxyRuntime>,
+    user: rh_transport::BoxedIo,
+    channel: rh_transport::BoxedIo,
+    enabled: bool,
+) {
+    relay_user_channel_impl_with_spec(state, rt, None, user, channel, enabled).await
+}
+
+async fn relay_user_channel_impl_with_spec(
+    state: &Arc<AppState>,
+    rt: &Arc<ProxyRuntime>,
+    spec: Option<Arc<rh_protocol::ProxySpec>>,
     user: rh_transport::BoxedIo,
     channel: rh_transport::BoxedIo,
     enabled: bool,
@@ -534,7 +494,10 @@ async fn relay_user_channel_impl(
         let _ = copy_bidirectional_bounded(user, channel).await;
         return;
     }
-    let spec = rt.spec.read().await.clone(); // Arc<ProxySpec>
+    let spec = match spec {
+        Some(s) => s,
+        None => rt.spec.read().await.clone(), // Arc<ProxySpec>
+    };
     if !spec.transport.use_compression && state.cfg.relay_mode != "copy" {
         // B1:剥 QuotaIo 壳(route_data_stream 包装),guard 保活至本函数
         // 返回=转发结束,与 QuotaIo::Drop 等价,不得提前释放。非 QuotaIo
@@ -545,6 +508,32 @@ async fn relay_user_channel_impl(
         match try_chunk_relay(state, rt, user, channel, &bucket, &client_bucket).await {
             Ok(()) => return,
             Err((u, ch)) => {
+                // Linux 裸 TCP 次级路径(如非 mux HTTPS / tcpmux 透传):尝试 splice 零拷贝
+                // (外层已校验 !use_compression && relay_mode != "copy",与主路径 assign_forward 对齐)
+                #[cfg(target_os = "linux")]
+                {
+                    let dynio: &dyn rh_transport::Io = &*u;
+                    let user_tcp = dynio
+                        .as_any()
+                        .downcast_ref::<CountedUserIo<tokio::net::TcpStream>>()
+                        .filter(|c| !c.reversed)
+                        .map(|c| c.inner_ref());
+                    let chan_tcp = rh_transport::splice::plain_tcp(&ch);
+                    if let (Some(utcp), Some(ctcp)) = (user_tcp, chan_tcp) {
+                        state.metrics.count_relay_path("splice");
+                        debug!(proxy = rt.id, "relay path: splice (secondary)");
+                        if splice_forward(state, rt, utcp, ctcp, &bucket, &client_bucket)
+                            .await
+                            .is_ok()
+                        {
+                            return;
+                        }
+                        debug!(
+                            proxy = rt.id,
+                            "relay path: secondary splice failed, fallback copy"
+                        );
+                    }
+                }
                 // steal 未命中(非 mux 通道/包装流):回落现状 copy。
                 // S4:对齐主路径未命中即计 copy 的口径。
                 state.metrics.count_relay_path("copy");
@@ -1733,14 +1722,9 @@ async fn serve_tcp_user(
         debug!(proxy = target_rt.id, peer = %peer, "session failed: no data channel");
         return; // 池空超时:快速失败
     };
-    // C6c:label 字符串缓存在 ProxyRuntime(修前每连接建/关各一次
-    // to_string 分配 + with_label_values 内部按 label 查表)。
-    let conn_labels = [target_rt.metrics_label.as_str(), "tcp"];
-    state
-        .metrics
-        .connections
-        .with_label_values(&conn_labels)
-        .inc();
+    // 缓存已解析的 IntGauge 句柄:消除每连接建/关 2 次全局 IntGaugeVec RwLock + label 哈希。
+    let conn_gauge = target_rt.tcp_conn_gauge(&state.metrics);
+    conn_gauge.inc();
     assign_forward(
         &state,
         &target_rt,
@@ -1749,11 +1733,7 @@ async fn serve_tcp_user(
         &peer.to_string(),
     )
     .await;
-    state
-        .metrics
-        .connections
-        .with_label_values(&conn_labels)
-        .dec();
+    conn_gauge.dec();
 }
 
 /// 组内健康成员选取(公开:vhost 等复用)。
@@ -1860,13 +1840,7 @@ pub async fn udp_ensure_channel(
     rt: &Arc<ProxyRuntime>,
 ) {
     // 在途判断:pending_requests 中已有该规则的 UdpChannel 即等待
-    let has_pending = {
-        let m = sess.pending_requests.lock().await;
-        m.values().any(
-            |p| matches!(p.purpose, RequestPurpose::UdpChannel { proxy_id } if proxy_id == rt.id),
-        )
-    };
-    if has_pending {
+    if sess.has_pending_udp_channel(rt.id) {
         return;
     }
     let _ = state
@@ -2715,7 +2689,12 @@ async fn udp_pump_down_with(
     timing: PumpTiming,
 ) {
     use std::sync::atomic::Ordering;
-    let mut fbuf = bytes::BytesMut::with_capacity(64 * 1024);
+    // 默认 Chunks 路径从不向 fbuf 读入字节;仅回退 Stream 路径才需要 64KiB 读缓冲。
+    let mut fbuf = if matches!(ch_r, UdpChanReader::Stream(_)) {
+        bytes::BytesMut::with_capacity(64 * 1024)
+    } else {
+        bytes::BytesMut::new()
+    };
     let mut batch_items: Vec<(bytes::Bytes, SocketAddr)> =
         Vec::with_capacity(rh_transport::udp_batch::UDP_BATCH_MAX);
     let dummy_addr = SocketAddr::from(([0, 0, 0, 0], 0));
@@ -2807,7 +2786,13 @@ async fn udp_pump_down_with(
             _ = gc.tick() => {
                 // 会话表淘汰必须在通道存活期间执行(源地址轮换的对端会无界积累)
                 let now = Instant::now();
-                sessions.lock().unwrap().retain(|_, t| now.duration_since(*t) < timing.session_idle);
+                {
+                    let mut s = sessions.lock().unwrap();
+                    s.retain(|_, t| now.duration_since(*t) < timing.session_idle);
+                    if s.capacity() > 1024 && s.len() * 4 < s.capacity() {
+                        s.shrink_to_fit();
+                    }
+                }
                 // ★保活与探活挂在固定 interval 上(流量无关);修前曾有
                 // sleep 分支被高频事件饿死的缺陷,此结构保持 interval 版本。
                 if now.duration_since(last_ping_sent) >= timing.ping_every {
@@ -2854,6 +2839,7 @@ mod tests {
     /// 的新通道总是被优先启用。
     #[tokio::test]
     async fn tcp_pool_hands_out_channels_fifo() {
+        use crate::state::TcpPool;
         use std::sync::atomic::Ordering;
         let pool = TcpPool::new(4);
         pool.epoch.store(7, Ordering::Relaxed);
@@ -2861,19 +2847,71 @@ mod tests {
         for tag in 1u8..=3 {
             let (a, b) = tokio::io::duplex(64);
             drop(b);
-            pool.ready
-                .lock()
-                .await
-                .push_back((7, tag as u64, Box::new(a) as BoxedIo));
+            pool.push_ready_for_test(7, tag as u64, Box::new(a) as BoxedIo);
         }
         // 依次取三次:必须按 1、2、3 的顺序(标签即 request_id)
         for expect in 1u64..=3 {
-            let mut ready = pool.ready.lock().await;
-            let (epoch, rid, _io) = ready.pop_front().expect("pool must not be empty");
+            let (epoch, rid, _io) = pool
+                .pop_ready_raw_for_test()
+                .expect("pool must not be empty");
             assert_eq!(epoch, 7, "epoch 必须匹配");
             assert_eq!(rid, expect, "FIFO:第 {expect} 次取用应拿到第 {expect} 条");
         }
-        assert!(pool.ready.lock().await.is_empty(), "三次取用后池应清空");
+        assert_eq!(pool.ready_len(), 0, "三次取用后池应清空");
+    }
+
+    /// 回归:等待队列按 FIFO 交付,且遇到已超时放弃的死 waiter 时必须顺延交付给
+    /// 下一个存活 waiter,绝不得提前塞回 ready 让存活 waiter 干等。
+    #[tokio::test]
+    async fn tcp_pool_waiters_fifo_and_skips_dropped_waiter() {
+        use crate::state::TcpPool;
+        let pool = TcpPool::new(4);
+        let (_w1, rx1) = pool.pop_ready_or_wait(1).err().unwrap();
+        let (_w2, rx2) = pool.pop_ready_or_wait(1).err().unwrap();
+        let (_w3, rx3) = pool.pop_ready_or_wait(1).err().unwrap();
+        // 模拟最早的 w1 超时放弃
+        drop(rx1);
+
+        // 抵达 1 条通道:跳过死 waiter w1,直接 FIFO 交付给存活的 w2(而非 w3,也不回 ready)
+        let (a, _b) = tokio::io::duplex(64);
+        assert!(pool.deliver_or_push(1, 10, Box::new(a)));
+        assert_eq!(
+            pool.ready_len(),
+            0,
+            "通道应直接交付存活 waiter,不得滞留 ready"
+        );
+        assert!(rx2.await.is_ok(), "FIFO:应顺延交付给 w2");
+
+        // 再抵达 1 条通道:交付给 w3
+        let (c, _d) = tokio::io::duplex(64);
+        assert!(pool.deliver_or_push(1, 11, Box::new(c)));
+        assert!(rx3.await.is_ok(), "应交付给 w3");
+    }
+
+    /// 回归:reserve_refill 原子预占防 TOCTOU 超额签发;deliver_or_push 锁内拒收旧 epoch 通道。
+    #[tokio::test]
+    async fn tcp_pool_reserve_refill_atomic_and_rejects_stale_epoch() {
+        use crate::state::TcpPool;
+        use std::sync::atomic::Ordering;
+        let pool = TcpPool::new(4);
+        assert_eq!(pool.reserve_refill(1), 4, "空池应一次性预占 4 个名额");
+        assert_eq!(pool.reserve_refill(1), 0, "名额已满,并发二次预占必须返回 0");
+        assert_eq!(pool.inflight.load(Ordering::Acquire), 4);
+
+        // 切换到新会话 epoch=2:inflight 清零,再登记新 waiter
+        let (_w, mut rx) = pool.pop_ready_or_wait(2).err().unwrap();
+        assert_eq!(pool.inflight.load(Ordering::Acquire), 1);
+
+        // 旧会话 epoch=1 晚到的通道必须被锁内拒绝:既不递减新 epoch inflight 也不交付新 waiter
+        let (stale_a, _stale_b) = tokio::io::duplex(64);
+        assert!(!pool.deliver_or_push(1, 99, Box::new(stale_a)));
+        assert_eq!(
+            pool.inflight.load(Ordering::Acquire),
+            1,
+            "旧通道不得误减新 inflight"
+        );
+        assert_eq!(pool.ready_len(), 0, "旧通道不得污染 ready");
+        assert!(rx.try_recv().is_err(), "旧通道不得交付给新会话 waiter");
     }
 
     /// 会话失败计数用的独立 Metrics(与生产实例同构造)。
@@ -6037,7 +6075,11 @@ pub async fn copy_bidirectional_bounded(
     };
     let grace = rh_transport::halfclose_grace();
     let second = if grace == std::time::Duration::MAX {
-        None
+        if first_up {
+            (&mut down).await
+        } else {
+            (&mut up).await
+        }
     } else {
         match tokio::time::timeout(grace, async {
             if first_up {

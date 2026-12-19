@@ -365,9 +365,10 @@ async fn async_main() -> anyhow::Result<()> {
             }
         });
     }
-    // 传输层缓冲池周期空闲收缩:连续 60s 无 get 活动时释放空闲缓冲给分配器。
+    // 传输层缓冲池 + HTTP 上游连接池周期空闲收缩:每 60s 回收闲置缓冲与过期上游连接。
     {
         let sd = state.shutdown.clone();
+        let st = state.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -378,6 +379,13 @@ async fn async_main() -> anyhow::Result<()> {
                         let freed = rh_transport::shrink_idle_pools();
                         if freed > 0 {
                             tracing::debug!(freed, "idle transport buffer pool shrunk");
+                        }
+                        let mut swept = 0usize;
+                        for entry in st.proxies.runtimes.iter() {
+                            swept += entry.value().http_upstream.sweep_idle();
+                        }
+                        if swept > 0 {
+                            tracing::debug!(swept, "idle http upstream connections swept");
                         }
                     }
                     _ = sd.cancelled() => break,

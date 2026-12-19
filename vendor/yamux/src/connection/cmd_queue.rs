@@ -119,7 +119,8 @@ pub(crate) fn channel<T>(id: StreamId, cap: usize) -> (CmdSender<T>, CmdReceiver
     let slot = Arc::new(Slot {
         id,
         state: Mutex::new(SlotState {
-            queue: VecDeque::with_capacity(cap.min(64)),
+            // 惰性增长:4096 并发空闲/短流立省 ~14-16 MiB 预分配,大流 4 次倍增即达稳态。
+            queue: VecDeque::new(),
             cap,
             sender_count: 1,
             next_sender_id: 1,

@@ -96,12 +96,8 @@ pub async fn on_session_down(state: &Arc<AppState>, sess: &Arc<Session>) {
     }
     for rt in rts {
         rt.confirmed_revision.store(0, Ordering::Relaxed);
-        // C6c:IntGaugeVec 子项按 proxy_id 回收(修前只增不减,长跑 +
-        // 频繁建删规则时 /metrics 输出与内存无界增长)。
-        let _ = state
-            .metrics
-            .connections
-            .remove_label_values(&[&rt.metrics_label, "tcp"]);
+        // C6c:IntGaugeVec 子项按 proxy_id 回收(锁内原子清缓存 + remove,防重连竞态)。
+        rt.remove_tcp_conn_gauge(&state.metrics);
         crate::data::close_proxy_channels(&rt).await;
         // L-A d(N12 孪生):只取枚举,免 reason String clone
         let st = rt.state_kind().await;
@@ -346,13 +342,17 @@ pub async fn spawn_runtime(
     ));
     rt.latest_revision.store(revision, Ordering::Relaxed);
     state.proxies.runtimes.insert(spec.id, rt.clone());
-    // R2:by-client 索引(spawn 生命周期点)
-    state
-        .proxies
-        .runtimes_by_client
-        .entry(client_id.to_string())
-        .or_default()
-        .push(spec.id);
+    // R2:by-client 索引(spawn 生命周期点,去重防重建时累积重复 proxy_id)
+    {
+        let mut ids = state
+            .proxies
+            .runtimes_by_client
+            .entry(client_id.to_string())
+            .or_default();
+        if !ids.contains(&spec.id) {
+            ids.push(spec.id);
+        }
+    }
     let session = state.sessions.get(client_id);
     let online = session.is_some();
     let enabled_client = state
@@ -428,7 +428,9 @@ pub async fn spawn_runtime(
         spec.kind,
         ProxyKind::Tcp | ProxyKind::Http | ProxyKind::Https | ProxyKind::TcpMux | ProxyKind::Stcp
     ) {
-        *rt.pool.lock().await = Some(Arc::new(TcpPool::new(spec.pool_size.max(1) as usize)));
+        let _ = rt
+            .pool
+            .set(Arc::new(TcpPool::new(spec.pool_size.max(1) as usize)));
     }
     // 状态:bind_error 保持(§4.1:期间照常收集客户端确认);否则按在线与否
     if !bind_error {
@@ -470,7 +472,7 @@ async fn tcp_bind_and_serve(
     if let Some(k) = key {
         let g = state.proxies.group_entry(&k);
         if g.listener_bound
-            .swap(true, std::sync::atomic::Ordering::Relaxed)
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
             // 共享监听已在位(同组其他成员持有)
             rt.bound.store(true, Ordering::Relaxed);
@@ -608,12 +610,8 @@ pub async fn teardown_runtime(state: &Arc<AppState>, proxy_id: u64) {
                 );
             }
         }
-        // C6c:IntGaugeVec 子项按 proxy_id 回收(修前只增不减,长跑 +
-        // 频繁建删规则时 /metrics 输出与内存无界增长)。
-        let _ = state
-            .metrics
-            .connections
-            .remove_label_values(&[&rt.metrics_label, "tcp"]);
+        // C6c:IntGaugeVec 子项按 proxy_id 回收(锁内原子清缓存 + remove,防重连竞态)。
+        rt.remove_tcp_conn_gauge(&state.metrics);
         crate::data::close_proxy_channels(&rt).await;
         // 失效该规则在途 CREATE 请求:迟到回显不得进入新运行时(§4.5 代次隔离)
         if let Some(sess) = state.sessions.get(&rt.client_id) {

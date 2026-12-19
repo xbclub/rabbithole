@@ -129,12 +129,27 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     r: &mut R,
     buf: &mut BytesMut,
 ) -> Result<(FrameType, Bytes), FrameError> {
+    const MAX_READ_RESERVE: usize = 64 * 1024;
+    const MIN_HEAD_RESERVE: usize = 1024;
+    const DEFAULT_READ_RESERVE: usize = 4096;
     loop {
         if let Some(frame) = decode_frame(buf)? {
             return Ok(frame);
         }
         if buf.len() > HEADER_LEN + MAX_FRAME_LEN {
             return Err(FrameError::TooLarge(buf.len(), MAX_FRAME_LEN));
+        }
+        // 读前按需预留容量,消除尾部余量不足时的短读以及 UDP 批切片
+        // refcnt > 1 时 `BytesMut::chunk_mut` 退化为 64B 级联分配。
+        if buf.len() >= HEADER_LEN {
+            // 已通过 decode_frame 的 magic/version/MAX_FRAME_LEN 校验且尚缺载荷
+            let len = u32::from_be_bytes([buf[7], buf[8], buf[9], buf[10]]) as usize;
+            let need = (HEADER_LEN + len).saturating_sub(buf.len());
+            if need > 0 {
+                buf.reserve(need.min(MAX_READ_RESERVE));
+            }
+        } else if buf.capacity() - buf.len() < MIN_HEAD_RESERVE {
+            buf.reserve(DEFAULT_READ_RESERVE);
         }
         let n = r.read_buf(buf).await?;
         if n == 0 {
@@ -144,6 +159,34 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
             )));
         }
     }
+}
+
+/// 将可序列化消息直接按线格式编码追加到 `dst`(11B 帧头 + JSON 载荷),
+/// 复用调用方 `Vec<u8>`(免每帧分配与二次帧拷贝);超 `MAX_FRAME_LEN` 时回滚并返回错误。
+pub fn encode_json_frame_into_vec<T: serde::Serialize>(
+    dst: &mut Vec<u8>,
+    ty: FrameType,
+    msg: &T,
+) -> io::Result<()> {
+    let start = dst.len();
+    dst.extend_from_slice(&[0u8; HEADER_LEN]);
+    if let Err(e) = serde_json::to_writer(&mut *dst, msg) {
+        dst.truncate(start);
+        return Err(io::Error::other(e));
+    }
+    let payload_len = dst.len() - start - HEADER_LEN;
+    if payload_len > MAX_FRAME_LEN {
+        dst.truncate(start);
+        return Err(io::Error::other(format!(
+            "frame payload {payload_len} exceeds limit {MAX_FRAME_LEN}"
+        )));
+    }
+    let hdr = &mut dst[start..start + HEADER_LEN];
+    hdr[..4].copy_from_slice(MAGIC);
+    hdr[4] = PROTOCOL_FRAME_VERSION;
+    hdr[5..7].copy_from_slice(&ty.0.to_be_bytes());
+    hdr[7..11].copy_from_slice(&(payload_len as u32).to_be_bytes());
+    Ok(())
 }
 
 /// 异步写入一帧。超限载荷直接报错:对端会以 TooLarge 关闭整条连接,
@@ -173,7 +216,18 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
         )));
     }
     if !w.is_write_vectored() {
-        // 非向量底层:整帧单段(修前行为,保住单 syscall 的帧间原子性)
+        // 非向量底层:整帧单段(保住单 syscall 的帧间原子性)。
+        // 小帧(≤512B,覆盖 99% 控制/握手帧)直接走栈缓冲,零堆分配。
+        let total = HEADER_LEN + payload.len();
+        if total <= 512 {
+            let mut stack = [0u8; 512];
+            stack[..4].copy_from_slice(MAGIC);
+            stack[4] = PROTOCOL_FRAME_VERSION;
+            stack[5..7].copy_from_slice(&ty.0.to_be_bytes());
+            stack[7..11].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+            stack[HEADER_LEN..total].copy_from_slice(payload);
+            return w.write_all(&stack[..total]).await;
+        }
         let frame = encode_frame_bytes(ty, payload);
         return w.write_all(&frame).await;
     }
@@ -328,5 +382,52 @@ mod buffered_residue_tests {
 
         // 缓冲耗尽后才去读,此时空流报 EOF
         assert!(read_frame(&mut empty, &mut buf).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn encode_json_frame_into_batches_and_roundtrips() {
+        #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+        struct Msg {
+            id: u64,
+            tag: String,
+        }
+        let mut wire = Vec::new();
+        for i in 0..8u64 {
+            encode_json_frame_into_vec(
+                &mut wire,
+                FrameType::CREATE_DATA_CHANNEL,
+                &Msg {
+                    id: i,
+                    tag: format!("m-{i}"),
+                },
+            )
+            .unwrap();
+        }
+        let mut cursor: &[u8] = &wire;
+        let mut rbuf = BytesMut::new();
+        for i in 0..8u64 {
+            let (ty, p) = read_frame(&mut cursor, &mut rbuf).await.unwrap();
+            assert_eq!(ty, FrameType::CREATE_DATA_CHANNEL);
+            let m: Msg = serde_json::from_slice(&p).unwrap();
+            assert_eq!(
+                m,
+                Msg {
+                    id: i,
+                    tag: format!("m-{i}")
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn write_frame_small_stack_path_matches_wire_format() {
+        // Vec<u8> 的 is_write_vectored() 默认为 false,命中栈缓冲快路径
+        let mut out = Vec::new();
+        let payload = br#"{"request_id":42,"entity":{"type":"proxy","proxy_id":1}}"#;
+        write_frame(&mut out, FrameType::CREATE_DATA_CHANNEL, payload)
+            .await
+            .unwrap();
+        let expected = encode_frame_bytes(FrameType::CREATE_DATA_CHANNEL, payload);
+        assert_eq!(&out[..], &expected[..]);
     }
 }

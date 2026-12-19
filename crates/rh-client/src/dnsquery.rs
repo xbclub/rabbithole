@@ -295,22 +295,43 @@ pub async fn resolve_cached(host: &str, port: u16, ns: Option<Arc<str>>) -> Opti
         return hit;
     }
 
-    // singleflight:先登记,再决定谁去执行
-    let cell = {
+    // singleflight:先登记,再决定谁去执行。
+    // 用 RAII InflightGuard 绑定在首次创建 cell 的任务上:无论正常返回还是被外层
+    // timeout/abort 取消,Drop 时均按 ptr_eq 从 inflight 摘除,彻底杜绝取消导致的
+    // 永久内存泄漏与已初始化 cell 长期钉死过期地址。
+    struct InflightGuard {
+        key: CacheKey,
+        cell: Flight,
+    }
+    impl Drop for InflightGuard {
+        fn drop(&mut self) {
+            let mut g = inflight().lock().unwrap_or_else(|e| e.into_inner());
+            if g.get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.cell))
+            {
+                g.remove(&self.key);
+            }
+        }
+    }
+
+    let (cell, _guard) = {
         let mut g = inflight().lock().unwrap_or_else(|e| e.into_inner());
         match g.get(&key) {
-            Some(existing) => existing.clone(),
+            Some(existing) => (existing.clone(), None),
             None => {
                 let fresh = Arc::new(tokio::sync::OnceCell::new());
                 g.insert(key.clone(), fresh.clone());
-                fresh
+                let guard = InflightGuard {
+                    key: key.clone(),
+                    cell: fresh.clone(),
+                };
+                (fresh, Some(guard))
             }
         }
     };
 
     // 只有抢到 cell 的那个请求会执行闭包;其余 await 同一 cell 的结果。
     // `get_or_init` 保证闭包最多执行一次 —— 这就是 singleflight。
-    let owner = cell.get().is_none();
     let out = cell
         .get_or_init(|| async {
             let out = query_fn()(host, port, ns.as_deref()).await;
@@ -319,15 +340,6 @@ pub async fn resolve_cached(host: &str, port: u16, ns: Option<Arc<str>>) -> Opti
         })
         .await
         .to_owned();
-
-    // 结果已落地:由**执行者**移除在途登记(此时用 ptr_eq 确认表里还是自己,
-    // 避免误删后来者新建的 cell)。非执行者不动表,避免竞态。
-    if owner {
-        let mut g = inflight().lock().unwrap_or_else(|e| e.into_inner());
-        if Arc::ptr_eq(g.get(&key).unwrap_or(&cell), &cell) {
-            g.remove(&key);
-        }
-    }
 
     out
 }
@@ -595,6 +607,24 @@ mod cache_tests {
         assert!(
             cache().lock().unwrap().is_empty(),
             "IP 直连不得写入解析缓存"
+        );
+        teardown();
+    }
+
+    /// 回归:外层 timeout/abort 取消在途 resolve_cached 时,RAII InflightGuard
+    /// 必须立即清理 inflight 槽位,绝不永久泄漏也不钉死陈旧解析结果。
+    #[tokio::test]
+    async fn cancelled_resolve_does_not_leak_inflight() {
+        let _g = setup(500, true).await;
+        let res = tokio::time::timeout(
+            Duration::from_millis(20),
+            resolve_cached("cancel-leak.example", 443, None),
+        )
+        .await;
+        assert!(res.is_err(), "外层 20ms 超时应取消 500ms 慢查询");
+        assert!(
+            inflight().lock().unwrap().is_empty(),
+            "取消后 inflight 表必须立即清空,不得泄漏"
         );
         teardown();
     }

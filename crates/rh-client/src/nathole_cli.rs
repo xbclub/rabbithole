@@ -120,7 +120,10 @@ pub(crate) async fn reserve_nat_slot(sess: &Arc<ClientSession>, txid: &str) -> u
         let sess = Arc::clone(sess);
         let txid = txid.to_string();
         tokio::spawn(async move {
-            tokio::time::sleep(NAT_SOCK_RETENTION).await;
+            tokio::select! {
+                _ = tokio::time::sleep(NAT_SOCK_RETENTION) => {}
+                _ = sess.cancel.cancelled() => {}
+            }
             sess.nat_socks.lock().await.remove(&txid);
         });
     }
@@ -336,10 +339,14 @@ async fn replay_waiting(
     // 保留整条 entry(含登记时刻):回退重放时原样放回,不重置 TTL。
     let entry = sess.take_waiting(m.user_conn_id).await;
     let Some((conn, visitor_id, registered_at)) = entry else {
+        mux.shutdown_all();
         return;
     };
     let vspec = sess.visitors.lock().await.get(&visitor_id).cloned();
-    let Some(vspec) = vspec else { return };
+    let Some(vspec) = vspec else {
+        mux.shutdown_all();
+        return;
+    };
     match crate::visitor_run::xtcp_direct_stream_pub(
         sess,
         &mux,
@@ -351,15 +358,23 @@ async fn replay_waiting(
     .await
     {
         None => {
-            // A7:凭据与 mux 同步登记,后续连接复用同一凭据。
+            if sess.cancel.is_cancelled() {
+                mux.shutdown_all();
+                return;
+            }
+            // A7:凭据与 mux 同步登记,后续连接复用同一凭据;覆写旧载体时显式关停旧载体。
             sess.punched_auth
                 .lock()
                 .await
                 .insert(visitor_id, m.auth.clone());
-            sess.punched.lock().await.insert(visitor_id, mux);
+            let prev = sess.punched.lock().await.insert(visitor_id, mux);
+            if let Some(old) = prev {
+                old.shutdown_all();
+            }
         }
         Some(_conn) => {
-            // 直连失败:登记回等待并回退中继(沿用原登记时刻,不续命)
+            // 直连失败:关停未入表的打洞载体,登记回等待并回退中继(沿用原登记时刻,不续命)
+            mux.shutdown_all();
             sess.requeue_waiting(m.user_conn_id, (_conn, visitor_id, registered_at))
                 .await;
             reissue_user_connect(sess, m).await;
@@ -397,6 +412,13 @@ async fn serve_direct(
     expect_auth: String,
     nonce: String,
 ) {
+    struct DirectMuxGuard(Arc<rh_transport::Multiplexer>);
+    impl Drop for DirectMuxGuard {
+        fn drop(&mut self) {
+            self.0.shutdown_all();
+        }
+    }
+    let _guard = DirectMuxGuard(mux.clone());
     loop {
         tokio::select! {
             acc = mux.accept() => {

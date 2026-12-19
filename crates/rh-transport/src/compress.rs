@@ -64,7 +64,7 @@ pub async fn compress_stream(inner: BoxedIo) -> BoxedIo {
         Box<dyn tokio::io::AsyncRead + Send + Unpin>,
         Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
     ) = match crate::split_boxed_io(inner) {
-        Ok((r, w)) => (Box::new(r), Box::new(w)),
+        Ok((r, w)) => (r, w),
         Err(io) => {
             note_split_fallback();
             let (r, w) = tokio::io::split(io);
@@ -311,7 +311,8 @@ where
             if expected > MAX_DECOMPRESSED_CHUNK {
                 break 'pump;
             }
-            // 常态 ≤64KiB,永远走不到扩容;只有对端发来 >64KiB 的单块才会长一次。
+            // 常态 ≤64KiB,永远走不到扩容;只有对端发来 >64KiB 的单块才会长一次,
+            // 写完后若超过 4×MAX_UNCOMPRESSED_CHUNK 则缩回常态,避免 4MiB 缓冲永久滞留。
             if out.len() < expected {
                 out.resize(expected, 0);
             }
@@ -323,10 +324,18 @@ where
                 }
                 Err(_) => break 'pump,
             }
+            if out.len() > MAX_UNCOMPRESSED_CHUNK * 4 {
+                out.truncate(MAX_UNCOMPRESSED_CHUNK);
+                out.shrink_to_fit();
+            }
             rbuf.advance(total);
         }
         // ---- 补读 ----
-        rbuf.reserve(want);
+        // 保证至少有 READ_CHUNK/4(32KiB)尾部空余再 read_buf,防止 rbuf 推进至末尾
+        // 时仅剩几百字节导致连续退化为小包读取;rbuf 独占持有,reserve 会原地 memmove
+        // 复位且零堆分配。
+        let min_spare = want.max(READ_CHUNK / 4);
+        rbuf.reserve(min_spare);
         match src.read_buf(&mut rbuf).await {
             // EOF:缓冲已空 = 对端正常收尾;还挂着字节 = 半截帧中止。
             // 两者对上层同貌(pump 退出、读端见 EOF),与旧实现语义一致。

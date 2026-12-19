@@ -94,6 +94,9 @@ pub struct AppState {
     /// max_mux_streams 共同决定)。修前 route_data_stream 每通道一次
     /// 全局 limits RwLock 读;热改保存点同步 store(见 api.rs)。
     pub data_conn_limit: Arc<std::sync::atomic::AtomicUsize>,
+    /// TCP 池等待超时毫秒数原子缓存(limits.pool_wait_timeout_ms 快照;
+    /// get_channel 池未命中路径热读,避免每条等待连接争全局 limits RwLock)。
+    pub pool_wait_timeout_ms: Arc<std::sync::atomic::AtomicU64>,
     /// F2 每客户端用量/配额缓存。
     pub client_usage: Arc<dashmap::DashMap<String, Arc<ClientUsage>>>,
     /// M3 服务端终结证书(SNI 匹配;certs 表变更后整体重建)。
@@ -409,6 +412,9 @@ impl AppState {
         let data_conn_limit = Arc::new(std::sync::atomic::AtomicUsize::new(
             cfg.limits.data_conn_limit(),
         ));
+        let pool_wait_timeout_ms = Arc::new(std::sync::atomic::AtomicU64::new(
+            cfg.limits.pool_wait_timeout_ms,
+        ));
         let proxies = Arc::new(ProxyManager::new(cfg.clone(), hot.clone()));
         let (ssh_tx, ssh_rx) = tokio::sync::watch::channel(0u64);
         let jwt_secret = cfg
@@ -439,6 +445,7 @@ impl AppState {
             mux_streams,
             udp_sessions_limit,
             data_conn_limit,
+            pool_wait_timeout_ms,
             client_usage: Arc::new(dashmap::DashMap::new()),
             certs: Arc::new(RwLock::new(Vec::new())),
             ssh_watch: (ssh_tx, Arc::new(ssh_rx)),
@@ -885,24 +892,19 @@ impl ProxyState {
     }
 }
 
+struct TcpPoolInner {
+    ready: VecDeque<(u64, u64, BoxedIo)>,
+    /// FIFO 等待者队列:先到先交付,消除 LIFO 饥饿与死 waiter 不顺延问题。
+    waiters: VecDeque<(u64, tokio::sync::oneshot::Sender<BoxedIo>)>,
+}
+
 /// TCP 数据通道池(每代理)。
 pub struct TcpPool {
-    /// 就绪通道(已完成 DATA_CHANNEL_HELLO,等待 START_FORWARD)。
-    /// 元组:(建立该通道的会话 epoch, request_id, io)
-    ///
-    /// round-34:`Vec` → `VecDeque`,取用从 `pop()`(LIFO)改为
-    /// `pop_front()`(FIFO)。修前每次取走的是**最后**建好的那条通道,
-    /// 而"最后建好"的那条往往正是刚刚预热完成、尚未被任何流量验证过的;
-    /// 先建好的通道则长期沉底,直到过期才被驱逐。FIFO 让每条通道都被
-    /// 均匀使用一次,连接年龄分布稳定、不易出现"陈旧通道被突然启用"。
-    ///
-    /// 注:池内每条通道都是一条独立 yamux 流,单条流的在途字节数在服务端
-    /// 这一侧不可观测(流是透明的 `BoxedIo`,不带 carrier 归属),故本轮
-    /// 采用任务给出的 FIFO 选项,而非按在途字节做最小负载选择。
-    pub ready: Mutex<VecDeque<(u64, u64, BoxedIo)>>,
-    /// 等待用户连接的等待者(用户连接先到)。带唯一 id:超时按 id 精确移除,
-    /// 不得误删其他等待者(LIFO pop 会删错对象)。
-    pub waiters: Mutex<Vec<(u64, tokio::sync::oneshot::Sender<BoxedIo>)>>,
+    /// 就绪通道与等待队列共用单把同步锁(无锁内 `.await`),既消除两锁竞态窗口,
+    /// 又避免 `tokio::sync::Mutex` 的异步调度开销。
+    inner: std::sync::Mutex<TcpPoolInner>,
+    /// `ready.len()` 的原子镜像,供 API 与补池快速路径无锁读取。
+    ready_len: std::sync::atomic::AtomicUsize,
     /// 池容量(池中+在途 ≤ pool_size)。
     pub size: usize,
     /// 在途请求数。
@@ -917,8 +919,11 @@ pub struct TcpPool {
 impl TcpPool {
     pub fn new(size: usize) -> Self {
         Self {
-            ready: Mutex::new(VecDeque::new()),
-            waiters: Mutex::new(Vec::new()),
+            inner: std::sync::Mutex::new(TcpPoolInner {
+                ready: VecDeque::new(),
+                waiters: VecDeque::new(),
+            }),
+            ready_len: std::sync::atomic::AtomicUsize::new(0),
             size,
             inflight: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
@@ -926,9 +931,204 @@ impl TcpPool {
         }
     }
 
-    /// 移除指定 id 的等待者(超时/签发失败路径)。
-    pub async fn remove_waiter(&self, id: u64) {
-        self.waiters.lock().await.retain(|(wid, _)| *wid != id);
+    /// 当前就绪通道数(无锁快照)。
+    #[inline]
+    pub fn ready_len(&self) -> usize {
+        self.ready_len.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 原子快速判定是否需要补池(`ready + inflight < size`)。
+    #[inline]
+    pub fn needs_refill(&self) -> bool {
+        let ready = self.ready_len() as u64;
+        let inflight = self.inflight.load(std::sync::atomic::Ordering::Acquire);
+        ready.saturating_add(inflight) < self.size as u64
+    }
+
+    /// 锁内完成 epoch 认领并一次性预占所需补池名额 `n`,返回实际抢到的名额(0 = 无需补池)。
+    /// 彻底消除并发 `tcp_refill` 间的 TOCTOU 超额签发与多余 `tokio::spawn`。
+    pub fn reserve_refill(&self, sess_epoch: u64) -> u64 {
+        use std::sync::atomic::Ordering;
+        let (dropped, deficit) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let dropped = self.claim_epoch_locked(&mut g, sess_epoch);
+            let owner = self.epoch.load(Ordering::Relaxed);
+            if owner != 0 && owner != sess_epoch {
+                (dropped, 0)
+            } else {
+                let ready = g.ready.len() as u64;
+                let want = self.size as u64;
+                let inflight = self.inflight.load(Ordering::Acquire);
+                let deficit = want.saturating_sub(ready.saturating_add(inflight));
+                if deficit > 0 {
+                    self.inflight.fetch_add(deficit, Ordering::AcqRel);
+                }
+                (dropped, deficit)
+            }
+        };
+        drop(dropped);
+        deficit
+    }
+
+    /// 归还若干个预占但未签发/已失败的 inflight 名额(饱和减,防新 epoch 清零后下溢)。
+    #[inline]
+    pub fn release_inflight(&self, count: u64) {
+        use std::sync::atomic::Ordering;
+        if count == 0 {
+            return;
+        }
+        let _ = self
+            .inflight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_sub(count))
+            });
+    }
+
+    /// 清空全部就绪通道(锁外 drop IO 对象)。
+    pub fn clear_ready(&self) {
+        let dropped: Vec<_> = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let drained = g.ready.drain(..).collect();
+            self.ready_len
+                .store(0, std::sync::atomic::Ordering::Release);
+            drained
+        };
+        drop(dropped);
+    }
+
+    /// 锁内单调推进 epoch:先驱逐旧 ready 并清零 ready_len/inflight,最后 Release 发布 epoch,
+    /// 确保锁外 Acquire 观察到新 epoch 时状态已完全就绪。
+    fn claim_epoch_locked(
+        &self,
+        g: &mut TcpPoolInner,
+        sess_epoch: u64,
+    ) -> Vec<(u64, u64, BoxedIo)> {
+        use std::sync::atomic::Ordering;
+        if sess_epoch <= self.epoch.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let mut dropped = Vec::new();
+        let mut keep = VecDeque::with_capacity(g.ready.len());
+        for entry in g.ready.drain(..) {
+            if entry.0 == sess_epoch {
+                keep.push_back(entry);
+            } else {
+                dropped.push(entry);
+            }
+        }
+        g.ready = keep;
+        self.ready_len.store(g.ready.len(), Ordering::Release);
+        // B1:换 epoch 必须清零旧会话在途计数,防池永久饥饿;且必须在发布新 epoch 之前完成。
+        self.inflight.store(0, Ordering::Release);
+        self.epoch.store(sess_epoch, Ordering::Release);
+        dropped
+    }
+
+    /// 锁内完成 epoch 认领并尝试 FIFO 弹出一条匹配当前 epoch 的就绪通道;
+    /// 若无就绪通道则在同一临界区内原子登记 waiter 并预增 `inflight += 1`,
+    /// 彻底消除 ready/waiters 丢唤醒窗口以及 `claim_epoch` 清零 `inflight` 竞态。
+    pub fn pop_ready_or_wait(
+        &self,
+        sess_epoch: u64,
+    ) -> Result<BoxedIo, (u64, tokio::sync::oneshot::Receiver<BoxedIo>)> {
+        use std::sync::atomic::Ordering;
+        let mut stale = Vec::new();
+        let (claimed_dropped, res) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let claimed_dropped = self.claim_epoch_locked(&mut g, sess_epoch);
+            let owner = self.epoch.load(Ordering::Relaxed);
+            let mut hit = None;
+            while let Some((epoch, _rid, s)) = g.ready.pop_front() {
+                if epoch == owner {
+                    hit = Some(s);
+                    break;
+                }
+                stale.push(s);
+            }
+            self.ready_len.store(g.ready.len(), Ordering::Release);
+            let res = match hit {
+                Some(s) => Ok(s),
+                None => {
+                    let (tx, rx) = tokio::sync::oneshot::channel::<BoxedIo>();
+                    let waiter_id = self.waiter_seq.fetch_add(1, Ordering::Relaxed);
+                    g.waiters.push_back((waiter_id, tx));
+                    self.inflight.fetch_add(1, Ordering::AcqRel);
+                    Err((waiter_id, rx))
+                }
+            };
+            (claimed_dropped, res)
+        };
+        drop(claimed_dropped);
+        drop(stale);
+        res
+    }
+
+    /// 通道抵达:与 `claim_epoch` 在同一锁内互斥校验 epoch、饱和递减 inflight 并 FIFO
+    /// 顺延交付给首个存活 waiter(跳过已超时放弃的死 waiter);若无存活 waiter 则入 `ready`。
+    /// 返回 `true` 表示属于当前会话且已处理,`false` 表示旧会话晚到通道已丢弃。
+    pub fn deliver_or_push(&self, epoch: u64, request_id: u64, mut stream: BoxedIo) -> bool {
+        use std::sync::atomic::Ordering;
+        let (accepted, overflow): (bool, Option<BoxedIo>) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let owner = self.epoch.load(Ordering::Relaxed);
+            if owner != 0 && owner != epoch {
+                (false, Some(stream))
+            } else {
+                let _ = self
+                    .inflight
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                        Some(v.saturating_sub(1))
+                    });
+                let overflow = loop {
+                    match g.waiters.pop_front() {
+                        Some((_, tx)) => match tx.send(stream) {
+                            Ok(()) => break None,
+                            Err(returned) => {
+                                // 该 waiter 已超时放弃:顺延尝试下一个存活 waiter
+                                stream = returned;
+                            }
+                        },
+                        None => {
+                            if g.ready.len() < self.size {
+                                g.ready.push_back((epoch, request_id, stream));
+                                self.ready_len.store(g.ready.len(), Ordering::Release);
+                                break None;
+                            } else {
+                                break Some(stream);
+                            }
+                        }
+                    }
+                };
+                (true, overflow)
+            }
+        };
+        drop(overflow);
+        accepted
+    }
+
+    /// 移除指定 id 的等待者(超时/签发失败/过期钩子路径,同步免 spawn)。
+    pub fn remove_waiter(&self, id: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.waiters.retain(|(wid, _)| *wid != id);
+    }
+
+    /// 测试辅助:压入一条就绪通道并同步 ready_len。
+    #[cfg(test)]
+    pub fn push_ready_for_test(&self, epoch: u64, request_id: u64, stream: BoxedIo) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.ready.push_back((epoch, request_id, stream));
+        self.ready_len
+            .store(g.ready.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 测试辅助:FIFO 弹出一条原始就绪记录。
+    #[cfg(test)]
+    pub fn pop_ready_raw_for_test(&self) -> Option<(u64, u64, BoxedIo)> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let item = g.ready.pop_front();
+        self.ready_len
+            .store(g.ready.len(), std::sync::atomic::Ordering::Relaxed);
+        item
     }
 }
 
@@ -953,7 +1153,7 @@ pub struct ProxyRuntime {
     /// 新绑定就撞 `EADDRINUSE`(api.rs 拆完立刻重建的路径实测偶发)。
     /// 重建前带超时 await 它收敛,消除这个窗口。
     pub serve_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    pub pool: Mutex<Option<Arc<TcpPool>>>,
+    pub pool: std::sync::OnceLock<Arc<TcpPool>>,
     /// UDP pump 通道投递。
     pub udp_new_channel_tx: Mutex<Option<tokio::sync::mpsc::Sender<BoxedIo>>>,
     /// F1 分规则计量(用户侧口径;进程内存量,重启归零)。
@@ -988,6 +1188,9 @@ pub struct ProxyRuntime {
     /// 全仓无 `remove_label_values`,IntGaugeVec 子项按 proxy_id 无界累积,
     /// 长跑 + 频繁建删规则时内存与 /metrics 输出持续增长(teardown 已回收)。
     pub metrics_label: String,
+    /// 缓存已解析的 TCP 连接数 IntGauge 句柄(RwLock:热路径多核共享读锁,
+    /// 消除 Mutex 独占争用与每连接 2 次全局 IntGaugeVec 哈希查找)。
+    tcp_conn_gauge: std::sync::RwLock<Option<prometheus::IntGauge>>,
     /// R7:所属客户端的用量条目缓存(OnceLock 惰性填充,不改 new() 签名)。
     /// client_id 规则生命周期内不变;配额更新经 set_quota 原地改同一对象,
     /// 缓存 Arc 不会读到旧值。修前每条 TCP 连接(vhost HTTP 为每请求)
@@ -1027,10 +1230,11 @@ impl ProxyRuntime {
             group_key_cache: std::sync::Mutex::new(group_key_cache),
             http_upstream: crate::vhost::UpstreamPool::default(),
             serve_handle: Mutex::new(None),
-            pool: Mutex::new(None),
+            pool: std::sync::OnceLock::new(),
             udp_new_channel_tx: Mutex::new(None),
             udp_reject_log: crate::data::UdpRejectLog::default(),
             metrics_label: id.to_string(),
+            tcp_conn_gauge: std::sync::RwLock::new(None),
             usage_cache: std::sync::OnceLock::new(),
             warm_session: std::sync::Mutex::new(None),
         }
@@ -1052,6 +1256,42 @@ impl ProxyRuntime {
         self.usage_cache
             .get_or_init(|| state.client_usage(&self.client_id))
             .clone()
+    }
+
+    /// 取缓存的 TCP 连接数 IntGauge 句柄(命中走共享读锁,仅冷启动/重连首次走写锁)。
+    pub fn tcp_conn_gauge(&self, metrics: &Metrics) -> prometheus::IntGauge {
+        if let Some(ref gauge) = *self
+            .tcp_conn_gauge
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return gauge.clone();
+        }
+        let mut g = self
+            .tcp_conn_gauge
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref gauge) = *g {
+            return gauge.clone();
+        }
+        let gauge = metrics
+            .connections
+            .with_label_values(&[self.metrics_label.as_str(), "tcp"]);
+        *g = Some(gauge.clone());
+        gauge
+    }
+
+    /// 在写锁临界区内原子清空缓存并从 registry 移除 TCP 连接数 gauge,
+    /// 彻底杜绝并发连接在清空与 remove 之间回填旧句柄导致重连后指标丢失的竞态。
+    pub fn remove_tcp_conn_gauge(&self, metrics: &Metrics) {
+        let mut g = self
+            .tcp_conn_gauge
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = None;
+        let _ = metrics
+            .connections
+            .remove_label_values(&[self.metrics_label.as_str(), "tcp"]);
     }
 
     pub async fn set_state(&self, s: ProxyState, reason: &str) {
@@ -1515,7 +1755,15 @@ impl ProxyManager {
         if empty {
             g.serve_cancel.read().await.cancel();
             g.listener_bound
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+                .store(false, std::sync::atomic::Ordering::Release);
+            // 仅当无人持有该 GroupRuntime 引用(map 1 + 局部 g 1 = 2)、未绑定共享监听
+            // 且仍为空时才摘除,防止与并发 tcp_bind_and_serve / group_entry 产生分裂实例。
+            self.groups.remove_if(key, |_, v| {
+                Arc::ptr_eq(v, &g)
+                    && Arc::strong_count(v) == 2
+                    && !v.listener_bound.load(std::sync::atomic::Ordering::Acquire)
+                    && v.members.try_read().is_ok_and(|m| m.is_empty())
+            });
         }
     }
 
@@ -1833,6 +2081,44 @@ impl AppState {
     ) -> Option<u64> {
         self.issue_create_channel_with(sess, entity, purpose, None)
             .await
+    }
+
+    /// 同步快路径签发数据通道请求:直接 `try_send` 入控制队列,零 `.await` 零 `tokio::spawn`。
+    /// - `Ok(rid)`:已成功入队;
+    /// - `Err(true)`:队列瞬时满(pending 已静默清理,调用方转交异步 `issue_refill_batch`);
+    /// - `Err(false)`:会话队列已关闭(pending 已静默清理,调用方归还 inflight)。
+    pub fn try_issue_create_channel_with(
+        &self,
+        sess: &Arc<Session>,
+        entity: ChannelEntity,
+        purpose: crate::session::RequestPurpose,
+        on_expire: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<u64, bool> {
+        let rid = sess.alloc_request_id();
+        sess.add_pending_request_sync(
+            rid,
+            crate::session::PendingRequest {
+                expires: Instant::now() + std::time::Duration::from_secs(10),
+                purpose,
+                on_expire,
+            },
+        );
+        let msg = ServerMessage::CreateDataChannel(CreateDataChannel {
+            request_id: rid,
+            entity,
+        });
+        match sess.queue_tx.try_send(msg) {
+            Ok(()) => Ok(rid),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                // 消息未入队:同步摘除 pending,消除跨 spawn 悬空 pending 双减窗口
+                sess.take_pending_request_quiet_sync(rid);
+                Err(true)
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                sess.take_pending_request_quiet_sync(rid);
+                Err(false)
+            }
+        }
     }
 
     /// 同 [`Self::issue_create_channel`],但可指定**过期回收钩子**。

@@ -26,6 +26,134 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// 代理服务端类取**用户请求里的目的地**。线路上的 `StartForward.target_*`
 /// 对任何插件都不参与决策 —— 从前 `http_proxy`/`socks5` 拿它当目标,
 /// 才有了「连代理 → CONNECT 代理自己」的自指 bug。
+/// 是否支持零 duplex 直通服务(非 UnixDomainSocket 的内存态插件)。
+pub fn supports_direct_serve(plugin: &PluginSpec) -> bool {
+    !matches!(plugin, PluginSpec::UnixDomainSocket { .. })
+}
+
+/// 直接在通道 `io` 上运行插件会话(免除中间 128KiB `tokio::io::duplex` 与双份拷贝),
+/// 且 HTTP/SOCKS5 代理中继阶段可直接复用 `relay_stream` 的零拷贝 chunk/splice 快路径。
+pub async fn serve_plugin_direct(
+    plugin: &PluginSpec,
+    io: BoxedIo,
+    relay_mode: &str,
+) -> anyhow::Result<()> {
+    match plugin {
+        PluginSpec::UnixDomainSocket { .. } => {
+            anyhow::bail!("unix_domain_socket does not use direct plugin serve")
+        }
+        PluginSpec::HttpProxy {
+            http_user,
+            http_password,
+        } => {
+            let expected = expected_credential(&basic_auth(http_user, http_password));
+            serve_http_proxy(io, expected, relay_mode).await;
+            Ok(())
+        }
+        PluginSpec::Socks5 { user, password } => {
+            let expected = expected_credential(&basic_auth(user, password));
+            serve_socks5(io, expected, relay_mode).await;
+            Ok(())
+        }
+        PluginSpec::StaticFile {
+            local_path,
+            strip_prefix,
+            http_user,
+            http_password,
+        } => {
+            serve_static_file(
+                io,
+                std::path::PathBuf::from(local_path),
+                strip_prefix.clone(),
+                basic_auth(http_user, http_password),
+            )
+            .await;
+            Ok(())
+        }
+        PluginSpec::Https2Http {
+            local_addr,
+            crt_path,
+            key_path,
+            host_rewrite,
+            request_headers,
+        }
+        | PluginSpec::Https2Https {
+            local_addr,
+            crt_path,
+            key_path,
+            host_rewrite,
+            request_headers,
+        } => {
+            let tls = tls_acceptor(crt_path, key_path)?;
+            let upstream_tls = matches!(plugin, PluginSpec::Https2Https { .. });
+            serve_tls_term(
+                tls,
+                io,
+                local_addr.clone(),
+                upstream_tls,
+                host_rewrite.clone(),
+                request_headers.clone(),
+            )
+            .await;
+            Ok(())
+        }
+        PluginSpec::Http2Https {
+            local_addr,
+            host_rewrite,
+            request_headers,
+        } => {
+            let up = connect_upstream(local_addr, true).await?;
+            let mut chan = io;
+            if rewrite_and_splice(&mut chan, up, host_rewrite, request_headers)
+                .await
+                .is_err()
+            {
+                let _ = chan.shutdown().await;
+            }
+            Ok(())
+        }
+        PluginSpec::Http2Http {
+            local_addr,
+            host_rewrite,
+            request_headers,
+        } => {
+            let up = connect_upstream(local_addr, false).await?;
+            let mut chan = io;
+            if rewrite_and_splice(&mut chan, up, host_rewrite, request_headers)
+                .await
+                .is_err()
+            {
+                let _ = chan.shutdown().await;
+            }
+            Ok(())
+        }
+        PluginSpec::Tls2Raw {
+            local_addr,
+            crt_path,
+            key_path,
+        } => {
+            let tls = tls_acceptor(crt_path, key_path)?;
+            serve_tls2raw(tls, io, local_addr.clone()).await;
+            Ok(())
+        }
+    }
+}
+
+/// 通道侧 TLS 终结 → 复用 `connect_upstream`(含 DNS 缓存与 TCP_NODELAY)直连明文上游。
+async fn serve_tls2raw(tls: Arc<tokio_rustls::TlsAcceptor>, io: BoxedIo, local_addr: String) {
+    let Ok(mut tls_stream) = tls.accept(io).await else {
+        return;
+    };
+    let Ok(mut up) = connect_upstream(&local_addr, false).await else {
+        let _ = tls_stream.shutdown().await;
+        return;
+    };
+    let _ =
+        tokio::io::copy_bidirectional_with_sizes(&mut tls_stream, &mut up, 64 * 1024, 64 * 1024)
+            .await;
+}
+
+/// 按插件类型拨出本地目标 IO(保留供 UnixDomainSocket、限速/PROXY 头回退及单测使用)。
 pub async fn dial_plugin(plugin: &PluginSpec) -> anyhow::Result<BoxedIo> {
     match plugin {
         PluginSpec::UnixDomainSocket { unix_path } => {
@@ -53,7 +181,7 @@ pub async fn dial_plugin(plugin: &PluginSpec) -> anyhow::Result<BoxedIo> {
         } => {
             let (a, b) = tokio::io::duplex(64 * 1024);
             tokio::spawn(serve_static_file(
-                b,
+                Box::new(b),
                 std::path::PathBuf::from(local_path),
                 strip_prefix.clone(),
                 basic_auth(http_user, http_password),
@@ -79,7 +207,7 @@ pub async fn dial_plugin(plugin: &PluginSpec) -> anyhow::Result<BoxedIo> {
             let (a, b) = tokio::io::duplex(64 * 1024);
             tokio::spawn(serve_tls_term(
                 tls,
-                b,
+                Box::new(b),
                 local_addr.clone(),
                 upstream_tls,
                 host_rewrite.clone(),
@@ -105,29 +233,7 @@ pub async fn dial_plugin(plugin: &PluginSpec) -> anyhow::Result<BoxedIo> {
             let tls = tls_acceptor(crt_path, key_path)?;
             let local_addr = local_addr.to_string();
             let (a, b) = tokio::io::duplex(64 * 1024);
-            tokio::spawn(async move {
-                let Ok(tls_stream) = tls.accept(b).await else {
-                    return;
-                };
-                // 拨号必须有界:修前无超时,目标不可达时这个任务会长期占用
-                // 一对 duplex 半与 TLS 会话(客户端只看到"连上了但不通")。
-                let Ok(Ok(up)) = tokio::time::timeout(
-                    PLUGIN_DIAL_TIMEOUT,
-                    tokio::net::TcpStream::connect(&local_addr),
-                )
-                .await
-                else {
-                    return;
-                };
-                rh_transport::configure_user_tcp(&up);
-                let mut t = tls_stream;
-                let mut u = up;
-                // 与同文件 cp/copy_limited 的 64KiB 口径对齐;默认 8KiB 会让
-                // 双向各付 8 倍的读侧 syscall 与 await 轮次。
-                let _ =
-                    tokio::io::copy_bidirectional_with_sizes(&mut t, &mut u, 64 * 1024, 64 * 1024)
-                        .await;
-            });
+            tokio::spawn(serve_tls2raw(tls, Box::new(b), local_addr));
             Ok(Box::new(a))
         }
     }
@@ -258,8 +364,8 @@ fn serve_proxy(proto: ProxyProtocol, user: &str, pass: &str) -> anyhow::Result<B
     let expected = expected_credential(&basic_auth(user, pass));
     tokio::spawn(async move {
         match proto {
-            ProxyProtocol::Http => serve_http_proxy(session, expected).await,
-            ProxyProtocol::Socks5 => serve_socks5(session, expected).await,
+            ProxyProtocol::Http => serve_http_proxy(Box::new(session), expected, "").await,
+            ProxyProtocol::Socks5 => serve_socks5(Box::new(session), expected, "").await,
         }
     });
     Ok(Box::new(chan))
@@ -304,8 +410,8 @@ async fn dial_proxy_destination(host: &str, port: u16) -> anyhow::Result<BoxedIo
 /// EOF 时立刻关掉另一侧的两个方向,丢掉「用户半关闭写、还在等响应」的
 /// 合法用法;`splice` 是项目里统一的半关闭语义,且能走无锁拆半 /
 /// 内核 splice 快路径。
-async fn splice_session(chan: tokio::io::DuplexStream, remote: BoxedIo) {
-    crate::forward::splice(Box::new(chan), remote, None).await;
+async fn splice_session(chan: BoxedIo, remote: BoxedIo, relay_mode: &str) {
+    crate::forward::relay_stream_unprobed(chan, remote, relay_mode).await;
 }
 
 /// 把「已多读的用户字节」先送给目的地,再开始双向搬运。
@@ -313,14 +419,14 @@ async fn splice_session(chan: tokio::io::DuplexStream, remote: BoxedIo) {
 /// `read_http_head` 一次读 4KiB,很可能把 `CONNECT` 之后紧跟的 TLS
 /// ClientHello 一起读进来;丢掉就会表现为「隧道建立了但 https 握手
 /// 永远超时」。
-async fn finish_session(chan: tokio::io::DuplexStream, remote: BoxedIo, leftover: Vec<u8>) {
+async fn finish_session(chan: BoxedIo, remote: BoxedIo, leftover: Vec<u8>, relay_mode: &str) {
     if leftover.is_empty() {
-        splice_session(chan, remote).await;
+        splice_session(chan, remote, relay_mode).await;
         return;
     }
     let mut remote = remote;
     if remote.write_all(&leftover).await.is_ok() {
-        splice_session(chan, remote).await;
+        splice_session(chan, remote, relay_mode).await;
     }
 }
 
@@ -387,8 +493,8 @@ struct HttpProxyRequest {
 }
 
 /// 读一条代理客户端请求(请求行 + 头)并解析。
-async fn read_proxy_request(
-    io: &mut tokio::io::DuplexStream,
+async fn read_proxy_request<R: tokio::io::AsyncRead + Unpin>(
+    io: &mut R,
 ) -> Result<HttpProxyRequest, HttpProxyError> {
     let buf = tokio::time::timeout(PROXY_HANDSHAKE_TIMEOUT, read_http_head(io, 64 * 1024))
         .await
@@ -534,8 +640,8 @@ fn rewrite_proxy_request_head(head: &[u8]) -> Vec<u8> {
 }
 
 /// 写一个最小 HTTP 应答并关闭连接。
-async fn write_proxy_status(
-    io: &mut tokio::io::DuplexStream,
+async fn write_proxy_status<W: tokio::io::AsyncWrite + Unpin>(
+    io: &mut W,
     code: u16,
     reason: &str,
     extra: &str,
@@ -552,7 +658,7 @@ async fn write_proxy_status(
 /// 一条通道只服务一次请求:CONNECT 成功后连接变成裸隧道,HTTP 语义到此
 /// 结束(与 frp 的 `handleConnectReq` 一致);普通请求转发完一问一答后
 /// 也随 `Connection: close` 收工。
-async fn serve_http_proxy(mut io: tokio::io::DuplexStream, expected: Option<String>) {
+async fn serve_http_proxy(mut io: BoxedIo, expected: Option<String>, relay_mode: &str) {
     let req = match read_proxy_request(&mut io).await {
         Ok(v) => v,
         Err(HttpProxyError::Status(code, reason)) => {
@@ -607,7 +713,7 @@ async fn serve_http_proxy(mut io: tokio::io::DuplexStream, expected: Option<Stri
     {
         return;
     }
-    finish_session(io, remote, req.leftover).await;
+    finish_session(io, remote, req.leftover, relay_mode).await;
 }
 
 // ---- SOCKS5 ----
@@ -626,7 +732,7 @@ async fn serve_http_proxy(mut io: tokio::io::DuplexStream, expected: Option<Stri
 /// `commandNotSupported`,frp 侧也没有任何补救。
 ///
 /// 完整证据见 `docs/not-supported.md` §1/§2。**不要再把这两项当待办。**
-async fn serve_socks5(mut io: tokio::io::DuplexStream, expected: Option<String>) {
+async fn serve_socks5(mut io: BoxedIo, expected: Option<String>, relay_mode: &str) {
     match socks5_handshake(&mut io, &expected).await {
         Ok((host, port)) => {
             let mut remote = match dial_proxy_destination(&host, port).await {
@@ -643,7 +749,7 @@ async fn serve_socks5(mut io: tokio::io::DuplexStream, expected: Option<String>)
             }
             // 握手阶段全部用 read_exact 精确读取,不会多读用户字节
             let _ = &mut remote;
-            splice_session(io, remote).await;
+            splice_session(io, remote, relay_mode).await;
         }
         Err(code) => {
             // 0xFF = 握手早期就该断开(版本不对 / 方法不可接受 / 认证失败),
@@ -666,29 +772,48 @@ const SOCKS_REP_ABORT: u8 = 0xFF;
 /// BND.ADDR/BND.PORT 固定回 `0.0.0.0:0`:隧道出口没有「对外可回连的绑定
 /// 地址」可言,填假地址反而会误导客户端去做反向连接。RFC 1928 允许客户端
 /// 忽略这两个字段(除 BIND 外)。
-async fn socks5_reply(io: &mut tokio::io::DuplexStream, rep: u8) -> std::io::Result<()> {
+async fn socks5_reply<W: tokio::io::AsyncWrite + Unpin>(
+    io: &mut W,
+    rep: u8,
+) -> std::io::Result<()> {
     io.write_all(&[0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await
 }
 
 /// 走完 SOCKS5 握手,返回(目的地 host, 端口)。
+/// 整个握手由单层总超时保护(防分步慢速攻击且免 6 次重复 timer 注册)。
 ///
 /// `Err(rep)` 里的 `rep` 是应回给客户端的 REP 码;`SOCKS_REP_ABORT` 表示
 /// 握手早期就该断开(还没到能回 REP 的阶段)。
-async fn socks5_handshake(
-    io: &mut tokio::io::DuplexStream,
+async fn socks5_handshake<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    io: &mut T,
+    expected: &Option<String>,
+) -> Result<(String, u16), u8> {
+    match tokio::time::timeout(
+        PROXY_HANDSHAKE_TIMEOUT,
+        socks5_handshake_inner(io, expected),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(SOCKS_REP_ABORT),
+    }
+}
+
+async fn socks5_handshake_inner<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    io: &mut T,
     expected: &Option<String>,
 ) -> Result<(String, u16), u8> {
     // ---- 方法协商 ----
     let mut head = [0u8; 2];
-    read_exact_timeout(io, &mut head)
+    io.read_exact(&mut head)
         .await
         .map_err(|_| SOCKS_REP_ABORT)?;
     if head[0] != 0x05 {
         return Err(SOCKS_REP_ABORT); // 不是 SOCKS5,无从应答
     }
     let mut methods = vec![0u8; head[1] as usize];
-    read_exact_timeout(io, &mut methods)
+    io.read_exact(&mut methods)
         .await
         .map_err(|_| SOCKS_REP_ABORT)?;
     // 需要认证时只接受 0x02(用户名/密码),否则只接受 0x00(免认证)
@@ -704,9 +829,7 @@ async fn socks5_handshake(
     // ---- 用户名/密码认证(RFC 1929) ----
     if want == 0x02 {
         let mut ver = [0u8; 1];
-        read_exact_timeout(io, &mut ver)
-            .await
-            .map_err(|_| SOCKS_REP_ABORT)?;
+        io.read_exact(&mut ver).await.map_err(|_| SOCKS_REP_ABORT)?;
         if ver[0] != 0x01 {
             let _ = io.write_all(&[0x01, 0x01]).await;
             return Err(SOCKS_REP_ABORT);
@@ -730,9 +853,7 @@ async fn socks5_handshake(
 
     // ---- 请求 ----
     let mut req = [0u8; 4];
-    read_exact_timeout(io, &mut req)
-        .await
-        .map_err(|_| SOCKS_REP_ABORT)?;
+    io.read_exact(&mut req).await.map_err(|_| SOCKS_REP_ABORT)?;
     if req[0] != 0x05 {
         return Err(SOCKS_REP_ABORT);
     }
@@ -743,9 +864,7 @@ async fn socks5_handshake(
     let host = match req[3] {
         0x01 => {
             let mut a = [0u8; 4];
-            read_exact_timeout(io, &mut a)
-                .await
-                .map_err(|_| SOCKS_REP_ABORT)?;
+            io.read_exact(&mut a).await.map_err(|_| SOCKS_REP_ABORT)?;
             std::net::Ipv4Addr::from(a).to_string()
         }
         0x03 => {
@@ -756,16 +875,14 @@ async fn socks5_handshake(
         }
         0x04 => {
             let mut a = [0u8; 16];
-            read_exact_timeout(io, &mut a)
-                .await
-                .map_err(|_| SOCKS_REP_ABORT)?;
+            io.read_exact(&mut a).await.map_err(|_| SOCKS_REP_ABORT)?;
             std::net::Ipv6Addr::from(a).to_string()
         }
         // 未知地址类型:REP=0x08 Address type not supported
         _ => return Err(0x08),
     };
     let mut port = [0u8; 2];
-    read_exact_timeout(io, &mut port)
+    io.read_exact(&mut port)
         .await
         .map_err(|_| SOCKS_REP_ABORT)?;
     let port = u16::from_be_bytes(port);
@@ -776,32 +893,20 @@ async fn socks5_handshake(
 }
 
 /// 读一个 SOCKS5 长度前缀字段(1 字节长度 + 内容)。
-async fn read_len_prefixed(io: &mut tokio::io::DuplexStream) -> std::io::Result<Vec<u8>> {
+async fn read_len_prefixed<R: tokio::io::AsyncRead + Unpin>(
+    io: &mut R,
+) -> std::io::Result<Vec<u8>> {
     let mut len = [0u8; 1];
-    read_exact_timeout(io, &mut len).await?;
+    io.read_exact(&mut len).await?;
     let mut buf = vec![0u8; len[0] as usize];
-    read_exact_timeout(io, &mut buf).await?;
+    io.read_exact(&mut buf).await?;
     Ok(buf)
-}
-
-/// 带超时的 `read_exact`:握手阶段用户迟迟不发数据时必须能放弃。
-async fn read_exact_timeout(
-    io: &mut tokio::io::DuplexStream,
-    buf: &mut [u8],
-) -> std::io::Result<()> {
-    match tokio::time::timeout(PROXY_HANDSHAKE_TIMEOUT, io.read_exact(buf)).await {
-        Ok(r) => r.map(|_| ()),
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "proxy handshake timeout",
-        )),
-    }
 }
 
 // ---------------- static_file(最小 HTTP/1.1 文件服务) ----------------
 
 async fn serve_static_file(
-    mut io: tokio::io::DuplexStream,
+    mut io: BoxedIo,
     root: std::path::PathBuf,
     strip_prefix: String,
     auth: Option<(String, String)>,
@@ -815,17 +920,26 @@ async fn serve_static_file(
         .await
         .unwrap_or_else(|_| root.clone());
     loop {
-        // 读请求头(上限 64KiB;超限应答 431,与旧行为一致)
-        let buf = match read_http_head(&mut io, 64 * 1024).await {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                let _ = write_simple(&mut io, 431, "Request Header Too Large", b"").await;
-                return;
-            }
-            Err(_) => return, // EOF / IO 错误:与旧实现同样直接结束
-        };
-        let head_end = buf.len();
-        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        // 读请求头(上限 64KiB + 超时兜底;超限应答 431,与旧行为一致)
+        let buf =
+            match tokio::time::timeout(PROXY_HANDSHAKE_TIMEOUT, read_http_head(&mut io, 64 * 1024))
+                .await
+            {
+                Ok(Ok(b)) => b,
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    let _ = write_simple(&mut io, 431, "Request Header Too Large", b"").await;
+                    break;
+                }
+                Ok(Err(_)) | Err(_) => break, // EOF / IO 错误 / 超时:直接结束
+            };
+        // 精确切分头部与同包已读入的 body 字节,避免后续 drain 重复等待已读字节
+        let actual_head_end = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4)
+            .unwrap_or(buf.len());
+        let already_read_body = buf.len() - actual_head_end;
+        let head = String::from_utf8_lossy(&buf[..actual_head_end]).into_owned();
         let mut lines = head.split("\r\n");
         let req_line = lines.next().unwrap_or("");
         let method = req_line.split(' ').next().unwrap_or("");
@@ -841,43 +955,63 @@ async fn serve_static_file(
             }
         }
         // ★只支持 GET/HEAD,且必须把请求体读掉。
-        //
-        // 修前不区分方法、也不看 `Content-Length`:客户端发 POST 时 body 会
-        // 留在 duplex 缓冲里,被当作**下一个请求**的起始解析 —— 表现为
-        // keep-alive 连接上后续请求全部错乱(或直接 400)。
-        // 静态文件服务没有 POST 语义,直接 405 + `Connection: close` 最安全,
-        // 并读掉 body 保证即使客户端不遵守 close 也不会污染后续解析。
         let body_len: usize = headers
             .iter()
             .find(|(k, _)| k == "content-length")
             .and_then(|(_, v)| v.parse().ok())
             .unwrap_or(0);
+        const MAX_DRAIN_BODY: usize = 1024 * 1024;
         if method != "GET" && method != "HEAD" {
-            // 读掉请求体(有界:超过 1MiB 直接断开,避免被大 body 拖住)
-            let mut left = body_len;
-            let mut sink = [0u8; 8192];
-            while left > 0 {
-                let want = left.min(sink.len());
-                use tokio::io::AsyncReadExt as _;
-                match io.read(&mut sink[..want]).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => left -= n,
-                }
+            // 读掉请求体(真正执行 1MiB 上限 + 整段总超时,并扣减头部块已读 body)
+            if body_len > MAX_DRAIN_BODY {
+                let _ = write_simple(&mut io, 405, "Method Not Allowed", b"").await;
+                break;
             }
-            let _ = write_simple(&mut io, 405, "Method Not Allowed", b"").await;
-            return;
-        }
-        // GET 也可能带 body(少见):同样读掉,避免污染后续请求
-        if body_len > 0 {
-            let mut left = body_len;
+            let mut left = body_len.saturating_sub(already_read_body);
             let mut sink = [0u8; 8192];
-            while left > 0 {
-                let want = left.min(sink.len());
-                use tokio::io::AsyncReadExt as _;
-                match io.read(&mut sink[..want]).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => left -= n,
+            let drain_ok = tokio::time::timeout(PROXY_HANDSHAKE_TIMEOUT, async {
+                while left > 0 {
+                    let want = left.min(sink.len());
+                    use tokio::io::AsyncReadExt as _;
+                    match io.read(&mut sink[..want]).await {
+                        Ok(0) => break, // 对端已半关闭:仍回 405
+                        Err(_) => return false,
+                        Ok(n) => left -= n,
+                    }
                 }
+                true
+            })
+            .await
+            .unwrap_or(false);
+            if drain_ok {
+                let _ = write_simple(&mut io, 405, "Method Not Allowed", b"").await;
+            }
+            break;
+        }
+        // GET/HEAD 也可能带 body(少见):同样受 1MiB 上限与单层总超时保护
+        if body_len > MAX_DRAIN_BODY {
+            let _ = write_simple(&mut io, 413, "Payload Too Large", b"").await;
+            break;
+        }
+        let mut left = body_len.saturating_sub(already_read_body);
+        if left > 0 {
+            let mut sink = [0u8; 8192];
+            let drain_ok = tokio::time::timeout(PROXY_HANDSHAKE_TIMEOUT, async {
+                while left > 0 {
+                    let want = left.min(sink.len());
+                    use tokio::io::AsyncReadExt as _;
+                    match io.read(&mut sink[..want]).await {
+                        Ok(0) => break,
+                        Err(_) => return false,
+                        Ok(n) => left -= n,
+                    }
+                }
+                true
+            })
+            .await
+            .unwrap_or(false);
+            if !drain_ok {
+                break;
             }
         }
         // basic auth(L-A a:恒定时间比较,与代理侧 check_proxy_auth 同口径)
@@ -894,7 +1028,7 @@ async fn serve_static_file(
                         b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"static\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     )
                     .await;
-                return;
+                break;
             }
         }
         // keep-alive(无 Connection: close 即保持)
@@ -920,13 +1054,15 @@ async fn serve_static_file(
         let decoded = percent_decode(rel);
         let mut full = root.clone();
         let mut depth = 0usize;
+        let mut forbidden = false;
         for seg in decoded.split('/') {
             match seg {
                 "" | "." => {}
                 ".." => {
                     if depth == 0 {
                         let _ = write_simple(&mut io, 403, "Forbidden", b"").await;
-                        return;
+                        forbidden = true;
+                        break;
                     }
                     depth -= 1;
                     full.pop();
@@ -936,6 +1072,9 @@ async fn serve_static_file(
                     depth += 1;
                 }
             }
+        }
+        if forbidden {
+            break;
         }
         if tokio::fs::metadata(&full)
             .await
@@ -952,7 +1091,7 @@ async fn serve_static_file(
             } else {
                 let _ = write_simple(&mut io, 404, "Not Found", b"").await;
                 if !keep {
-                    return;
+                    break;
                 }
                 continue;
             }
@@ -962,7 +1101,7 @@ async fn serve_static_file(
             _ => {
                 let _ = write_simple(&mut io, 404, "Not Found", b"").await;
                 if !keep {
-                    return;
+                    break;
                 }
                 continue;
             }
@@ -979,9 +1118,9 @@ async fn serve_static_file(
                     if keep { "keep-alive" } else { "close" }
                 );
                 if io.write_all(resp.as_bytes()).await.is_err()
-                    || copy_64k(&mut f, &mut io).await.is_err()
+                    || (method != "HEAD" && copy_64k(&mut f, &mut io).await.is_err())
                 {
-                    return;
+                    break;
                 }
             }
             Err(_) => {
@@ -989,9 +1128,11 @@ async fn serve_static_file(
             }
         }
         if !keep {
-            return;
+            break;
         }
     }
+    // 直通路径下 io 可能是 yamux 流:退出前显式 shutdown 发送有序 FIN 而非 drop RST
+    let _ = io.shutdown().await;
 }
 
 /// 静态文件体搬运:64KiB 缓冲,对齐同文件 cp/copy_limited 的口径。
@@ -1011,8 +1152,8 @@ where
     }
 }
 
-async fn write_simple(
-    io: &mut tokio::io::DuplexStream,
+async fn write_simple<W: tokio::io::AsyncWrite + Unpin>(
+    io: &mut W,
     code: u16,
     text: &str,
     body: &[u8],
@@ -1158,7 +1299,7 @@ fn tls_acceptor(crt: &str, key: &str) -> anyhow::Result<Arc<tokio_rustls::TlsAcc
 /// https2http / https2https:通道侧 TLS 终结 → 明文改写 → 上游(明文或 TLS)。
 async fn serve_tls_term(
     tls: Arc<tokio_rustls::TlsAcceptor>,
-    chan: tokio::io::DuplexStream,
+    chan: BoxedIo,
     local_addr: String,
     upstream_tls: bool,
     host_rewrite: String,
@@ -1209,11 +1350,21 @@ async fn dial_rewrite_upstream(
 }
 
 async fn connect_upstream(local_addr: &str, tls: bool) -> anyhow::Result<BoxedIo> {
-    // local_addr: host:port
-    let (host, port) = local_addr
-        .rsplit_once(':')
-        .ok_or_else(|| anyhow::anyhow!("bad local_addr {local_addr}"))?;
-    let port: u16 = port.parse()?;
+    // local_addr: host:port 或 [ipv6]:port(兼容方括号 IPv6 字面量)
+    let (host, port) = if let Some(rest) = local_addr.strip_prefix('[') {
+        let (h, after) = rest
+            .split_once(']')
+            .ok_or_else(|| anyhow::anyhow!("bad local_addr {local_addr}"))?;
+        let p = after
+            .strip_prefix(':')
+            .ok_or_else(|| anyhow::anyhow!("bad local_addr {local_addr}"))?;
+        (h, p.parse::<u16>()?)
+    } else {
+        let (h, p) = local_addr
+            .rsplit_once(':')
+            .ok_or_else(|| anyhow::anyhow!("bad local_addr {local_addr}"))?;
+        (h, p.parse::<u16>()?)
+    };
     let addr = resolve_addr(host, port).await?;
     let tcp = connect_with_timeout(addr).await?;
     if !tls {
@@ -1253,9 +1404,10 @@ async fn rewrite_and_splice<A>(
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    // 上限 64KiB(旧实现的 `buf.len() > 64 * 1024` 语义)
-    let buf = read_http_head(chan, 64 * 1024)
+    // 上限 64KiB + 超时兜底(防止半开连接永久挂起)
+    let buf = tokio::time::timeout(PROXY_HANDSHAKE_TIMEOUT, read_http_head(chan, 64 * 1024))
         .await
+        .map_err(|_| anyhow::anyhow!("request head: timeout"))?
         .map_err(|e| anyhow::anyhow!("request head: {e}"))?;
     let rewritten = rewrite_http_head(&buf, host_rewrite, headers);
     let mut up = up;

@@ -51,9 +51,10 @@ pub(crate) const MAX_FRAME_BODY_LEN: usize = crate::MIB;
 /// 不阻塞 WU 回程节奏的形态。
 const READ_RESERVE: usize = 64 * 1024;
 
-/// P2-1: staging 批量接收池化初始容量(256 KiB = 4 × 64 KiB 主力帧,
-/// 经 `crate::pool` 借用并在多帧间摊销复用)。
-const STAGING_POOL_CAP: usize = 256 * 1024;
+/// P2-1: staging 批量接收池化初始容量(260 KiB = 256 KiB + 4 KiB 帧头余量,
+/// 与 `crate::pool::LARGE_CLASS` 一致,完整容纳 1 帧 256 KiB 主力上行帧或
+/// 4 帧 64 KiB 主力下行帧,消除 12 B 帧头差额导致的每帧 512 KiB 扩容与拷贝)。
+const STAGING_POOL_CAP: usize = crate::pool::LARGE_CLASS;
 
 /// 小帧 copy-out 阈值(≤ READ_RESERVE)。goal-repair C1:帧体不完整时
 /// staging 按 `missing.max(READ_RESERVE)` 预留,交错大帧会驱动 backing
@@ -283,22 +284,35 @@ impl Staging {
             // 容量足够:BytesMut::reserve 短路返回,无任何搬移,水位保持。
             return;
         }
+        let required = len.saturating_add(additional);
         // 若此前切出的帧体切片均已释放(独占底层缓冲),先尝试原地 try_reclaim
-        // 复卷到缓冲起点并保留原 256KiB 底盘,免去出池/归池及 mimalloc 256KiB
-        // 大页跨线程反复 purge + 4KiB 缺页;若底盘曾因超大帧扩到 > STAGING_POOL_CAP
+        // 复卷到缓冲起点并保留原 260KiB 底盘,免去出池/归池及 mimalloc 大页
+        // 跨线程反复 purge + 4KiB 缺页;若底盘曾因超大帧扩到 > STAGING_POOL_CAP
         // 而当前只需常规容量,则不继续钉住超大块,回落到常规 STAGING_POOL_CAP 分配。
         if self.buf.try_reclaim(additional)
-            && (self.buf.capacity() <= STAGING_POOL_CAP || len + additional > STAGING_POOL_CAP)
+            && (self.buf.capacity() <= STAGING_POOL_CAP || required > STAGING_POOL_CAP)
         {
             self.zeroed = len;
             return;
         }
-        let new_cap = if additional >= READ_RESERVE {
-            (len + additional)
-                .max(cap.saturating_mul(2))
-                .max(STAGING_POOL_CAP)
+        let new_cap = if required <= STAGING_POOL_CAP && additional >= READ_RESERVE {
+            // 请求本身装得进标准 STAGING_POOL_CAP(260KiB):直接取标准档,
+            // 避免旧 cap*2 把正常切分尾或超大底盘回落误顶至 520KiB。
+            STAGING_POOL_CAP
         } else {
-            (len + additional).max(cap.saturating_mul(2))
+            let raw_cap = if additional >= READ_RESERVE {
+                required.max(cap.saturating_mul(2)).max(STAGING_POOL_CAP)
+            } else {
+                required.max(cap.saturating_mul(2))
+            };
+            if raw_cap <= STAGING_POOL_CAP {
+                raw_cap
+            } else if raw_cap <= STAGING_POOL_CAP * 2 {
+                STAGING_POOL_CAP * 2
+            } else {
+                // 向上对齐至 4 KiB 页边界(无溢出),避免被 split_to 截断的 cap*2 制造碎片容量
+                raw_cap.checked_next_multiple_of(4096).unwrap_or(raw_cap)
+            }
         };
         let mut nb = if new_cap >= 16 * 1024 {
             crate::pool::get(new_cap)
@@ -688,11 +702,23 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Writev2> Stream for Io<T> {
                     let body = this.read.take_body(body_len);
                     return Poll::Ready(Some(Ok(Frame { header: hdr, body })));
                 }
-                // 帧体不完整:按缺口预留
+                // 帧体不完整:优先完整预留 `need = missing.max(READ_RESERVE)` 保证每次
+                // `poll_read` 至少有 64KiB 批量读取窗口;仅当 `reserve(need)` 会撑破
+                // `STAGING_POOL_CAP`(例如 256KiB 大帧尾段)且当前底盘剩余空间 `spare >= missing`
+                // 时原地读完当前帧,避免触发 520KiB 扩容与整帧 memcpy。
                 let missing = body_len - (this.read.len() - header::HEADER_SIZE);
                 let need = missing.max(READ_RESERVE);
-                this.read.reserve(need);
-                need
+                let spare = this.read.buf.capacity() - this.read.len();
+                if spare >= need {
+                    need
+                } else if spare >= missing
+                    && this.read.len().saturating_add(need) > STAGING_POOL_CAP
+                {
+                    spare
+                } else {
+                    this.read.reserve(need);
+                    need
+                }
             } else {
                 // 帧头不完整(或 staging 空):批量预留
                 this.read.reserve(READ_RESERVE);
@@ -1720,5 +1746,113 @@ mod tests {
             STAGING_POOL_CAP,
             "超大底盘在常规 READ_RESERVE 时必须回落到 STAGING_POOL_CAP,避免长期钉死大块内存"
         );
+    }
+
+    /// 回归:连续接收 256KiB 主力上行帧(12B 帧头 + 256KiB 载荷 = 262,156B)时,
+    /// Staging 底盘(260KiB)必须一次完整容纳整帧,绝不因差 12B 扩容至 512KiB。
+    #[test]
+    fn staging_256k_frame_fits_without_512k_realloc() {
+        const FRAME_BODY: usize = 256 * 1024;
+        let mut wire = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..4u8 {
+            let body = vec![i.wrapping_mul(37).wrapping_add(11); FRAME_BODY];
+            let hdr = header::Header::data(crate::StreamId::new(1), FRAME_BODY as u32);
+            wire.extend_from_slice(&header::encode(&hdr));
+            wire.extend_from_slice(&body);
+            expected.push(body);
+        }
+        let mut io = Io::new(crate::connection::Id::next(), UninitMockIo::new(wire));
+        for (idx, exp) in expected.iter().enumerate() {
+            let f = futures::executor::block_on(io.try_next())
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing frame {idx}"));
+            assert_eq!(&f.body[..], &exp[..]);
+            assert!(
+                io.read.buf.capacity() <= STAGING_POOL_CAP,
+                "frame {idx}: staging expanded to {} > STAGING_POOL_CAP ({STAGING_POOL_CAP})",
+                io.read.buf.capacity()
+            );
+            drop(f);
+        }
+
+        // 模拟 TLS 16KiB record / TCP 64KiB 分块部分读:即使读到帧尾仅剩
+        // 12B~49KiB (< READ_RESERVE),只要 spare >= missing 就必须原地读完,
+        // 绝不得触发 520KiB 扩容。
+        struct ChunkedMockIo {
+            data: Vec<u8>,
+            pos: usize,
+            max_chunk: usize,
+        }
+        impl AsyncRead for ChunkedMockIo {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                let rem = self.data.len() - self.pos;
+                if rem == 0 {
+                    return Poll::Ready(Ok(0));
+                }
+                let n = rem.min(buf.len()).min(self.max_chunk);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Poll::Ready(Ok(n))
+            }
+        }
+        impl AsyncWrite for ChunkedMockIo {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl Writev2 for ChunkedMockIo {
+            fn poll_write2(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                a: &[u8],
+                b: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(a.len() + b.len()))
+            }
+        }
+
+        for chunk_sz in [16 * 1024, 64 * 1024] {
+            let mut wire2 = Vec::new();
+            for exp in &expected {
+                let hdr = header::Header::data(crate::StreamId::new(1), FRAME_BODY as u32);
+                wire2.extend_from_slice(&header::encode(&hdr));
+                wire2.extend_from_slice(exp);
+            }
+            let mut io2 = Io::new(
+                crate::connection::Id::next(),
+                ChunkedMockIo {
+                    data: wire2,
+                    pos: 0,
+                    max_chunk: chunk_sz,
+                },
+            );
+            for (idx, exp) in expected.iter().enumerate() {
+                let f = futures::executor::block_on(io2.try_next())
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("chunk={chunk_sz} missing frame {idx}"));
+                assert_eq!(&f.body[..], &exp[..]);
+                assert!(
+                    io2.read.buf.capacity() <= STAGING_POOL_CAP,
+                    "chunk={chunk_sz} frame {idx}: staging expanded to {} > STAGING_POOL_CAP ({STAGING_POOL_CAP})",
+                    io2.read.buf.capacity()
+                );
+                drop(f);
+            }
+        }
     }
 }

@@ -170,9 +170,10 @@ async fn async_main() -> anyhow::Result<()> {
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
-                        let freed = rh_transport::shrink_idle_pools();
+                        let freed = rh_transport::shrink_idle_pools()
+                            + udpchan::shrink_idle_udp_recv_pool();
                         if freed > 0 {
-                            tracing::debug!(freed, "idle transport buffer pool shrunk");
+                            tracing::debug!(freed, "idle transport/udp buffer pool shrunk");
                         }
                     }
                     _ = sd.cancelled() => break,

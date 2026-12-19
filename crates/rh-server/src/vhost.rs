@@ -170,6 +170,20 @@ impl<B> UpstreamPool<B> {
     pub fn clear(&self) {
         let mut v = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         v.clear();
+        if v.capacity() > 16 {
+            v.shrink_to_fit();
+        }
+    }
+
+    /// 定期回收已关闭或超过空闲时限的上游连接,避免低频 vhost 长持过期连接与 conn 任务。
+    pub fn sweep_idle(&self) -> usize {
+        let mut v = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let before = v.len();
+        v.retain(|u| !u.sender.is_closed() && u.since.elapsed() <= UPSTREAM_IDLE_TIMEOUT);
+        if v.is_empty() && v.capacity() > 16 {
+            v.shrink_to_fit();
+        }
+        before - v.len()
     }
 
     #[cfg(test)]
@@ -215,6 +229,16 @@ async fn new_upstream_sender(
     Ok(sender)
 }
 
+/// 零分配 ASCII 大小写无关子串检查。
+fn ascii_contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
 /// 判断请求是否带 `Connection: close` —— 这类请求完成后连接必须关闭。
 /// 入参用泛型 body:调用点在 `req.into_parts()` 之前(此时还是 Incoming),
 /// 便于复用同一份判断。
@@ -222,18 +246,21 @@ fn req_wants_close<B>(req: &hyper::Request<B>) -> bool {
     req.headers()
         .get(hyper::header::CONNECTION)
         .and_then(|v| v.to_str().ok())
-        .map(|v| v.to_ascii_lowercase().contains("close"))
+        .map(|v| ascii_contains_ignore_case(v, "close"))
         .unwrap_or(false)
 }
 
 /// 响应体包装:读完(EOF)时把 sender 归还到池;出错或中途 drop 则丢弃连接。
 ///
+/// 泛型 `B` 直接包住 `hyper::body::Incoming` 或 `http_body_util::Full<Bytes>`,
+/// 免除三层 `.boxed()` 与双层 `map_err(io::Error::other)` 堆分配与虚派发。
+///
 /// 归还时机是这套复用的正确性核心:
 ///   - poll 返回 None(EOF):body 已完整读走 → 可安全复用
 ///   - poll 返回 Err:连接状态未知 → 不归还
 ///   - 未读完就 drop(客户端提前断开/超时):连接上有未读字节 → 不归还
-struct RecycleBody {
-    inner: BoxBody,
+struct RecycleBody<B = hyper::body::Incoming> {
+    inner: B,
     /// Some = 尚未处理;None = 已归还或已丢弃
     ret: Option<(
         hyper::client::conn::http1::SendRequest<hyper::body::Incoming>,
@@ -241,9 +268,9 @@ struct RecycleBody {
     )>,
 }
 
-impl RecycleBody {
+impl<B> RecycleBody<B> {
     fn new(
-        inner: BoxBody,
+        inner: B,
         sender: Option<hyper::client::conn::http1::SendRequest<hyper::body::Incoming>>,
         pool: UpstreamPool,
     ) -> Self {
@@ -259,7 +286,11 @@ impl RecycleBody {
     }
 }
 
-impl hyper::body::Body for RecycleBody {
+impl<B> hyper::body::Body for RecycleBody<B>
+where
+    B: hyper::body::Body<Data = hyper::body::Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     type Data = hyper::body::Bytes;
     type Error = std::io::Error;
 
@@ -270,11 +301,12 @@ impl hyper::body::Body for RecycleBody {
         let this = self.as_mut().get_mut();
         match std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
             std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Ready(Some(Ok(frame))) => std::task::Poll::Ready(Some(Ok(frame))),
             std::task::Poll::Ready(Some(Err(e))) => {
                 this.discard();
-                std::task::Poll::Ready(Some(Err(e)))
+                std::task::Poll::Ready(Some(Err(std::io::Error::other(e))))
             }
-            other => other,
+            std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
 
@@ -291,7 +323,7 @@ impl hyper::body::Body for RecycleBody {
     }
 }
 
-impl Drop for RecycleBody {
+impl<B> Drop for RecycleBody<B> {
     fn drop(&mut self) {
         // ★归还判定只用 sender 的真实状态,**不看"有没有 poll 到 None"**。
         //
@@ -332,16 +364,20 @@ async fn handle_http_request(
     req: hyper::Request<hyper::body::Incoming>,
     peer: SocketAddr,
 ) -> anyhow::Result<hyper::Response<BoxBody>> {
-    let method = req.method().clone();
-    let host = req
+    let is_get = *req.method() == hyper::Method::GET;
+    let raw_host = req
         .headers()
         .get(hyper::header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("")
         .split(':')
         .next()
-        .unwrap_or("")
-        .to_lowercase();
+        .unwrap_or("");
+    let host: std::borrow::Cow<'_, str> = if raw_host.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(raw_host.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(raw_host)
+    };
     // N9:借用 &str(修前每请求 to_string 一次分配;path 仅参与前缀
     // 匹配 / 扩展名判定 / 缓存键拼接,无一需要持有所有权)
     let path = req.uri().path();
@@ -356,7 +392,7 @@ async fn handle_http_request(
     let routes = &table.routes;
     let candidates: &[usize] = table
         .by_host
-        .get(&host)
+        .get(host.as_ref())
         .map(|v| v.as_slice())
         .unwrap_or(&[]);
     let mut best: Option<(&VhostRoute, usize)> = None;
@@ -421,7 +457,7 @@ async fn handle_http_request(
     }
     // M2:GET + 扩展名匹配 → 先查静态缓存(命中不走上游)
     let cache_cfg = route.cache.clone();
-    let cacheable = method == hyper::Method::GET
+    let cacheable = is_get
         && cache_cfg
             .as_ref()
             .map(|c| ext_cached(path, &c.extensions))
@@ -532,16 +568,34 @@ async fn handle_http_request(
         parts.headers.remove(n);
     }
     // X-Forwarded-For / X-Real-IP(HTTP 真实来源)
-    if let Ok(v) = hyper::header::HeaderValue::from_str(&peer.ip().to_string()) {
+    // 栈上格式化 IP 并复用 HeaderValue:无既有 X-Forwarded-For 时零 String 分配。
+    let mut ip_buf = [0u8; 48];
+    let ip_str = {
+        use std::io::Write as _;
+        let mut cur = std::io::Cursor::new(&mut ip_buf[..]);
+        let _ = write!(cur, "{}", peer.ip());
+        let len = cur.position() as usize;
+        std::str::from_utf8(&ip_buf[..len]).unwrap_or("")
+    };
+    if let Ok(v) = hyper::header::HeaderValue::from_str(ip_str) {
         parts.headers.insert("x-real-ip", v.clone());
-        let fwd = parts
+        match parts
             .headers
             .get("x-forwarded-for")
             .and_then(|h| h.to_str().ok())
-            .map(|prev| format!("{prev}, {}", peer.ip()))
-            .unwrap_or_else(|| peer.ip().to_string());
-        if let Ok(v2) = hyper::header::HeaderValue::from_str(&fwd) {
-            parts.headers.insert("x-forwarded-for", v2);
+        {
+            Some(prev) => {
+                let mut fwd = String::with_capacity(prev.len() + 2 + ip_str.len());
+                fwd.push_str(prev);
+                fwd.push_str(", ");
+                fwd.push_str(ip_str);
+                if let Ok(v2) = hyper::header::HeaderValue::from_str(&fwd) {
+                    parts.headers.insert("x-forwarded-for", v2);
+                }
+            }
+            None => {
+                parts.headers.insert("x-forwarded-for", v);
+            }
         }
     }
     let upstream_req = hyper::Request::from_parts(parts, body);
@@ -586,11 +640,15 @@ async fn handle_http_request(
                 // return,sender 随作用域 drop,这条连接作废。所有
                 // "GET + 扩展名命中缓存白名单"的请求 100% 新建上游连接,
                 // 恰好是最该复用的一类(静态资源)。
-                let body = full_body_body(collected);
-                let body = if reusable {
-                    RecycleBody::new(body, Some(sender), rt.http_upstream.clone()).boxed()
+                let body: BoxBody = if reusable {
+                    RecycleBody::new(
+                        http_body_util::Full::new(collected),
+                        Some(sender),
+                        rt.http_upstream.clone(),
+                    )
+                    .boxed()
                 } else {
-                    body
+                    full_body_body(collected)
                 };
                 return Ok(hyper::Response::from_parts(up_parts, body));
             }
@@ -617,21 +675,22 @@ async fn handle_http_request(
             }
             // A4:MISS 分支 body 已读完,同样挂 RecycleBody 归还 sender
             //(修前提前 return,连接每次用完即弃)。
-            let body = full_body_body(collected);
-            let body = if reusable {
-                RecycleBody::new(body, Some(sender), rt.http_upstream.clone()).boxed()
+            let body: BoxBody = if reusable {
+                RecycleBody::new(
+                    http_body_util::Full::new(collected),
+                    Some(sender),
+                    rt.http_upstream.clone(),
+                )
+                .boxed()
             } else {
-                body
+                full_body_body(collected)
             };
             let resp: hyper::Response<BoxBody> = b.body(body)?;
             return Ok(resp);
         }
     }
-    let resp: hyper::Response<BoxBody> = resp
-        .map(|b| b.map_err(std::io::Error::other))
-        .map(|b| b.boxed());
-    // 响应头改写
-    let (mut parts, body) = resp.into_parts();
+    // 响应头改写(免三层 .boxed() 与双层 map_err(io::Error::other) 包装)
+    let (mut parts, up_body) = resp.into_parts();
     for (n, v) in &route.response_headers_set {
         parts.headers.insert(n.clone(), v.clone());
     }
@@ -641,11 +700,10 @@ async fn handle_http_request(
     // ★归还:把 sender 挂到响应体上,等 body 真正读完再放回池。
     // 不能在函数返回时归还 —— 此时响应体还没被客户端读走,连接上仍挂着
     // 未消耗的字节,复用会让下一条请求读到上一条的残留响应。
-    let body: BoxBody = body.map_err(std::io::Error::other).boxed();
-    let body = if reusable {
-        RecycleBody::new(body, Some(sender), rt.http_upstream.clone()).boxed()
+    let body: BoxBody = if reusable {
+        RecycleBody::new(up_body, Some(sender), rt.http_upstream.clone()).boxed()
     } else {
-        body.boxed()
+        up_body.map_err(std::io::Error::other).boxed()
     };
     Ok(hyper::Response::from_parts(parts, body))
 }
@@ -939,6 +997,10 @@ async fn serve_https(
     if !rt.healthy.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(());
     }
+    // 先检配额再取通道/发 START_FORWARD(对齐 serve_tcp_user,免超限时浪费预热通道)
+    let Some(_conn_guard) = crate::data::try_open_user_conn(&state, Some(&rt)) else {
+        return Ok(()); // F2 配额超限
+    };
     let spec = rt.spec.read().await.clone();
     let Some(mut channel) = crate::data::get_channel(&state, &rt).await else {
         return Ok(());
@@ -948,13 +1010,10 @@ async fn serve_https(
     }
     let (channel, _quota_guard) =
         maybe_compress_channel(channel, spec.transport.use_compression).await;
-    let Some(_conn_guard) = crate::data::try_open_user_conn(&state, Some(&rt)) else {
-        return Ok(()); // F2 配额超限
-    };
     let sock = crate::data::CountedUserIo::user(sock, &state, Some(rt.clone()));
-    // S2a:次级数据面接线 —— chunk 快路径(与主路径 assign_forward 同构),
-    // 未命中/禁用(kill-switch=0)回落 copy_bidirectional_bounded(现状行为)。
-    crate::data::relay_user_channel(&state, &rt, sock, channel).await;
+    // S2a:次级数据面接线 —— chunk/splice 快路径(与主路径 assign_forward 同构),
+    // 复传已读出的 spec(免二次锁读取),未命中/禁用回落 copy_bidirectional_bounded。
+    crate::data::relay_user_channel_with_spec(&state, &rt, spec, sock, channel).await;
     Ok(())
 }
 
@@ -1197,6 +1256,10 @@ async fn serve_tcpmux(
     };
     let spec = rt.spec.read().await.clone();
     if passthrough {
+        // 先检配额再取通道/发 START_FORWARD,避免超限时浪费预热通道
+        let Some(_conn_guard) = crate::data::try_open_user_conn(&state, Some(&rt)) else {
+            return Ok(()); // F2 配额超限
+        };
         let Some(mut channel) = crate::data::get_channel(&state, &rt).await else {
             sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\n\r\n")
                 .await?;
@@ -1232,12 +1295,9 @@ async fn serve_tcpmux(
         if !tail.is_empty() && channel.write_all(&tail).await.is_err() {
             return Ok(());
         }
-        let Some(_conn_guard) = crate::data::try_open_user_conn(&state, Some(&rt)) else {
-            return Ok(()); // F2 配额超限
-        };
         let sock = crate::data::CountedUserIo::user(sock, &state, Some(rt.clone()));
         // S2b:CONNECT 直通(透传模式)接线,与 serve_https(S2a)同式。
-        crate::data::relay_user_channel(&state, &rt, sock, channel).await;
+        crate::data::relay_user_channel_with_spec(&state, &rt, spec, sock, channel).await;
         return Ok(());
     }
     // 标准模式:服务端在用户连接上终结 yamux,每个入站流 = 一次独立数据通道转发
@@ -1256,6 +1316,10 @@ async fn serve_tcpmux(
         let rt2 = rt.clone();
         let peer2 = peer;
         tokio::spawn(async move {
+            // 先检配额再取通道/发 START_FORWARD
+            let Some(_conn_guard) = crate::data::try_open_user_conn(&st2, Some(&rt2)) else {
+                return; // F2 配额超限
+            };
             // 每个流:新通道 + 指派
             if let Some(mut ch) = crate::data::get_channel(&st2, &rt2).await {
                 let spec = rt2.spec.read().await.clone();
@@ -1265,15 +1329,9 @@ async fn serve_tcpmux(
                     } else {
                         return;
                     };
-                let _conn_guard = match crate::data::try_open_user_conn(&st2, Some(&rt2)) {
-                    Some(g) => g,
-                    None => return, // F2 配额超限
-                };
                 let stream = crate::data::CountedUserIo::user(stream, &st2, Some(rt2.clone()));
-                // S3a:tcpmux 标准模式每流接线(user 位=mux 流计量包装,
-                // channel 位=签发通道)。spec 由 relay_user_channel 内部
-                // 自读 rt2.spec,上方 spec 仅继续供 send_start_forward 使用。
-                crate::data::relay_user_channel(&st2, &rt2, stream, ch).await;
+                // S3a:tcpmux 标准模式每流接线(复用上方已读出的 spec)。
+                crate::data::relay_user_channel_with_spec(&st2, &rt2, spec, stream, ch).await;
             }
         });
     }
@@ -1908,7 +1966,7 @@ mod tests {
             tx,
         );
         state.sessions.register(sess.clone());
-        *rt.pool.lock().await = Some(Arc::new(crate::state::TcpPool::new(4)));
+        let _ = rt.pool.set(Arc::new(crate::state::TcpPool::new(4)));
         let (a, b) = tokio::io::duplex(256 * 1024);
         let server = rh_transport::wrap_stream_as_server(Box::new(b), true, 64);
         let client = rh_transport::wrap_stream_as_client(Box::new(a), true, 64);
@@ -1917,12 +1975,9 @@ mod tests {
         // route_data_stream:1145 同款(计数 +1 随 QuotaIo 释放递减)
         sess.data_conn_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pool = rt.pool.lock().await.clone().unwrap();
+        let pool = rt.pool.get().unwrap().clone();
         // epoch 必须等于会话 epoch(claim_pool 会按它清退旧条目)
-        pool.ready
-            .lock()
-            .await
-            .push_back((1, 7, crate::control::QuotaIo::new(s, sess.clone())));
+        pool.push_ready_for_test(1, 7, crate::control::QuotaIo::new(s, sess.clone()));
         (rt, sess, chan_peer)
     }
 

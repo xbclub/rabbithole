@@ -164,6 +164,12 @@ impl ChallengeTable {
                 if removed > 0 || order.len() > map.len() + 4096 {
                     order.retain(|n| map.contains_key(n));
                 }
+                if map.capacity() > 1024 && map.len() * 4 < map.capacity() {
+                    map.shrink_to_fit();
+                }
+                if order.capacity() > 1024 && order.len() * 4 < order.capacity() {
+                    order.shrink_to_fit();
+                }
                 removed
             };
             if removed > 0 {
@@ -853,32 +859,28 @@ async fn run_session_loop(
         let st = state.clone();
         let sess = sess.clone();
         async move {
+            // mux_pool 一旦从 None 升级为 Some 在会话生命周期内永不回退:
+            // 本地缓存 Arc 后,每条数据流 accept 零锁直走双源 select!。
+            let mut cached_pool: Option<Arc<rh_transport::Multiplexer>> = None;
             loop {
-                let s = {
-                    let pool = sess.mux_pool.lock().await.clone();
-                    match pool {
-                        Some(p) => tokio::select! {
+                let s = match cached_pool.as_ref() {
+                    Some(p) => tokio::select! {
+                        r = mux.accept() => match r { Ok(s) => s, Err(_) => break },
+                        r = p.accept() => match r { Ok(s) => s, Err(_) => break },
+                    },
+                    None => {
+                        // 单源路径与池升级等待并跑:先 enable 订阅再锁复查池态,
+                        // 唤醒后回到顶层缓存 cached_pool 并切入零锁 Some 分支。
+                        let upgraded = sess.mux_pool_changed.notified();
+                        tokio::pin!(upgraded);
+                        upgraded.as_mut().enable();
+                        if let Some(p) = sess.mux_pool.lock().await.clone() {
+                            cached_pool = Some(p);
+                            continue;
+                        }
+                        tokio::select! {
                             r = mux.accept() => match r { Ok(s) => s, Err(_) => break },
-                            r = p.accept() => match r { Ok(s) => s, Err(_) => break },
-                        },
-                        None => {
-                            // 单源路径与池升级等待并跑:park 期间附加载体
-                            // (报到/重拨补位)可能把 mux_pool 升级为 Some,
-                            // 只 park 在首载体 accept 的话,池侧合流通道的
-                            // 新流无人接收。先 enable 订阅再复查池态,升级
-                            // 落入复查后间隙也能被唤醒;唤醒即重读走 Some
-                            // 分支(池一旦建立即复用同一合流通道,后续附加
-                            // 载体靠通道 recv 自行唤醒,无需再通知)。
-                            let upgraded = sess.mux_pool_changed.notified();
-                            tokio::pin!(upgraded);
-                            upgraded.as_mut().enable();
-                            if sess.mux_pool.lock().await.is_some() {
-                                continue;
-                            }
-                            tokio::select! {
-                                r = mux.accept() => match r { Ok(s) => s, Err(_) => break },
-                                _ = &mut upgraded => continue,
-                            }
+                            _ = &mut upgraded => continue,
                         }
                     }
                 };
@@ -912,6 +914,13 @@ async fn run_session_loop(
     hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let _ = hb.tick().await;
     let mut last_frame = std::time::Instant::now();
+    // 写臂复用单个 Vec<u8> 并做小批合写(最多 8 帧 / 4KiB):
+    // 兼顾 4096 突发下的减帧收益与 64 并发建连下的低队头延迟。
+    const CTRL_WRITE_BUF_INIT: usize = 4096;
+    const CTRL_WRITE_BUF_SHRINK_AT: usize = 64 * 1024;
+    const CTRL_WRITE_BATCH_MAX_FRAMES: usize = 8;
+    const CTRL_WRITE_BATCH_MAX_BYTES: usize = 4 * 1024;
+    let mut write_buf = Vec::<u8>::with_capacity(CTRL_WRITE_BUF_INIT);
     let result: anyhow::Result<()> = loop {
         tokio::select! {
             r = read_frame(&mut stream, &mut read_buf) => {
@@ -956,20 +965,50 @@ async fn run_session_loop(
             out = qrx.recv() => {
                 match out {
                     Some(msg) => {
-                        let payload = serde_json::to_vec(&msg)?;
-                        // N8:写臂有界超时。A1/A3 修的是队列侧背压,这里是
-                        // socket 写侧 —— 对端零窗口时该 await 内联挂起,
-                        // select 不再回顶,心跳/取消/队列消费全部失联,
-                        // 只能等 90s 死链检测兜底。超时视同链路死亡。
+                        write_buf.clear();
+                        if let Err(e) = rh_protocol::frame::encode_json_frame_into_vec(
+                            &mut write_buf,
+                            frame_type_of(&msg),
+                            &msg,
+                        ) {
+                            break Err(anyhow::anyhow!("control encode: {e}"));
+                        }
+                        let mut batched = 1usize;
+                        let mut encode_err: Option<std::io::Error> = None;
+                        while batched < CTRL_WRITE_BATCH_MAX_FRAMES
+                            && write_buf.len() < CTRL_WRITE_BATCH_MAX_BYTES
+                        {
+                            match qrx.try_recv() {
+                                Ok(next) => {
+                                    if let Err(e) = rh_protocol::frame::encode_json_frame_into_vec(
+                                        &mut write_buf,
+                                        frame_type_of(&next),
+                                        &next,
+                                    ) {
+                                        encode_err = Some(e);
+                                        break;
+                                    }
+                                    batched += 1;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if let Some(e) = encode_err {
+                            break Err(anyhow::anyhow!("control encode: {e}"));
+                        }
+                        // N8:写臂有界超时(单次整批 write_all,帧格式逐字节等价逐帧写出)。
                         let res = tokio::time::timeout(
                             std::time::Duration::from_secs(2),
-                            write_frame(&mut stream, frame_type_of(&msg), &payload),
+                            stream.write_all(&write_buf),
                         )
                         .await
                         .unwrap_or(Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "control write arm stalled 2s",
                         )));
+                        if write_buf.capacity() > CTRL_WRITE_BUF_SHRINK_AT {
+                            write_buf = Vec::with_capacity(CTRL_WRITE_BUF_INIT);
+                        }
                         if res.is_err() {
                             break Err(anyhow::anyhow!("control write failed"));
                         }
@@ -1333,11 +1372,8 @@ pub async fn handle_data_channel_hello(
     // 额外帧都会让该通道被判协议错误关闭——新客户端与旧客户端皆然。
     // 报到应答只发给真正的报到流(见 `attach_additional_carrier`)。
     //
-    // round-10.1 §2.3:补位路径同样强制 max_carriers。超限则**不聚合**,
-    // 该载体不在池内,但其数据流仍按原路径服务(仅此一条)。超限时不能
-    // shutdown 该载体——那会连带杀掉马上要路由的这条数据流;改为在
-    // route_data_stream 期间持有 mux(保活该连接上的读写 driver),路由
-    // 结束后随作用域释放。
+    // 补位路径同样强制 max_carriers:超限则拒绝聚合、释放本条数据流并显式
+    // 关停被拒载体(不把注定会被关停的流投入 TcpPool/pump/relay)。
     let mut rejected_mux: Option<rh_transport::mux::YamuxMultiplexer> = None;
     if let Some(yamux) = Arc::try_unwrap(inc.mux).ok().and_then(|m| m.into_yamux()) {
         let cap = state.cfg.max_carriers();
@@ -1348,9 +1384,7 @@ pub async fn handle_data_channel_hello(
         // round-10.2 §2.3:计数按成员表长度(含 dead 未 reap 的占位成员),
         // 而非存活数——该口径在 `ms.len()` 里天然成立。
         //
-        // 与报到路径的差异(有意):本路径超限时**不能 shutdown 该载体**
-        // ——那会连带杀掉马上要 `route_data_stream` 的这条数据流。因此
-        // 拒绝时把载体保活到路由结束(`rejected_mux`),随作用域释放。
+        // 超限被拒时将载体存入 rejected_mux,在锁外统一回收 pending 并关停载体。
         let mut pool = sess.mux_pool.lock().await;
         match pool.take() {
             None => {
@@ -1371,13 +1405,14 @@ pub async fn handle_data_channel_hello(
                 }
             }
             Some(existing) => {
-                let outcome = existing.attach_yamux_carrier_with_cap(yamux, cap).await;
+                // 使用 gated 接口:超限时拿回被拒载体赋给 rejected_mux,在锁外统一关停释放 driver 与 fd。
+                let outcome = existing
+                    .attach_yamux_carrier_with_cap_gated(yamux, cap)
+                    .await;
                 *pool = Some(existing);
                 match outcome {
-                    Some(rh_transport::mux::AttachOutcome::RejectedFull) => {
-                        // 载体已被 attach 内部丢弃,拿不回来。本路径**不需要**
-                        // 保活它:数据流由 `stream` 承载,而 `stream` 已从该
-                        // 载体 accept 出来,路由不依赖载体 mux 的持有。
+                    Some(Err(y)) => {
+                        rejected_mux = Some(y);
                         info!(
                             client_id = %sess.client_id,
                             session_id = %sess.session_id,
@@ -1391,23 +1426,26 @@ pub async fn handle_data_channel_hello(
                             "session mux pool is not a yamux pool (refill)"
                         );
                     }
-                    Some(_) => {}
+                    Some(Ok(_)) => {}
                 }
             }
         }
     }
-    let routed = route_data_stream(state, sess, stream, payload, None).await;
-    // 被拒载体在这里正式关停。
-    //
-    // 修前只 `drop(rejected_mux)` —— 而 `YamuxMultiplexer` **没有 impl Drop**,
-    // drop 只 detach driver 的 JoinHandle,driver 继续持有 socket 跑下去
-    // (这正是 round-43 写下的红线:"不得退回无人驱动的连接")。
-    // 该载体不入池,路由结束后已无人需要它,必须显式关停才能释放 fd;
-    // 此处数据流已由 `stream` 走完,不影响它。
     if let Some(y) = rejected_mux {
+        // 载体因超出 max_carriers 被拒:不得再将流投入 TcpPool/UDP pump/relay
+        // (route_data_stream 移交 stream 所有权后即返回,紧接着关停载体会在 100ms
+        // 后拦腰斩断活连接或向预热池投毒死流)。立即回收对应 pending 请求的
+        // inflight 记账,释放流并显式关停被拒载体 driver 与 TCP fd。
+        drop(stream);
+        if let Some(mut req) = sess.take_pending_request(hello.request_id).await {
+            if let Some(f) = req.on_expire.take() {
+                f();
+            }
+        }
         y.shutdown_after_flush(REJECT_FLUSH_GRACE).await;
+        return Ok(());
     }
-    routed
+    route_data_stream(state, sess, stream, payload, None).await
 }
 
 /// B9:测试客户端 secret(各测试的 `state_with*` 均以 `0`*64 建库)。

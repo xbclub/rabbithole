@@ -8,9 +8,9 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 /// 单批最大收发数据报数(对齐常见内核 fastiov / UdpChan 批大小)。
 pub const UDP_BATCH_MAX: usize = 32;
 
-/// 可复用的 UDP 批收缓冲区。
+/// 可复用的 UDP 批收缓冲区(单块连续堆分配替代 32 次独立 Vec 分配,改善 TLB 与局部性)。
 pub struct UdpRecvBatch {
-    bufs: Vec<Vec<u8>>,
+    data: Vec<u8>,
     lens: [usize; UDP_BATCH_MAX],
     addrs: [SocketAddr; UDP_BATCH_MAX],
     count: usize,
@@ -21,17 +21,22 @@ impl UdpRecvBatch {
     /// 分配可容纳 `UDP_BATCH_MAX` 个报文的可复用批缓冲区。
     pub fn new(pkt_cap: usize) -> Self {
         let cap = pkt_cap.max(1);
-        let mut bufs = Vec::with_capacity(UDP_BATCH_MAX);
-        for _ in 0..UDP_BATCH_MAX {
-            bufs.push(vec![0u8; cap]);
-        }
+        let total = cap
+            .checked_mul(UDP_BATCH_MAX)
+            .expect("UdpRecvBatch capacity overflow");
         Self {
-            bufs,
+            data: vec![0u8; total],
             lens: [0; UDP_BATCH_MAX],
             addrs: [SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)); UDP_BATCH_MAX],
             count: 0,
             pkt_cap: cap,
         }
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, i: usize) -> &mut [u8] {
+        let start = i * self.pkt_cap;
+        &mut self.data[start..start + self.pkt_cap]
     }
 
     /// 本批已接收的有效数据报数量。
@@ -46,7 +51,11 @@ impl UdpRecvBatch {
 
     /// 迭代本批所有已接收报文 `(payload, peer_addr)`。
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], SocketAddr)> {
-        (0..self.count).map(|i| (&self.bufs[i][..self.lens[i]], self.addrs[i]))
+        let cap = self.pkt_cap;
+        (0..self.count).map(move |i| {
+            let start = i * cap;
+            (&self.data[start..start + self.lens[i]], self.addrs[i])
+        })
     }
 
     /// 记录单个报文(供仅支持单包 `recv_from` 的 `UdpRecv` 实现使用)。
@@ -58,7 +67,7 @@ impl UdpRecvBatch {
 
     /// 返回首槽可写缓冲切片(供 `UdpRecv` 默认单包回退使用)。
     pub fn first_buf_mut(&mut self) -> &mut [u8] {
-        &mut self.bufs[0]
+        self.slot_mut(0)
     }
 }
 
@@ -79,12 +88,12 @@ pub async fn recv_from_batch(
 
     #[cfg(not(target_os = "linux"))]
     {
-        let (n0, addr0) = sock.recv_from(&mut batch.bufs[0]).await?;
+        let (n0, addr0) = sock.recv_from(batch.slot_mut(0)).await?;
         batch.lens[0] = n0.min(batch.pkt_cap);
         batch.addrs[0] = addr0;
         let mut count = 1usize;
         while count < UDP_BATCH_MAX {
-            match sock.try_recv_from(&mut batch.bufs[count]) {
+            match sock.try_recv_from(batch.slot_mut(count)) {
                 Ok((n, addr)) => {
                     batch.lens[count] = n.min(batch.pkt_cap);
                     batch.addrs[count] = addr;
@@ -117,12 +126,12 @@ pub fn try_recv_from_batch(
 
     #[cfg(not(target_os = "linux"))]
     {
-        let (n0, addr0) = sock.try_recv_from(&mut batch.bufs[0])?;
+        let (n0, addr0) = sock.try_recv_from(batch.slot_mut(0))?;
         batch.lens[0] = n0.min(batch.pkt_cap);
         batch.addrs[0] = addr0;
         let mut count = 1usize;
         while count < UDP_BATCH_MAX {
-            match sock.try_recv_from(&mut batch.bufs[count]) {
+            match sock.try_recv_from(batch.slot_mut(count)) {
                 Ok((n, addr)) => {
                     batch.lens[count] = n.min(batch.pkt_cap);
                     batch.addrs[count] = addr;
@@ -147,10 +156,22 @@ pub async fn send_to_batch(
 
     #[cfg(target_os = "linux")]
     {
+        // 单包快路径:免栈上初始化 sendmmsg 32 槽控制块
+        if pkts.len() == 1 {
+            let (data, addr) = pkts[0];
+            sock.send_to(data, addr).await?;
+            return Ok(1);
+        }
         let mut offset = 0usize;
         while offset < pkts.len() {
             let end = (offset + UDP_BATCH_MAX).min(pkts.len());
             let chunk = &pkts[offset..end];
+            if chunk.len() == 1 {
+                let (data, addr) = chunk[0];
+                sock.send_to(data, addr).await?;
+                offset += 1;
+                continue;
+            }
             let sent = sock
                 .async_io(tokio::io::Interest::WRITABLE, || {
                     sendmmsg_nonblock(sock, chunk)
@@ -183,8 +204,9 @@ fn recvmmsg_nonblock(
     let mut hdrs: [libc::mmsghdr; UDP_BATCH_MAX] = unsafe { std::mem::zeroed() };
     let mut addrs: [libc::sockaddr_storage; UDP_BATCH_MAX] = unsafe { std::mem::zeroed() };
 
+    let base_ptr = batch.data.as_mut_ptr();
     for i in 0..UDP_BATCH_MAX {
-        iovs[i].iov_base = batch.bufs[i].as_mut_ptr().cast::<libc::c_void>();
+        iovs[i].iov_base = unsafe { base_ptr.add(i * batch.pkt_cap) }.cast::<libc::c_void>();
         iovs[i].iov_len = batch.pkt_cap;
         hdrs[i].msg_hdr.msg_name =
             (&mut addrs[i] as *mut libc::sockaddr_storage).cast::<libc::c_void>();
@@ -239,6 +261,7 @@ fn sendmmsg_nonblock(
     sock: &tokio::net::UdpSocket,
     pkts: &[(&[u8], SocketAddr)],
 ) -> std::io::Result<usize> {
+    use std::mem::MaybeUninit;
     use std::os::fd::AsRawFd as _;
 
     let n = pkts.len().min(UDP_BATCH_MAX);
@@ -246,19 +269,30 @@ fn sendmmsg_nonblock(
         return Ok(0);
     }
 
-    let mut iovs: [libc::iovec; UDP_BATCH_MAX] = unsafe { std::mem::zeroed() };
-    let mut hdrs: [libc::mmsghdr; UDP_BATCH_MAX] = unsafe { std::mem::zeroed() };
-    let mut addrs: [libc::sockaddr_storage; UDP_BATCH_MAX] = unsafe { std::mem::zeroed() };
+    let mut iovs: [MaybeUninit<libc::iovec>; UDP_BATCH_MAX] =
+        [const { MaybeUninit::uninit() }; UDP_BATCH_MAX];
+    let mut hdrs: [MaybeUninit<libc::mmsghdr>; UDP_BATCH_MAX] =
+        [const { MaybeUninit::uninit() }; UDP_BATCH_MAX];
+    let mut addrs: [MaybeUninit<libc::sockaddr_storage>; UDP_BATCH_MAX] =
+        [const { MaybeUninit::uninit() }; UDP_BATCH_MAX];
 
-    for (i, &(data, addr)) in pkts.iter().take(n).enumerate() {
-        iovs[i].iov_base = data.as_ptr() as *mut libc::c_void;
-        iovs[i].iov_len = data.len();
-        let len = fill_sockaddr(&mut addrs[i], addr);
-        hdrs[i].msg_hdr.msg_name =
-            (&mut addrs[i] as *mut libc::sockaddr_storage).cast::<libc::c_void>();
-        hdrs[i].msg_hdr.msg_namelen = len;
-        hdrs[i].msg_hdr.msg_iov = &mut iovs[i];
-        hdrs[i].msg_hdr.msg_iovlen = 1;
+    // 用切片 zip 逐槽借用(循环前仅借用数组一次),满足 Stacked Borrows / Miri 安全
+    for ((iov_slot, hdr_slot), (addr_slot, &(data, addr))) in iovs[..n]
+        .iter_mut()
+        .zip(&mut hdrs[..n])
+        .zip(addrs[..n].iter_mut().zip(pkts.iter().take(n)))
+    {
+        let iov_ptr = iov_slot.write(libc::iovec {
+            iov_base: data.as_ptr() as *mut libc::c_void,
+            iov_len: data.len(),
+        }) as *mut libc::iovec;
+        let a = addr_slot.write(unsafe { std::mem::zeroed() });
+        let len = fill_sockaddr(a, addr);
+        let hdr = hdr_slot.write(unsafe { std::mem::zeroed() });
+        hdr.msg_hdr.msg_name = (a as *mut libc::sockaddr_storage).cast::<libc::c_void>();
+        hdr.msg_hdr.msg_namelen = len;
+        hdr.msg_hdr.msg_iov = iov_ptr;
+        hdr.msg_hdr.msg_iovlen = 1;
     }
 
     #[cfg(target_env = "musl")]
@@ -270,7 +304,7 @@ fn sendmmsg_nonblock(
         let rc = unsafe {
             libc::sendmmsg(
                 sock.as_raw_fd(),
-                hdrs.as_mut_ptr(),
+                hdrs.as_mut_ptr().cast::<libc::mmsghdr>(),
                 n as libc::c_uint,
                 flags,
             )

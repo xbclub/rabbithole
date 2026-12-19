@@ -242,7 +242,7 @@ async fn relay_udp(
     }
     // 压缩两端一致(同 relay_tcp)
     let compress = vspec.use_compression && pspec.transport.use_compression;
-    let Some((_visitor_rid, _proxy_rid, vr, pr)) = state
+    let Some((visitor_rid, proxy_rid, vr, pr)) = state
         .issue_relay_pair(
             sess,
             target_sess,
@@ -268,9 +268,11 @@ async fn relay_udp(
     };
     let st = state.clone();
     let vid = vspec.id;
+    let vid_sess = sess.session_id.clone();
+    let pid_sess = target_sess.session_id.clone();
     let prt = state.proxies.get(pspec.id);
     tokio::spawn(async move {
-        // 通道签发后 ≤15s 内必须到达;否则清理 relay 槽位避免死占。
+        // 通道签发后 ≤15s 内必须到达;否则清理 udp_relays 与 relay_pairs 槽位避免泄漏。
         // R1:两侧并发等待(修前串行,失败路径最坏 2×15s)。
         let (pr_res, vr_res) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(15), pr),
@@ -279,6 +281,7 @@ async fn relay_udp(
         let (a, b) = match (pr_res, vr_res) {
             (Ok(Ok(x)), Ok(Ok(y))) => (x, y),
             _ => {
+                cleanup_pair(&st, &vid_sess, visitor_rid, &pid_sess, proxy_rid).await;
                 st.udp_relays.lock().await.remove(&vid);
                 return;
             }

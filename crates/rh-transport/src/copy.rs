@@ -40,6 +40,8 @@ fn home_shard() -> usize {
 
 struct CopyBufPool {
     shards: [Mutex<Vec<BytesMut>>; COPY_POOL_SHARDS],
+    /// 周期空闲收缩活动标记(热路径仅只读 load,零缓存行脏化)。
+    active: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     allocations: AtomicUsize,
     #[cfg(test)]
@@ -59,6 +61,7 @@ impl CopyBufPool {
                 Mutex::new(Vec::new()),
                 Mutex::new(Vec::new()),
             ],
+            active: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             allocations: AtomicUsize::new(0),
             #[cfg(test)]
@@ -67,6 +70,9 @@ impl CopyBufPool {
     }
 
     fn get(&self) -> PooledBuf<'_> {
+        if !self.active.load(Ordering::Relaxed) {
+            self.active.store(true, Ordering::Relaxed);
+        }
         let start = home_shard();
         for i in 0..COPY_POOL_SHARDS {
             let idx = (start + i) & (COPY_POOL_SHARDS - 1);
@@ -117,6 +123,23 @@ impl CopyBufPool {
         }
     }
 
+    /// 空闲周期收缩:若自上次调用以来无任何 `get` 活动,清空全部 8 片空闲 64KiB 缓冲。
+    fn shrink_idle(&self) -> usize {
+        if self.active.swap(false, Ordering::AcqRel) {
+            return 0;
+        }
+        let mut freed = 0usize;
+        for shard in &self.shards {
+            let drained: Vec<BytesMut> = {
+                let mut g = shard.lock().unwrap_or_else(|e| e.into_inner());
+                freed += g.len();
+                std::mem::take(&mut *g)
+            };
+            drop(drained);
+        }
+        freed
+    }
+
     #[cfg(test)]
     fn idle_count(&self) -> usize {
         self.shards
@@ -137,6 +160,11 @@ impl CopyBufPool {
 }
 
 static COPY_POOL: CopyBufPool = CopyBufPool::new();
+
+/// 周期空闲收缩全局 `COPY_POOL`(最高 16 MiB),由 `crate::shrink_idle_pools()` 调用。
+pub(crate) fn shrink_idle() -> usize {
+    COPY_POOL.shrink_idle()
+}
 
 struct PooledBuf<'a> {
     pool: &'a CopyBufPool,
@@ -253,6 +281,37 @@ async fn write_vectored_batch<W: AsyncWrite + Unpin>(
     let mut seg = 0usize;
     let mut off = 0usize;
     let mut written = 0usize;
+    if !w.is_write_vectored() {
+        while written < total {
+            let raw = chunks[seg].as_slice();
+            let slice = &raw[off..];
+            if slice.is_empty() {
+                seg += 1;
+                off = 0;
+                continue;
+            }
+            let k = std::future::poll_fn(|cx| Pin::new(&mut *w).poll_write(cx, slice)).await?;
+            if k == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "write returned 0"));
+            }
+            if k > slice.len() {
+                return Err(io::Error::other(format!(
+                    "write count {k} exceeds slice {}",
+                    slice.len()
+                )));
+            }
+            written += k;
+            if let Some(r) = res.as_mut() {
+                r.consume(k);
+            }
+            off += k;
+            if off >= raw.len() {
+                seg += 1;
+                off = 0;
+            }
+        }
+        return Ok(written);
+    }
     while written < total {
         let mut slices = [IoSlice::new(&[]); COPY_BATCH_SEGS];
         let mut nsegs = 0usize;
