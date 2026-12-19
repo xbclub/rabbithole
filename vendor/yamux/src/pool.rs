@@ -32,7 +32,8 @@ const CLASS: usize = 64 * 1024;
 /// 小类接收纳管的最大容量(标准类上界 = CLASS + 分配器对齐余量)。
 const CLASS_MAX: usize = CLASS + 8 * 1024;
 /// 空闲缓冲条目上限(小类,全部分片合计;也是栈上 `skipped` 数组的静态上界)。
-const MAX_IDLE: usize = 256;
+/// 64 × 64KiB = 4 MiB(原 256 = 18 MiB),收紧空闲池体积以降低 mimalloc segment 钉住效应。
+const MAX_IDLE: usize = 64;
 /// 归还的最小容量(过小缓冲不值得复用)。
 pub const MIN_RECYCLE: usize = 16 * 1024;
 
@@ -50,11 +51,11 @@ pub const MIN_RECYCLE: usize = 16 * 1024;
 // UpReader(256KiB) 与 Staging(260KiB) 在大类池中 100% 互通且零扩容。
 pub const LARGE_CLASS: usize = 256 * 1024 + 4 * 1024;
 //
-// 字节上界:大类的条目数按总字节预算约束(不超过 LARGE_BUDGET),而非
-// 条目数 —— 1MiB 级缓冲按 64 条封顶会到 64MiB,这里显式压到 32MiB。
+// 字节上界:配合发送侧在途字节收紧,主力工作集仅需 ~32 块(8 MiB);
+// 原 32 MiB(128 块)散落在 mimalloc 4MiB segments 中会导致压测后上百 MiB RSS 难以归还 OS。
 const LARGE_MAX: usize = 1024 * 1024 + 8 * 1024;
-const LARGE_BUDGET: usize = 32 * 1024 * 1024;
-const MAX_IDLE_LARGE: usize = 64;
+const LARGE_BUDGET: usize = 8 * 1024 * 1024;
+const MAX_IDLE_LARGE: usize = 32;
 /// 分片数(2 的幂,轮转指针位与即可)。
 const SHARDS: usize = 8;
 
@@ -87,9 +88,9 @@ impl PoolLimits {
 
 /// 根据可用物理/容器内存与环境变量计算全局池水位。
 ///
-/// - `>= 4 GiB` 或未知内存:保持满档(large=32MiB/64槽, small=16MiB/256槽),10GbE 压测行为零变化;
-/// - `2..4 GiB`:居中档(large=12MiB/48槽, small=8MiB/128槽);
-/// - `< 2 GiB`(如 1GB VPS / 低配容器):紧凑档(large=4MiB/16槽, small=4MiB/64槽)。
+/// - `>= 4 GiB` 或未知内存:满档(large=8MiB/32槽, small=4MiB/64槽);
+/// - `2..4 GiB`:居中档(large=6MiB/24槽, small=3MiB/48槽);
+/// - `< 2 GiB`(如 1GB VPS / 低配容器):紧凑档(large=4MiB/16槽, small=2MiB/32槽)。
 /// - `RH_POOL_LARGE_MB` / `RH_POOL_SMALL_MB` 显式覆盖优先,严格钳制在静态上界内。
 fn resolve_limits(
     mem_bytes: Option<u64>,
@@ -99,14 +100,14 @@ fn resolve_limits(
     const GIB: u64 = 1024 * 1024 * 1024;
     let mut lim = match mem_bytes {
         Some(m) if m < 2 * GIB => PoolLimits {
-            small_per_shard: 8, // 64 × 64KiB = 4 MiB
+            small_per_shard: 4, // 32 × 64KiB = 2 MiB
             large_per_shard: 2, // 16 × 256KiB = 4 MiB
             large_budget: 4 * 1024 * 1024,
         },
         Some(m) if m < 4 * GIB => PoolLimits {
-            small_per_shard: 16, // 128 × 64KiB = 8 MiB
-            large_per_shard: 6,  // 48 × 256KiB = 12 MiB
-            large_budget: 12 * 1024 * 1024,
+            small_per_shard: 6, // 48 × 64KiB = 3 MiB
+            large_per_shard: 3, // 24 × 256KiB = 6 MiB
+            large_budget: 6 * 1024 * 1024,
         },
         _ => PoolLimits::default_full(),
     };
@@ -761,12 +762,12 @@ mod tests {
         let small_vps = resolve_limits(Some(GIB), None, None);
         assert_eq!(small_vps.large_budget, 4 * 1024 * 1024);
         assert_eq!(small_vps.large_per_shard, 2);
-        assert_eq!(small_vps.small_per_shard, 8);
+        assert_eq!(small_vps.small_per_shard, 4);
 
         let mid = resolve_limits(Some(3 * GIB), None, None);
-        assert_eq!(mid.large_budget, 12 * 1024 * 1024);
-        assert_eq!(mid.large_per_shard, 6);
-        assert_eq!(mid.small_per_shard, 16);
+        assert_eq!(mid.large_budget, 6 * 1024 * 1024);
+        assert_eq!(mid.large_per_shard, 3);
+        assert_eq!(mid.small_per_shard, 6);
 
         let big = resolve_limits(Some(16 * GIB), None, None);
         assert_eq!(big, PoolLimits::default_full());

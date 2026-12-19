@@ -19,8 +19,8 @@
 //!
 //! 本模块是 halves 的子模块,可直接触达 [`super::ConnShared`] 的私有字段。
 
-use crate::connection::cmd_queue::{self, CmdGroup};
-use crate::connection::{Id, Mode, State, StreamCommand, STREAM_COMMAND_CAP};
+use crate::connection::cmd_queue::CmdGroup;
+use crate::connection::{stream_cmd_channel, Id, Mode, State, StreamCommand};
 use crate::frame::header::{self, Header, StreamId, Tag};
 use crate::frame::Frame;
 use crate::{Config, ConnectionError, Stream, DEFAULT_CREDIT};
@@ -101,11 +101,15 @@ pub(super) fn shard_channel_cap() -> usize {
     })
 }
 
-/// SendWorker → FlushTask 帧通道容量(round-6 §2.1:每 Worker 一条
-/// `ShardChannel<Frame<()>>`,cap 128 帧;帧体 ≤ 单帧最大 body,内存上界
-/// 有界)。满即停:SendWorker 停止消费命令(pending_frame 单槽滞留),
-/// FlushTask 写穿后逐帧让位唤醒。
+/// SendWorker → FlushTask 帧通道槽位容量(每 Worker 一条 `ShardChannel<Frame<()>>`,
+/// 保持 128 槽位服务小帧/控制帧与 64 命令预算;大帧另受 [`SEND_OUT_MAX_BYTES`] 字节上限约束)。
 pub(super) const SEND_OUT_CAP: usize = 128;
+
+/// SendWorker → FlushTask 每分片在途帧体字节上限(1 MiB ≈ 4 × 256 KiB 大帧)。
+///
+/// 槽位上限 128 在 256 KiB 大帧下意味着单分片可积压 32 MiB(×4 分片×2 载体=256 MiB);
+/// 叠加字节上限后,小帧与控制帧仍享有全部 128 槽位,大帧则被收敛在 1 MiB/分片内。
+pub(super) const SEND_OUT_MAX_BYTES: usize = 1024 * 1024;
 
 /// SendWorker 单轮 poll 的命令消费预算(round-6 §2.3:防单 Worker 独占
 /// 线程;命令已在通道内,break 后下轮继续,不丢)。
@@ -121,10 +125,21 @@ const RECV_MSGS_PER_POLL: usize = 64;
 /// Worker→Framer 建流交付通道容量(D6:accept 背压链的一环)。
 pub(super) const NEW_STREAMS_CAP: usize = 16;
 
-/// 通道共享状态:有界队列 + 双 waker 槽 + 消费者存活标志 + 出队水位。
+struct QueueState<T> {
+    queue: VecDeque<T>,
+    queued_bytes: usize,
+}
+
+fn zero_shard_weight<T>(_: &T) -> usize {
+    0
+}
+
+/// 通道共享状态:有界队列(槽位 + 可选字节上限)+ 双 waker 槽 + 消费者存活标志 + 出队水位。
 struct ChannelShared<T> {
-    queue: Mutex<VecDeque<T>>,
+    state: Mutex<QueueState<T>>,
     cap: usize,
+    max_bytes: usize,
+    weight_fn: fn(&T) -> usize,
     producer_waker: Mutex<Option<Waker>>,
     consumer_waker: Mutex<Option<Waker>>,
     consumer_gone: AtomicBool,
@@ -134,6 +149,13 @@ struct ChannelShared<T> {
     /// send_out 的 ctrl Remove 顺序门控以此替代"整队取空"(复核修复:
     /// FlushTask 瓶颈态下队列几乎永不为空,整队门控会无限期饥饿 Remove)。
     popped: AtomicU64,
+}
+
+impl<T> ChannelShared<T> {
+    #[inline]
+    fn is_full(&self, qs: &QueueState<T>) -> bool {
+        !qs.queue.is_empty() && (qs.queue.len() >= self.cap || qs.queued_bytes >= self.max_bytes)
+    }
 }
 
 /// 有界轻量通道(§2.1,D2):`parking_lot::Mutex<VecDeque<T>>` + 双 waker
@@ -151,10 +173,23 @@ pub(super) struct ShardChannel<T> {
 
 impl<T> ShardChannel<T> {
     pub(super) fn with_capacity(cap: usize) -> (ShardProducer<T>, ShardConsumer<T>) {
+        Self::with_capacity_and_byte_cap(cap, usize::MAX, zero_shard_weight)
+    }
+
+    pub(super) fn with_capacity_and_byte_cap(
+        cap: usize,
+        max_bytes: usize,
+        weight_fn: fn(&T) -> usize,
+    ) -> (ShardProducer<T>, ShardConsumer<T>) {
         let channel = ShardChannel {
             shared: Arc::new(ChannelShared {
-                queue: Mutex::new(VecDeque::new()),
-                cap,
+                state: Mutex::new(QueueState {
+                    queue: VecDeque::new(),
+                    queued_bytes: 0,
+                }),
+                cap: cap.max(1),
+                max_bytes: max_bytes.max(1),
+                weight_fn,
                 producer_waker: Mutex::new(None),
                 consumer_waker: Mutex::new(None),
                 consumer_gone: AtomicBool::new(false),
@@ -187,15 +222,17 @@ impl<T> Clone for ShardProducer<T> {
 }
 
 impl<T> ShardProducer<T> {
-    /// 非阻塞尝试压入;满 → Err(T) 原样返还(调用方 park 重试)。
+    /// 非阻塞尝试压入;满(槽位或字节触顶) → Err(T) 原样返还(调用方 park 重试)。
     pub(super) fn try_push(&self, msg: T) -> Result<(), T> {
-        let mut queue = self.shared.queue.lock();
-        if queue.len() >= self.shared.cap {
+        let mut qs = self.shared.state.lock();
+        if self.shared.is_full(&qs) {
             return Err(msg);
         }
-        let was_empty = queue.is_empty();
-        queue.push_back(msg);
-        drop(queue);
+        let was_empty = qs.queue.is_empty();
+        let w = (self.shared.weight_fn)(&msg);
+        qs.queued_bytes = qs.queued_bytes.saturating_add(w);
+        qs.queue.push_back(msg);
+        drop(qs);
         if was_empty {
             // 空变非空:消费侧已登记才唤醒(take 语义;未登记说明消费侧
             // 尚未 park,其登记后的复查会看到非空,不丢唤醒)
@@ -247,15 +284,20 @@ impl<T> ShardConsumer<T> {
     /// 批量弹出至多 min(队列长度, 接收缓冲空闲容量)条;从满变非满时
     /// 唤醒生产者(elision 契约的镜像)。返回实际弹出条数。
     fn drain_into(&self, buf: &mut VecDeque<T>) -> usize {
-        let mut queue = self.shared.queue.lock();
-        let was_full = queue.len() >= self.shared.cap;
+        let mut qs = self.shared.state.lock();
+        let was_full = self.shared.is_full(&qs);
         let room = buf.capacity().saturating_sub(buf.len());
-        let n = queue.len().min(room);
+        let n = qs.queue.len().min(room);
         if n > 0 {
-            buf.extend(queue.drain(..n));
+            let mut drained_bytes = 0usize;
+            for item in qs.queue.drain(..n) {
+                drained_bytes = drained_bytes.saturating_add((self.shared.weight_fn)(&item));
+                buf.push_back(item);
+            }
+            qs.queued_bytes = qs.queued_bytes.saturating_sub(drained_bytes);
         }
-        let still = queue.len();
-        drop(queue);
+        let still_full = self.shared.is_full(&qs);
+        drop(qs);
         if n > 0 {
             // 出队水位先于生产者唤醒推进:被唤醒的生产侧复查即见新水位。
             // SeqCst:与 popped_count 的 SC 对约束(见其文档)统一本计数
@@ -263,7 +305,7 @@ impl<T> ShardConsumer<T> {
             // 写侧,此处的 msg/ctrl 通道虽无人读 popped,同协议免混序。
             self.shared.popped.fetch_add(n as u64, Ordering::SeqCst);
         }
-        if was_full && still < self.shared.cap {
+        if was_full && !still_full {
             // 满变非满:生产侧已登记才唤醒(take 语义)
             if let Some(w) = self.shared.producer_waker.lock().take() {
                 w.wake();
@@ -277,11 +319,15 @@ impl<T> ShardConsumer<T> {
     /// 轮转公平:每取一帧即切换游标,任一 Worker 持续满队列时后面的
     /// Worker 每批仍分得份额)。
     pub(super) fn try_pop(&self) -> Option<T> {
-        let mut queue = self.shared.queue.lock();
-        let was_full = queue.len() >= self.shared.cap;
-        let item = queue.pop_front();
-        let still = queue.len();
-        drop(queue);
+        let mut qs = self.shared.state.lock();
+        let was_full = self.shared.is_full(&qs);
+        let item = qs.queue.pop_front();
+        if let Some(ref popped) = item {
+            let w = (self.shared.weight_fn)(popped);
+            qs.queued_bytes = qs.queued_bytes.saturating_sub(w);
+        }
+        let still_full = self.shared.is_full(&qs);
+        drop(qs);
         if item.is_some() {
             // 出队水位先于生产者唤醒推进(同 drain_into)。SeqCst:本路径
             // 是 send_out 取空通知门控 SC 对的写侧——FlushTask 取空
@@ -291,7 +337,7 @@ impl<T> ShardConsumer<T> {
             // popped_count 文档)
             self.shared.popped.fetch_add(1, Ordering::SeqCst);
         }
-        if was_full && still < self.shared.cap {
+        if was_full && !still_full {
             // 满变非满:生产侧已登记才唤醒(take 语义)
             if let Some(w) = self.shared.producer_waker.lock().take() {
                 w.wake();
@@ -310,7 +356,7 @@ impl<T> ShardConsumer<T> {
     /// 复查探测(丢唤醒防线):队列当前非空。FlushTask 的 park 复查用
     /// (round-6 §3.2,受 sink_idle 门控)。
     pub(super) fn has_pending(&self) -> bool {
-        !self.shared.queue.lock().is_empty()
+        !self.shared.state.lock().queue.is_empty()
     }
 }
 
@@ -494,7 +540,7 @@ impl ShardWorker {
     }
 
     fn make_new_inbound_stream(&self, id: StreamId, credit: u32) -> Stream {
-        let (sender, receiver) = cmd_queue::channel(id, STREAM_COMMAND_CAP);
+        let (sender, receiver) = stream_cmd_channel(id);
         self.shared.push_new_receiver(id, receiver);
         // round-9:halves 路径传入 ConnShared,纯 WU 帧走 to_send 快车道
         Stream::new_inbound(
@@ -1692,6 +1738,27 @@ mod tests {
             "empty→non-empty must wake the registered consumer exactly once"
         );
         assert_eq!(cons.try_pop(), Some(9));
+    }
+
+    #[test]
+    fn shard_channel_byte_cap_backpressures_and_wakes() {
+        let (prod, cons) =
+            ShardChannel::with_capacity_and_byte_cap(128, 512, |v: &Vec<u8>| v.len());
+        // 两条 256B = 512B 触发字节满(远未到 128 槽位)
+        assert!(prod.try_push(vec![1u8; 256]).is_ok());
+        assert!(prod.try_push(vec![2u8; 256]).is_ok());
+        assert!(prod.try_push(vec![3u8; 256]).is_err());
+        let pw = Arc::new(CountWaker::default());
+        let pw_waker = waker(pw.clone());
+        prod.register_producer_waker(&pw_waker);
+        // 弹出一条降回 256 < 512:满→非满唤醒生产者
+        assert_eq!(cons.try_pop().map(|v| v[0]), Some(1));
+        assert_eq!(pw.0.load(Ordering::SeqCst), 1);
+        // 空队列接纳单条超限大帧(不死锁)
+        assert_eq!(cons.try_pop().map(|v| v[0]), Some(2));
+        assert!(prod.try_push(vec![4u8; 1024]).is_ok());
+        assert!(prod.try_push(vec![5u8; 1]).is_err());
+        assert_eq!(cons.try_pop().map(|v| v.len()), Some(1024));
     }
 
     // ===== §5.2/§5.3 测试基建 =====

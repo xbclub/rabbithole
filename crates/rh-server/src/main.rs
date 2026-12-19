@@ -365,27 +365,30 @@ async fn async_main() -> anyhow::Result<()> {
             }
         });
     }
-    // 传输层缓冲池 + HTTP 上游连接池周期空闲收缩:每 60s 回收闲置缓冲与过期上游连接。
+    // 传输层缓冲池 + HTTP 上游连接池周期空闲收缩:每 10s 检视一次,
+    // 连续空闲即排空池内缓冲并触发 mimalloc purge,将空闲段及时归还 OS。
     {
+        extern "C" {
+            fn mi_collect(force: bool);
+        }
         let sd = state.shutdown.clone();
         let st = state.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             tick.tick().await; // 跳过启动即刻 tick
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
                         let freed = rh_transport::shrink_idle_pools();
-                        if freed > 0 {
-                            tracing::debug!(freed, "idle transport buffer pool shrunk");
-                        }
                         let mut swept = 0usize;
                         for entry in st.proxies.runtimes.iter() {
                             swept += entry.value().http_upstream.sweep_idle();
                         }
-                        if swept > 0 {
-                            tracing::debug!(swept, "idle http upstream connections swept");
+                        if freed > 0 || swept > 0 {
+                            // SAFETY: 全局分配器为 mimalloc,mi_collect(true) 仅强制回收已释放的空闲段。
+                            unsafe { mi_collect(true); }
+                            tracing::debug!(freed, swept, "idle pools shrunk and mimalloc collected");
                         }
                     }
                     _ = sd.cancelled() => break,

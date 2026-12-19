@@ -717,12 +717,10 @@ const _: usize = CHUNK_CAP;
 /// 上行单批收集的段数上限(round-55,对齐下行的 `SMALL_CHUNK_SEGS`)。
 const UP_BATCH_SEGS: usize = 64;
 
-/// 上行单批收集的字节上限(round-55,对齐下行的 `DOWN_BATCH_BYTES`)。
-///
-/// 上行每块是 `CHUNK_CAP`=64KiB,1MiB = 16 个满块。取值理由同下行:
-/// 既能摊薄每块的帧构造/唤醒开销,又不会把单批拖成"写满整个发送缓冲"
-/// 的长阻塞。超过 1MiB 的收益递减(内核单次 writev 接纳量有限)。
-const UP_BATCH_BYTES: usize = 1024 * 1024;
+/// 上行单批收集的字节上限(512 KiB = 2 × 256 KiB 主力块)。
+/// 相对原 1 MiB 将单流 `batch + prefetched` 常驻内存减半(2 MiB → 1 MiB),
+/// 16 流峰值立省 ~16 MiB 且减少单流突发对跨流公平性的冲击。
+const UP_BATCH_BYTES: usize = 512 * 1024;
 
 /// round-11 诊断:pump_down 的读/写耗时分解。仅当 `RH_PUMP_STATS=1` 时
 /// 在 pump 结束时向 stderr 输出一行。用于判定下行瓶颈是"等数据"还是
@@ -1547,7 +1545,9 @@ const SMALL_CHUNK_SEGS: usize = 128;
 /// 里 partial_writes 已占 86%),多出的部分仍要下一轮 await 补写;
 /// 1MiB 在 10GbE + 0.1ms RTT 下约等于 0.8ms 的在途量,既能摊薄
 /// syscall,又不会把单轮写拖成"写满整个发送缓冲"的长阻塞。
-const DOWN_BATCH_BYTES: usize = 1024 * 1024;
+/// 下行单批冲刷字节上限(512 KiB,与用户侧 `TCP_NOTSENT_LOWAT=512 KiB` 对齐),
+/// 避免 1 MiB 巨批冲刷导致用户口写阻塞长尾与内核 `Send-Q` 膨胀。
+const DOWN_BATCH_BYTES: usize = 512 * 1024;
 
 /// down 侧搬运:mux 块 → a 写。
 ///
@@ -4394,9 +4394,11 @@ mod tests {
         use tokio::io::AsyncWrite;
 
         const CHUNK: usize = 256 * 1024;
-        const INIT_WIN: u32 = 3 * 1024 * 1024; // 半窗回补阈值 = 1.5 MiB
-        const FILL_CHUNKS: usize = 12; // 12 × 256 KiB = 3 MiB(打满初窗)
-        const TOTAL_CHUNKS: usize = 13;
+        // 3 * DOWN_BATCH_BYTES 保证:单批(1x)不足半窗(1.5x)不触发回窗,
+        // 满批冲刷期间预取第二批(共 2x >= 1.5x)则必触发 WindowUpdate 放行额外块。
+        const INIT_WIN: u32 = (3 * DOWN_BATCH_BYTES) as u32;
+        const FILL_CHUNKS: usize = INIT_WIN as usize / CHUNK;
+        const TOTAL_CHUNKS: usize = FILL_CHUNKS + 1;
 
         struct GatedWriter {
             entered: Option<tokio::sync::oneshot::Sender<()>>,
@@ -4503,7 +4505,7 @@ mod tests {
             .await
             .expect("client fill timeout")
             .expect("filled sender dropped");
-        // 等 12 块全部解帧入 b_read 缓冲,确保 pump_down 首批凑满 DOWN_BATCH_BYTES(1 MiB)
+        // 等所有初始块全部解帧入 b_read 缓冲,确保 pump_down 首批凑满 DOWN_BATCH_BYTES
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();

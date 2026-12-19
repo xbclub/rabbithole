@@ -321,7 +321,31 @@ pub const USER_TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
 /// 也避免 Windows `SIO_KEEPALIVE_VALS` 在 `interval=None` 时传入 0ms。
 pub const USER_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
-/// 统一配置用户侧/目标侧转发 TCP socket:关闭 Nagle 并开启 TCP keepalive。
+/// 用户侧/目标侧转发 TCP socket 默认 `TCP_NOTSENT_LOWAT`(512 KiB)。
+///
+/// 10GbE 4 流下行实测显示,未设低水位时服务端 `:20002` 用户口 `Send-Q`/`notsent`
+/// 可膨胀至 3.9 MiB/流(4 流合计 14.3 MiB),把 LAN RTT 抬高 2× 并拖慢 CUBIC 发送;
+/// 设为 512 KiB 既保住充足的内核发送跑道,又把 4 流内核未发积压锁在 ~2 MiB。
+/// 可经 `RH_USER_NOTSENT_LOWAT` 覆盖(`0` = 不设置)。
+const DEFAULT_USER_NOTSENT_LOWAT: u32 = 512 * 1024;
+
+fn user_notsent_lowat() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        parse_user_notsent_lowat(std::env::var("RH_USER_NOTSENT_LOWAT").ok().as_deref())
+    })
+}
+
+fn parse_user_notsent_lowat(raw: Option<&str>) -> u32 {
+    match raw.and_then(|s| s.trim().parse::<u32>().ok()) {
+        None => DEFAULT_USER_NOTSENT_LOWAT,
+        Some(0) => 0,
+        Some(n) => n.clamp(16 * 1024, 16 * 1024 * 1024),
+    }
+}
+
+/// 统一配置用户侧/目标侧转发 TCP socket:关闭 Nagle、开启 TCP keepalive、
+/// 并在 Linux 上设置 `TCP_NOTSENT_LOWAT` 抑制内核发送队列膨胀。
 ///
 /// 防止对端静默消失(切网/休眠/NAT 映射过期/扫描器只连不发 FIN)时
 /// 双向中继永挂、`conns_current` 与 fd 单调泄漏。
@@ -332,6 +356,7 @@ pub fn configure_user_tcp(stream: &tokio::net::TcpStream) {
         .with_time(USER_TCP_KEEPALIVE_TIME)
         .with_interval(USER_TCP_KEEPALIVE_INTERVAL);
     let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
+    set_tcp_notsent_lowat(stream, user_notsent_lowat());
 }
 
 /// 载体 TCP socket 的 `SO_SNDBUF` 目标值(round-41,**默认 0 = 不触碰**)。
@@ -1597,6 +1622,27 @@ mod user_tcp_keepalive_tests {
         assert_eq!(
             get_tcp_opt(libc::TCP_KEEPINTVL),
             USER_TCP_KEEPALIVE_INTERVAL.as_secs() as libc::c_int
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            get_tcp_opt(libc::TCP_NOTSENT_LOWAT),
+            user_notsent_lowat() as libc::c_int
+        );
+    }
+
+    #[test]
+    fn parse_user_notsent_lowat_handles_default_zero_and_clamp() {
+        assert_eq!(parse_user_notsent_lowat(None), DEFAULT_USER_NOTSENT_LOWAT);
+        assert_eq!(
+            parse_user_notsent_lowat(Some("")),
+            DEFAULT_USER_NOTSENT_LOWAT
+        );
+        assert_eq!(parse_user_notsent_lowat(Some("0")), 0);
+        assert_eq!(parse_user_notsent_lowat(Some("1024")), 16 * 1024);
+        assert_eq!(parse_user_notsent_lowat(Some("262144")), 262_144);
+        assert_eq!(
+            parse_user_notsent_lowat(Some("999999999")),
+            16 * 1024 * 1024
         );
     }
 }

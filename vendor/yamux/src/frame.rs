@@ -49,6 +49,11 @@ impl<T> Frame<T> {
         header::HEADER_SIZE + self.body.len()
     }
 
+    /// 帧体有效负载字节数(非 Data 帧恒为 0),供发送命令队列字节上限记账。
+    pub(crate) fn payload_len(&self) -> usize {
+        self.body.len()
+    }
+
     /// Introduce this frame to the right of a binary frame type.
     pub(crate) fn right<U>(self) -> Frame<Either<U, T>> {
         Frame {

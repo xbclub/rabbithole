@@ -160,11 +160,14 @@ async fn async_main() -> anyhow::Result<()> {
             sd.cancel();
         });
     }
-    // 传输层缓冲池周期空闲收缩:连续 60s 无 get 活动时释放空闲缓冲给分配器。
+    // 传输层缓冲池周期空闲收缩:每 10s 检视一次,连续空闲即排空池并触发 mimalloc purge。
     {
+        extern "C" {
+            fn mi_collect(force: bool);
+        }
         let sd = shutdown.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             tick.tick().await; // 跳过启动即刻 tick
             loop {
@@ -173,7 +176,9 @@ async fn async_main() -> anyhow::Result<()> {
                         let freed = rh_transport::shrink_idle_pools()
                             + udpchan::shrink_idle_udp_recv_pool();
                         if freed > 0 {
-                            tracing::debug!(freed, "idle transport/udp buffer pool shrunk");
+                            // SAFETY: 全局分配器为 mimalloc,mi_collect(true) 仅强制回收已释放的空闲段。
+                            unsafe { mi_collect(true); }
+                            tracing::debug!(freed, "idle transport/udp buffer pool shrunk and mimalloc collected");
                         }
                     }
                     _ = sd.cancelled() => break,

@@ -365,6 +365,46 @@ pub(crate) enum StreamCommand {
 /// 缓冲深度;通道打满是本地调度背压,不是流控(流控见 Round-E1 窗口)。
 pub(crate) const STREAM_COMMAND_CAP: usize = 64;
 
+/// 单流命令通道在途数据帧字节上限(默认 1 MiB = 4 × 256 KiB 主力帧)。
+///
+/// 线上 `up_chunk_cap` 提至 256 KiB 后,原仅按槽位 `STREAM_COMMAND_CAP=64`
+/// 约束会让 16 条高速源流(如 loopback sink)在用户态每流积压 6 MiB = 共 96 MiB
+/// 堆内存并制造跨流突发抖动。按字节设上限既保留 64 槽位给小帧/控制帧与既有单测,
+/// 又将每流在途大帧稳态内存锁死在 ~1 MiB(可经 `RH_STREAM_CMD_MAX_BYTES` 覆盖)。
+const DEFAULT_STREAM_CMD_MAX_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn stream_cmd_max_bytes() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("RH_STREAM_CMD_MAX_BYTES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(64 * 1024, 16 * 1024 * 1024))
+            .unwrap_or(DEFAULT_STREAM_CMD_MAX_BYTES)
+    })
+}
+
+pub(crate) fn stream_command_bytes(cmd: &StreamCommand) -> usize {
+    match cmd {
+        StreamCommand::SendFrame(frame) => frame.payload_len(),
+        StreamCommand::CloseStream { .. } => 0,
+    }
+}
+
+pub(crate) fn stream_cmd_channel(
+    id: StreamId,
+) -> (
+    cmd_queue::CmdSender<StreamCommand>,
+    cmd_queue::CmdReceiver<StreamCommand>,
+) {
+    cmd_queue::channel_with_byte_cap(
+        id,
+        STREAM_COMMAND_CAP,
+        stream_cmd_max_bytes(),
+        stream_command_bytes,
+    )
+}
+
 /// Possible actions as a result of incoming frame handling.
 #[derive(Debug)]
 pub(crate) enum Action {
@@ -961,7 +1001,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + crate::Writev2> Active<T> {
     fn make_new_inbound_stream(&mut self, id: StreamId, credit: u32) -> Stream {
         let config = self.config.clone();
 
-        let (sender, receiver) = cmd_queue::channel(id, STREAM_COMMAND_CAP);
+        let (sender, receiver) = stream_cmd_channel(id);
         self.stream_receivers.push(receiver);
         if let Some(waker) = self.no_streams_waker.take() {
             waker.wake();
@@ -974,7 +1014,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + crate::Writev2> Active<T> {
     fn make_new_outbound_stream(&mut self, id: StreamId) -> Stream {
         let config = self.config.clone();
 
-        let (sender, receiver) = cmd_queue::channel(id, STREAM_COMMAND_CAP);
+        let (sender, receiver) = stream_cmd_channel(id);
         self.stream_receivers.push(receiver);
         if let Some(waker) = self.no_streams_waker.take() {
             waker.wake();
@@ -1693,9 +1733,12 @@ mod halves {
                 let (new_streams_tx, new_streams_rx) = mpsc::channel(shard::NEW_STREAMS_CAP);
                 new_streams_rxs.push(new_streams_rx);
                 // send_out[k]:SendWorker k → FlushTask(SPSC,每 Worker 一条,
-                // D2;复用 Round-5 轻量通道,elision 契约原样)
-                let (out_producer, out_consumer) =
-                    shard::ShardChannel::with_capacity(shard::SEND_OUT_CAP);
+                // D2;复用 Round-5 轻量通道,elision 契约原样;叠加字节上限防 256KiB 大帧堆内存膨胀)
+                let (out_producer, out_consumer) = shard::ShardChannel::with_capacity_and_byte_cap(
+                    shard::SEND_OUT_CAP,
+                    shard::SEND_OUT_MAX_BYTES,
+                    |f: &Frame<()>| f.payload_len(),
+                );
                 out_consumers.push(out_consumer);
                 // SendWorker 的 ctrl Remove 路由:本分片流 sid%N==k 恰路由
                 // RecvWorker k(D1),构造时预存该 producer 免每轮取锁
@@ -2658,7 +2701,7 @@ mod halves {
         }
 
         fn make_new_outbound_stream(&mut self, id: StreamId) -> Stream {
-            let (sender, receiver) = cmd_queue::channel(id, STREAM_COMMAND_CAP);
+            let (sender, receiver) = stream_cmd_channel(id);
             // round-6 D4:注册路由改经 push_new_receiver(压 send_regs[k] +
             // 唤醒 SendWorker k;出站流首命令缓冲在通道 cap
             // `STREAM_COMMAND_CAP` 内,Worker 收编早晚不影响正确性——命令

@@ -44,6 +44,9 @@ struct Slot<T> {
 struct SlotState<T> {
     queue: VecDeque<T>,
     cap: usize,
+    queued_bytes: usize,
+    max_bytes: usize,
+    weight_fn: fn(&T) -> usize,
     sender_count: usize,
     next_sender_id: usize,
     closed: bool,
@@ -54,6 +57,13 @@ struct SlotState<T> {
     /// `StreamWriteHalf` sharing the same slot never clobber each other's waker.
     /// Remains empty (zero heap allocation) unless backpressure occurs.
     sender_wakers: Vec<(usize, Waker)>,
+}
+
+impl<T> SlotState<T> {
+    #[inline]
+    fn has_capacity(&self) -> bool {
+        self.queue.len() < self.cap && (self.queue.is_empty() || self.queued_bytes < self.max_bytes)
+    }
 }
 
 struct GroupInner<T> {
@@ -113,15 +123,37 @@ fn enqueue_slot_locked<T>(slot: &Arc<Slot<T>>, st: &mut SlotState<T>) -> Option<
     ready.waker.take()
 }
 
+#[cfg(test)]
+fn zero_weight<T>(_: &T) -> usize {
+    0
+}
+
 /// Creates a bounded per-stream command channel (`cap == 0` is clamped to `1`).
+#[cfg(test)]
 pub(crate) fn channel<T>(id: StreamId, cap: usize) -> (CmdSender<T>, CmdReceiver<T>) {
+    channel_with_byte_cap(id, cap, usize::MAX, zero_weight)
+}
+
+/// Creates a bounded per-stream command channel constrained by both slot count (`cap`)
+/// and queued payload bytes (`max_bytes`). Empty queues always accept at least one item
+/// to prevent deadlock if a single frame exceeds `max_bytes`.
+pub(crate) fn channel_with_byte_cap<T>(
+    id: StreamId,
+    cap: usize,
+    max_bytes: usize,
+    weight_fn: fn(&T) -> usize,
+) -> (CmdSender<T>, CmdReceiver<T>) {
     let cap = cap.max(1);
+    let max_bytes = max_bytes.max(1);
     let slot = Arc::new(Slot {
         id,
         state: Mutex::new(SlotState {
             // 惰性增长:4096 并发空闲/短流立省 ~14-16 MiB 预分配,大流 4 次倍增即达稳态。
             queue: VecDeque::new(),
             cap,
+            queued_bytes: 0,
+            max_bytes,
+            weight_fn,
             sender_count: 1,
             next_sender_id: 1,
             closed: false,
@@ -152,7 +184,7 @@ impl<T> CmdSender<T> {
         if st.closed {
             return Poll::Ready(Err(SendError));
         }
-        if st.queue.len() < st.cap {
+        if st.has_capacity() {
             return Poll::Ready(Ok(()));
         }
         register_sender_waker(&mut st.sender_wakers, self.sender_id, cx.waker());
@@ -165,6 +197,8 @@ impl<T> CmdSender<T> {
             if st.closed {
                 return Err(SendError);
             }
+            let w = (st.weight_fn)(&val);
+            st.queued_bytes = st.queued_bytes.saturating_add(w);
             st.queue.push_back(val);
             enqueue_slot_locked(&self.slot, &mut st)
         };
@@ -180,9 +214,11 @@ impl<T> CmdSender<T> {
             if st.closed {
                 return Err(TrySendError::Closed(val));
             }
-            if st.queue.len() >= st.cap {
+            if !st.has_capacity() {
                 return Err(TrySendError::Full(val));
             }
+            let w = (st.weight_fn)(&val);
+            st.queued_bytes = st.queued_bytes.saturating_add(w);
             st.queue.push_back(val);
             enqueue_slot_locked(&self.slot, &mut st)
         };
@@ -271,7 +307,9 @@ impl<T> CmdReceiver<T> {
         let (res, wakers) = {
             let mut st = slot.state.lock();
             if let Some(cmd) = st.queue.pop_front() {
-                let wakers = if st.queue.len() < st.cap {
+                let w = (st.weight_fn)(&cmd);
+                st.queued_bytes = st.queued_bytes.saturating_sub(w);
+                let wakers = if st.has_capacity() {
                     take_sender_wakers(&mut st.sender_wakers)
                 } else {
                     ([None, None], Vec::new())
@@ -295,6 +333,7 @@ impl<T> Drop for CmdReceiver<T> {
                 let mut st = slot.state.lock();
                 st.closed = true;
                 st.none_emitted = true;
+                st.queued_bytes = 0;
                 let wakers = take_sender_wakers(&mut st.sender_wakers);
                 let dropped_queue = std::mem::take(&mut st.queue);
                 (wakers, dropped_queue)
@@ -372,6 +411,7 @@ impl<T> CmdGroup<T> {
                 st.closed = true;
                 st.none_emitted = true;
                 st.enqueued_in_ready = false;
+                st.queued_bytes = 0;
                 st.group = None;
                 let wakers = take_sender_wakers(&mut st.sender_wakers);
                 let dropped_queue = std::mem::take(&mut st.queue);
@@ -437,7 +477,9 @@ impl<T> Stream for CmdGroup<T> {
             let step = {
                 let mut st = slot.state.lock();
                 if let Some(cmd) = st.queue.pop_front() {
-                    let wakers = if st.queue.len() < st.cap {
+                    let w = (st.weight_fn)(&cmd);
+                    st.queued_bytes = st.queued_bytes.saturating_sub(w);
+                    let wakers = if st.has_capacity() {
                         take_sender_wakers(&mut st.sender_wakers)
                     } else {
                         ([None, None], Vec::new())
@@ -902,5 +944,42 @@ mod tests {
             assert_eq!(received.get(&sid), Some(&expected));
             assert_eq!(closed_counts.get(&sid), Some(&1));
         }
+    }
+
+    #[test]
+    fn byte_cap_backpressures_large_payloads_and_wakes_on_drain() {
+        let (mut tx, rx) = channel_with_byte_cap::<usize>(StreamId::new(1), 64, 512, |v| *v);
+        let mut group = CmdGroup::new();
+        group.push(rx);
+
+        let w = Arc::new(CountWaker::default());
+        let waker = waker(Arc::clone(&w));
+        let mut cx = Context::from_waker(&waker);
+
+        // 2 × 256 = 512 触及字节上限后必须背压(尽管槽位 2 << 64)
+        assert!(matches!(tx.poll_ready(&mut cx), Poll::Ready(Ok(()))));
+        tx.start_send(256).unwrap();
+        assert!(matches!(tx.poll_ready(&mut cx), Poll::Ready(Ok(()))));
+        tx.start_send(256).unwrap();
+        assert!(matches!(tx.poll_ready(&mut cx), Poll::Pending));
+        assert!(matches!(tx.try_send(64), Err(TrySendError::Full(64))));
+
+        // 消费 1 条后字节降为 256 < 512:唤醒发送方并恢复可写
+        let nw = noop_waker();
+        let mut ncx = Context::from_waker(&nw);
+        assert_eq!(
+            Pin::new(&mut group).poll_next(&mut ncx),
+            Poll::Ready(Some((StreamId::new(1), Some(256))))
+        );
+        assert_eq!(w.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(tx.poll_ready(&mut cx), Poll::Ready(Ok(()))));
+
+        // 单条超过 max_bytes 的元素在队列为空时仍必须放行(不死锁)
+        assert_eq!(
+            Pin::new(&mut group).poll_next(&mut ncx),
+            Poll::Ready(Some((StreamId::new(1), Some(256))))
+        );
+        assert!(tx.try_send(1024).is_ok());
+        assert!(matches!(tx.poll_ready(&mut cx), Poll::Pending));
     }
 }
