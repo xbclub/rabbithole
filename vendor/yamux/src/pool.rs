@@ -42,6 +42,14 @@ pub const MIN_RECYCLE: usize = 16 * 1024;
 // 于是 `get(256KiB)` 必然 miss、每块新分配,池在主力上行路径上零命中。
 // 这里加一个大类:容量落在 (CLASS_MAX, LARGE_MAX] 的缓冲单独归集。
 //
+// 标准大类档位 = 256KiB + 4KiB(260KiB, 4KiB 页对齐):
+// - 单帧 256KiB 上行主力帧线长 = 12B 帧头 + 262,144B = 262,156B;
+// - 4 帧 64KiB 下行主力帧线长 = 4 × (12B + 65,536B) = 262,192B;
+// 此前精确 256KiB(262,144B)恰好差 12B/48B 装不下,导致接收侧 Staging 每帧
+// 触发 64KiB memcpy 并扩容至 512KiB 污染大类池。对齐至 260KiB 后,
+// UpReader(256KiB) 与 Staging(260KiB) 在大类池中 100% 互通且零扩容。
+pub const LARGE_CLASS: usize = 256 * 1024 + 4 * 1024;
+//
 // 字节上界:大类的条目数按总字节预算约束(不超过 LARGE_BUDGET),而非
 // 条目数 —— 1MiB 级缓冲按 64 条封顶会到 64MiB,这里显式压到 32MiB。
 const LARGE_MAX: usize = 1024 * 1024 + 8 * 1024;
@@ -339,7 +347,7 @@ impl Pool {
             }
             #[cfg(any(test, feature = "test-probes"))]
             self.allocations.fetch_add(1, Ordering::Relaxed);
-            return BytesMut::with_capacity(min);
+            return BytesMut::with_capacity(min.max(LARGE_CLASS));
         }
         if min > CLASS_MAX {
             // 池内条目容量恒 ≤ CLASS_MAX,必然 miss:跳过扫描,避免
@@ -805,5 +813,24 @@ mod tests {
         let hit = pool.get(256 * 1024);
         assert_eq!(pool.allocations(), before);
         assert!(hit.capacity() >= 256 * 1024);
+    }
+
+    /// UpReader(256KiB) 首次 miss 分配按 LARGE_CLASS(260KiB) 对齐,
+    /// 归还后 Staging(260KiB) 必须零分配命中,杜绝两类大缓冲互相错配。
+    #[test]
+    fn large_class_256k_interops_with_staging_cap() {
+        let pool = Pool::new();
+        let up = pool.get(256 * 1024);
+        assert_eq!(up.capacity(), LARGE_CLASS);
+        pool.put(up);
+
+        let before = pool.allocations();
+        let st = pool.get(LARGE_CLASS);
+        assert_eq!(
+            pool.allocations(),
+            before,
+            "Staging 必须命中 UpReader 归还的 LARGE_CLASS 块"
+        );
+        assert_eq!(st.capacity(), LARGE_CLASS);
     }
 }

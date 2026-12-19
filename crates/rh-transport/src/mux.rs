@@ -7468,7 +7468,7 @@ mod carrier_balance_tests {
 
     #[test]
     fn recycle_chunk_restores_full_staging_backing_to_large_pool() {
-        const CAP: usize = 256 * 1024;
+        const CAP: usize = yamux::pool::LARGE_CLASS;
         let mut hit = false;
         for _ in 0..8 {
             let mut backing = bytes::BytesMut::with_capacity(CAP);
@@ -7476,14 +7476,13 @@ mod carrier_balance_tests {
             let c1 = backing.split_to(64 * 1024).freeze();
             let c2 = backing.split_to(64 * 1024).freeze();
             let c3 = backing.split_to(64 * 1024).freeze();
-            let c4 = backing.split_to(64 * 1024).freeze();
-            drop(backing);
+            let c4 = backing.freeze();
 
             // 非最后引用时只释放引用计数,不入池
             recycle_chunk(c1);
             recycle_chunk(c2);
             recycle_chunk(c3);
-            // 最后一个 64KiB 切片释放时还原完整 256KiB 底盘并归还 POOL.large
+            // 最后一个切片释放时还原完整 LARGE_CLASS 底盘并归还 POOL.large
             let allocs_before = yamux::pool::global_allocations();
             recycle_chunk(c4);
             let got = yamux::pool::get(CAP);
@@ -7495,7 +7494,7 @@ mod carrier_balance_tests {
         }
         assert!(
             hit,
-            "recycle_chunk 在最后切片释放时必须把完整 256KiB 底盘归还 POOL.large"
+            "recycle_chunk 在最后切片释放时必须把完整 LARGE_CLASS 底盘归还 POOL.large"
         );
     }
 }
