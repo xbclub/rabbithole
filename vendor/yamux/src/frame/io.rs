@@ -283,6 +283,16 @@ impl Staging {
             // 容量足够:BytesMut::reserve 短路返回,无任何搬移,水位保持。
             return;
         }
+        // 若此前切出的帧体切片均已释放(独占底层缓冲),先尝试原地 try_reclaim
+        // 复卷到缓冲起点并保留原 256KiB 底盘,免去出池/归池及 mimalloc 256KiB
+        // 大页跨线程反复 purge + 4KiB 缺页;若底盘曾因超大帧扩到 > STAGING_POOL_CAP
+        // 而当前只需常规容量,则不继续钉住超大块,回落到常规 STAGING_POOL_CAP 分配。
+        if self.buf.try_reclaim(additional)
+            && (self.buf.capacity() <= STAGING_POOL_CAP || len + additional > STAGING_POOL_CAP)
+        {
+            self.zeroed = len;
+            return;
+        }
         let new_cap = if additional >= READ_RESERVE {
             (len + additional)
                 .max(cap.saturating_mul(2))
@@ -1662,6 +1672,53 @@ mod tests {
         assert!(
             io.read.buf.capacity() >= STAGING_POOL_CAP - 2 * stride,
             "rollover buffer must be sized to STAGING_POOL_CAP"
+        );
+    }
+
+    #[test]
+    fn staging_reserve_reclaims_in_place_and_drops_oversized() {
+        // 1. 常规 256KiB 底盘:已切分切片全部释放后,reserve 原地复卷到同一地址,零重分配
+        let mut st = Staging::new();
+        st.reserve(READ_RESERVE);
+        let base_ptr = st.buf.as_ptr();
+        let orig_cap = st.buf.capacity();
+        assert_eq!(orig_cap, STAGING_POOL_CAP);
+
+        st.buf.resize(200 * 1024, 0x11);
+        st.zeroed = st.buf.len();
+        let f1 = st.split_to(64 * 1024);
+        let f2 = st.split_to(64 * 1024);
+        let f3 = st.split_to(64 * 1024);
+        // 剩余 8KiB 留在 st.buf 中,剩余容量 < READ_RESERVE
+        assert_eq!(st.len(), 8 * 1024);
+        assert!(st.buf.capacity() - st.len() < READ_RESERVE);
+        drop((f1, f2, f3));
+
+        st.reserve(READ_RESERVE);
+        assert_eq!(
+            st.buf.as_ptr(),
+            base_ptr,
+            "独占底盘时 reserve 必须原地 try_reclaim 复用原 256KiB 内存"
+        );
+        assert_eq!(st.buf.capacity(), STAGING_POOL_CAP);
+        assert_eq!(st.len(), 8 * 1024);
+        assert_eq!(st.zeroed, 8 * 1024);
+
+        // 2. 超大帧(> STAGING_POOL_CAP)后回归常规读:不得永久钉住超大底盘
+        let mut big = Staging::new();
+        big.reserve(STAGING_POOL_CAP * 2);
+        assert!(big.buf.capacity() >= STAGING_POOL_CAP * 2);
+        let big_cap = big.buf.capacity();
+        big.buf.resize(big_cap - 1024, 0x22);
+        big.zeroed = big.buf.len();
+        let _ = big.split_to(big_cap - 1024);
+        assert!(big.buf.capacity() < READ_RESERVE);
+
+        big.reserve(READ_RESERVE);
+        assert_eq!(
+            big.buf.capacity(),
+            STAGING_POOL_CAP,
+            "超大底盘在常规 READ_RESERVE 时必须回落到 STAGING_POOL_CAP,避免长期钉死大块内存"
         );
     }
 }

@@ -88,6 +88,19 @@ impl RhMuxStream {
     }
 }
 
+/// 将已消费完的 yamux 下行 `Bytes` 块尝试归还全局缓冲池:
+/// 仅当该块是底层 `Staging` 256KiB 缓冲的最后一个引用(`try_into_mut() == Ok`)时
+/// 才经 `yamux::pool::put` 回收(`reclaim_full` 零拷贝复卷回完整 256KiB 并放入 `POOL.large`),
+/// 补齐下行接收路径的 256KiB 池闭环,避免 mimalloc v2 大页跨线程高频 purge + 4KiB 缺页;
+/// 非最后引用或静态切片在 `try_into_mut` 原子检查后自然 drop,零拷贝零锁。
+#[inline]
+fn recycle_chunk(c: Bytes) {
+    if let Ok(mut bm) = c.try_into_mut() {
+        bm.clear();
+        yamux::pool::put(bm);
+    }
+}
+
 impl tokio::io::AsyncRead for RhMuxStream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -108,6 +121,8 @@ impl tokio::io::AsyncRead for RhMuxStream {
                 buf.put_slice(&b[..k]);
                 if k < b.len() {
                     this.pending = Some(b.slice(k..));
+                } else {
+                    recycle_chunk(b);
                 }
                 return Poll::Ready(Ok(()));
             }
@@ -1606,7 +1621,9 @@ async fn pump_down<W: tokio::io::AsyncWrite + Unpin>(
             return true;
         }
         let ok = write_metered_vectored(w, smalls, limiter).await;
-        smalls.clear();
+        for c in smalls.drain(..) {
+            recycle_chunk(c);
+        }
         *smalls_bytes = 0;
         ok
     }
@@ -7447,5 +7464,38 @@ mod carrier_balance_tests {
         for t in accept_tasks {
             t.abort();
         }
+    }
+
+    #[test]
+    fn recycle_chunk_restores_full_staging_backing_to_large_pool() {
+        const CAP: usize = 256 * 1024;
+        let mut hit = false;
+        for _ in 0..8 {
+            let mut backing = bytes::BytesMut::with_capacity(CAP);
+            backing.resize(CAP, 0x5a);
+            let c1 = backing.split_to(64 * 1024).freeze();
+            let c2 = backing.split_to(64 * 1024).freeze();
+            let c3 = backing.split_to(64 * 1024).freeze();
+            let c4 = backing.split_to(64 * 1024).freeze();
+            drop(backing);
+
+            // 非最后引用时只释放引用计数,不入池
+            recycle_chunk(c1);
+            recycle_chunk(c2);
+            recycle_chunk(c3);
+            // 最后一个 64KiB 切片释放时还原完整 256KiB 底盘并归还 POOL.large
+            let allocs_before = yamux::pool::global_allocations();
+            recycle_chunk(c4);
+            let got = yamux::pool::get(CAP);
+            if yamux::pool::global_allocations() == allocs_before && got.capacity() == CAP {
+                yamux::pool::put(got);
+                hit = true;
+                break;
+            }
+        }
+        assert!(
+            hit,
+            "recycle_chunk 在最后切片释放时必须把完整 256KiB 底盘归还 POOL.large"
+        );
     }
 }
