@@ -1366,11 +1366,8 @@ pub async fn handle_data_channel_hello(
     // 额外帧都会让该通道被判协议错误关闭——新客户端与旧客户端皆然。
     // 报到应答只发给真正的报到流(见 `attach_additional_carrier`)。
     //
-    // round-10.1 §2.3:补位路径同样强制 max_carriers。超限则**不聚合**,
-    // 该载体不在池内,但其数据流仍按原路径服务(仅此一条)。超限时不能
-    // shutdown 该载体——那会连带杀掉马上要路由的这条数据流;改为在
-    // route_data_stream 期间持有 mux(保活该连接上的读写 driver),路由
-    // 结束后随作用域释放。
+    // 补位路径同样强制 max_carriers:超限则拒绝聚合、释放本条数据流并显式
+    // 关停被拒载体(不把注定会被关停的流投入 TcpPool/pump/relay)。
     let mut rejected_mux: Option<rh_transport::mux::YamuxMultiplexer> = None;
     if let Some(yamux) = Arc::try_unwrap(inc.mux).ok().and_then(|m| m.into_yamux()) {
         let cap = state.cfg.max_carriers();
@@ -1381,9 +1378,7 @@ pub async fn handle_data_channel_hello(
         // round-10.2 §2.3:计数按成员表长度(含 dead 未 reap 的占位成员),
         // 而非存活数——该口径在 `ms.len()` 里天然成立。
         //
-        // 与报到路径的差异(有意):本路径超限时**不能 shutdown 该载体**
-        // ——那会连带杀掉马上要 `route_data_stream` 的这条数据流。因此
-        // 拒绝时把载体保活到路由结束(`rejected_mux`),随作用域释放。
+        // 超限被拒时将载体存入 rejected_mux,在锁外统一回收 pending 并关停载体。
         let mut pool = sess.mux_pool.lock().await;
         match pool.take() {
             None => {
@@ -1404,13 +1399,14 @@ pub async fn handle_data_channel_hello(
                 }
             }
             Some(existing) => {
-                let outcome = existing.attach_yamux_carrier_with_cap(yamux, cap).await;
+                // 使用 gated 接口:超限时拿回被拒载体赋给 rejected_mux,在锁外统一关停释放 driver 与 fd。
+                let outcome = existing
+                    .attach_yamux_carrier_with_cap_gated(yamux, cap)
+                    .await;
                 *pool = Some(existing);
                 match outcome {
-                    Some(rh_transport::mux::AttachOutcome::RejectedFull) => {
-                        // 载体已被 attach 内部丢弃,拿不回来。本路径**不需要**
-                        // 保活它:数据流由 `stream` 承载,而 `stream` 已从该
-                        // 载体 accept 出来,路由不依赖载体 mux 的持有。
+                    Some(Err(y)) => {
+                        rejected_mux = Some(y);
                         info!(
                             client_id = %sess.client_id,
                             session_id = %sess.session_id,
@@ -1424,23 +1420,26 @@ pub async fn handle_data_channel_hello(
                             "session mux pool is not a yamux pool (refill)"
                         );
                     }
-                    Some(_) => {}
+                    Some(Ok(_)) => {}
                 }
             }
         }
     }
-    let routed = route_data_stream(state, sess, stream, payload, None).await;
-    // 被拒载体在这里正式关停。
-    //
-    // 修前只 `drop(rejected_mux)` —— 而 `YamuxMultiplexer` **没有 impl Drop**,
-    // drop 只 detach driver 的 JoinHandle,driver 继续持有 socket 跑下去
-    // (这正是 round-43 写下的红线:"不得退回无人驱动的连接")。
-    // 该载体不入池,路由结束后已无人需要它,必须显式关停才能释放 fd;
-    // 此处数据流已由 `stream` 走完,不影响它。
     if let Some(y) = rejected_mux {
+        // 载体因超出 max_carriers 被拒:不得再将流投入 TcpPool/UDP pump/relay
+        // (route_data_stream 移交 stream 所有权后即返回,紧接着关停载体会在 100ms
+        // 后拦腰斩断活连接或向预热池投毒死流)。立即回收对应 pending 请求的
+        // inflight 记账,释放流并显式关停被拒载体 driver 与 TCP fd。
+        drop(stream);
+        if let Some(mut req) = sess.take_pending_request(hello.request_id).await {
+            if let Some(f) = req.on_expire.take() {
+                f();
+            }
+        }
         y.shutdown_after_flush(REJECT_FLUSH_GRACE).await;
+        return Ok(());
     }
-    routed
+    route_data_stream(state, sess, stream, payload, None).await
 }
 
 /// B9:测试客户端 secret(各测试的 `state_with*` 均以 `0`*64 建库)。

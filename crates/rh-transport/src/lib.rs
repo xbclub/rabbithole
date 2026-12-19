@@ -1211,6 +1211,27 @@ impl Multiplexer {
         }
     }
 
+    /// 显式关停全部底层载体(覆盖 `YamuxPool` 与单载体 `Yamux` 变体),
+    /// 用于会话/打洞直连终结或握手失败早退时立即中止 driver 任务并释放 socket fd。
+    /// 幂等且可在同步/Drop 上下文调用。
+    pub fn shutdown_all(&self) {
+        match &self.inner {
+            MultiplexerInner::YamuxPool(p) => p.shutdown(),
+            MultiplexerInner::Yamux(y) => y.shutdown(),
+            _ => {}
+        }
+    }
+
+    /// `shutdown_all()` 是否会主动中断全部在途流(含正在等待首帧的预热通道)。
+    /// 为 true 时调用方无需在高频 `open_data_channel` 读首帧处再挂全局
+    /// `CancellationToken::cancelled()`,避免高并发建连争抢同一 Notify 锁。
+    pub fn closes_streams_on_shutdown(&self) -> bool {
+        matches!(
+            self.inner,
+            MultiplexerInner::YamuxPool(_) | MultiplexerInner::Yamux(_)
+        )
+    }
+
     /// **实际生效**的每载体分片 Worker 数(round-47,诊断/日志用)。
     ///
     /// - 池变体:取首个成员的值(池内成员由同一次

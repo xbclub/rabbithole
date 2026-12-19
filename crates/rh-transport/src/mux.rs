@@ -2922,6 +2922,7 @@ impl YamuxMultiplexerPool {
     /// ——三条路径保证不出现"标志已置但连接仍活着"的永久泄漏。
     pub fn shutdown(&self) {
         self.inner.shutdown.store(true, Ordering::Release);
+        self.inner.dead.store(true, Ordering::Release);
         self.inner.changed.notify_waiters();
         let members: Vec<_> = match self.inner.members.try_read() {
             Ok(ms) => ms.clone(),
@@ -3106,7 +3107,9 @@ impl YamuxMultiplexerPool {
             };
             match chosen {
                 None => {
-                    if self.inner.dead.load(Ordering::Acquire) {
+                    if self.inner.dead.load(Ordering::Acquire)
+                        || self.inner.shutdown.load(Ordering::Acquire)
+                    {
                         return Err(other("yamux pool: no live carrier"));
                     }
                     // 前缀内全死但尚未剔除:等健康监视/开流收敛路径 reap 后
@@ -3119,9 +3122,11 @@ impl YamuxMultiplexerPool {
                     // 收敛后不再有 redial notify,open_stream 就永久挂起。
                     if prefix_pending {
                         let notified = self.inner.changed.notified();
-                        // 复查:期间可能已 dead,或成员表已被压缩(前缀不再是
+                        // 复查:期间可能已 dead/shutdown,或成员表已被压缩(前缀不再是
                         // 全死),任一情况都应回顶部重读而不是继续等。
-                        if self.inner.dead.load(Ordering::Acquire) {
+                        if self.inner.dead.load(Ordering::Acquire)
+                            || self.inner.shutdown.load(Ordering::Acquire)
+                        {
                             continue;
                         }
                         {
@@ -3141,7 +3146,9 @@ impl YamuxMultiplexerPool {
                     // 有成员待收敛或重拨在途:等成员表变更(notified 先
                     // 创建再复查,防通知落入创建前的间隙)。
                     let notified = self.inner.changed.notified();
-                    if self.inner.dead.load(Ordering::Acquire) {
+                    if self.inner.dead.load(Ordering::Acquire)
+                        || self.inner.shutdown.load(Ordering::Acquire)
+                    {
                         continue;
                     }
                     {
@@ -3530,6 +3537,7 @@ impl YamuxMultiplexerPool {
 impl Drop for YamuxMultiplexerPool {
     fn drop(&mut self) {
         self.inner.shutdown.store(true, Ordering::Release);
+        self.inner.dead.store(true, Ordering::Release);
         self.inner.changed.notify_waiters();
         // 转发任务立即 abort:它们只停在 accept_stream 上,不承载在途数据。
         let tasks: Vec<_> = std::mem::take(&mut *self.inner.forward_tasks.lock().unwrap());

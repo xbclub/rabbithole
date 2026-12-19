@@ -951,6 +951,15 @@ async fn connect_and_run_inner(
     } else {
         rh_transport::connect(&tcfg).await?
     };
+    // RAII 关停守卫:无论握手阶段早退还是 run_loop 退出,都立即显式关停
+    // YamuxPool / 单载体 Yamux driver 与物理 socket,杜绝旧会话跨重连滞留或重拨。
+    struct MuxShutdownGuard(Arc<rh_transport::Multiplexer>);
+    impl Drop for MuxShutdownGuard {
+        fn drop(&mut self) {
+            self.0.shutdown_all();
+        }
+    }
+    let _mux_guard = MuxShutdownGuard(mux.clone());
     // 控制流的落点身份(round-10.1):收敛阶段绝不可摘除该载体——成员表
     // 压缩后轮转集合收缩,报到流可能落到控制载体上(服务端不会把它当报到流,
     // 该次报到必超时),若按失败身份摘除就会关闭整条会话。
@@ -1307,6 +1316,18 @@ async fn connect_and_run_inner(
     let outcome = run_loop(sess.clone(), control, send_rx, shutdown, buf).await;
     sess.cancel.cancel();
     sweeper.abort();
+    // 显式关停主载体与所有打洞直连载体,并释放会话内瞬态槽位
+    mux.shutdown_all();
+    {
+        let mut punched = sess.punched.lock().await;
+        for (_, pm) in punched.drain() {
+            pm.shutdown_all();
+        }
+    }
+    sess.punched_auth.lock().await.clear();
+    sess.waiting.lock().await.clear();
+    sess.nat_socks.lock().await.clear();
+    sess.sudp_deliver.lock().await.clear();
     outcome.map_err(anyhow::Error::new)
 }
 
@@ -2014,7 +2035,9 @@ async fn stop_visitor(sess: &Arc<ClientSession>, id: u64) {
     //
     // 注:`visitor_run.rs` 里确实有 remove,但那是"复用直连失败后自愈"的
     // 路径(移除失效 mux 后回落中继),不是清理路径,不能替代这里。
-    sess.punched.lock().await.remove(&id);
+    if let Some(pm) = sess.punched.lock().await.remove(&id) {
+        pm.shutdown_all();
+    }
     sess.punched_auth.lock().await.remove(&id);
 }
 
@@ -2052,19 +2075,19 @@ async fn open_data_channel(sess: Arc<ClientSession>, m: CreateDataChannel) -> an
         ChannelEntity::Proxy { proxy_id } => *proxy_id,
         ChannelEntity::Visitor { visitor_id, .. } => *visitor_id ^ (1u64 << 63),
     };
+    // 会话退出时 `mux.shutdown_all()` 会立即中止全部底层载体并唤醒在途 open/write;
+    // 此处不在 open_stream_for / write_frame 上套 `sess.cancel.cancelled()`,
+    // 避免 64~4096 并发建连每秒数万次争抢同一 CancellationToken 内部等待链表锁。
     let mut stream = sess.mux.open_stream_for(scope).await?;
     let mut buf = bytes::BytesMut::with_capacity(512);
     let hello = DataChannelHello {
         session_id: sess.session_id.clone(),
         request_id: m.request_id,
     };
-    frame::write_frame(
-        &mut stream,
-        FrameType::DATA_CHANNEL_HELLO,
-        &serde_json::to_vec(&hello)?,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("hello write: {e}"))?;
+    let hello_bytes = serde_json::to_vec(&hello)?;
+    frame::write_frame(&mut stream, FrameType::DATA_CHANNEL_HELLO, &hello_bytes)
+        .await
+        .map_err(|e| anyhow::anyhow!("hello write: {e}"))?;
     match m.entity {
         ChannelEntity::Proxy { proxy_id } => {
             // N5:实体表按 Arc 持有 —— 修前每条数据通道在锁 guard 内
@@ -2081,8 +2104,18 @@ async fn open_data_channel(sess: Arc<ClientSession>, m: CreateDataChannel) -> an
             }
             // TCP 语义:等待 START_FORWARD(可能延迟到用户连接);
             // 握手缓冲放进独立作用域,进入长连接中继前释放 buf/payload,消除 4096 流常驻堆滞留。
+            // yamux 载体在会话退出时经 `mux.shutdown_all()` 立即中断全部在途流,免在高频
+            // 预热等待处争抢全局 `CancellationToken` 内部锁;非 yamux 载体保留 cancel 兜底。
             let (fwd, leftover) = {
-                let (ty, payload) = frame::read_frame(&mut stream, &mut buf).await?;
+                let (ty, payload) = if sess.mux.closes_streams_on_shutdown() {
+                    frame::read_frame(&mut stream, &mut buf).await?
+                } else {
+                    tokio::select! {
+                        biased;
+                        r = frame::read_frame(&mut stream, &mut buf) => r?,
+                        _ = sess.cancel.cancelled() => return Ok(()),
+                    }
+                };
                 if ty != FrameType::START_FORWARD {
                     anyhow::bail!("expected START_FORWARD, got {ty:?}");
                 }
@@ -2118,7 +2151,15 @@ async fn open_data_channel(sess: Arc<ClientSession>, m: CreateDataChannel) -> an
                 return Ok(());
             }
             let (relay, leftover) = {
-                let (ty, payload) = frame::read_frame(&mut stream, &mut buf).await?;
+                let (ty, payload) = if sess.mux.closes_streams_on_shutdown() {
+                    frame::read_frame(&mut stream, &mut buf).await?
+                } else {
+                    tokio::select! {
+                        biased;
+                        r = frame::read_frame(&mut stream, &mut buf) => r?,
+                        _ = sess.cancel.cancelled() => return Ok(()),
+                    }
+                };
                 if ty != FrameType::START_VISITOR_RELAY {
                     anyhow::bail!("expected START_VISITOR_RELAY, got {ty:?}");
                 }

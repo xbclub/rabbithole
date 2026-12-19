@@ -339,9 +339,22 @@ async fn handle_user_conn(
         if let Some(mux) = mux {
             match xtcp_direct_stream(&sess, &mux, &spec, auth, user_conn_id, conn).await {
                 Some(conn_back) => {
-                    // 直连失败:移除失效 mux(与其凭据同生命周期),落入常规路径
-                    sess.punched.lock().await.remove(&visitor_id);
-                    sess.punched_auth.lock().await.remove(&visitor_id);
+                    // 直连失败:移除并关停失效 mux(与其凭据同生命周期),落入常规路径
+                    let removed = {
+                        let mut punched = sess.punched.lock().await;
+                        if punched
+                            .get(&visitor_id)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &mux))
+                        {
+                            punched.remove(&visitor_id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(old) = removed {
+                        sess.punched_auth.lock().await.remove(&visitor_id);
+                        old.shutdown_all();
+                    }
                     conn = conn_back;
                 }
                 None => return,
