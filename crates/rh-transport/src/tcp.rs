@@ -321,13 +321,12 @@ pub const USER_TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
 /// 也避免 Windows `SIO_KEEPALIVE_VALS` 在 `interval=None` 时传入 0ms。
 pub const USER_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
-/// 用户侧/目标侧转发 TCP socket 默认 `TCP_NOTSENT_LOWAT`(512 KiB)。
+/// 用户侧/目标侧转发 TCP socket 默认 `TCP_NOTSENT_LOWAT`(64 KiB)。
 ///
-/// 10GbE 4 流下行实测显示,未设低水位时服务端 `:20002` 用户口 `Send-Q`/`notsent`
-/// 可膨胀至 3.9 MiB/流(4 流合计 14.3 MiB),把 LAN RTT 抬高 2× 并拖慢 CUBIC 发送;
-/// 设为 512 KiB 既保住充足的内核发送跑道,又把 4 流内核未发积压锁在 ~2 MiB。
-/// 可经 `RH_USER_NOTSENT_LOWAT` 覆盖(`0` = 不设置)。
-const DEFAULT_USER_NOTSENT_LOWAT: u32 = 512 * 1024;
+/// 10GbE 4 流下行实测显示,未设低水位或 512 KiB 时服务端 `:20002` 用户口 `Send-Q`
+/// 仍堆积 3~14 MiB、拉高 LAN RTT 拖慢 CUBIC;设为 64 KiB 后 `4d` 吞吐提升 ~550 Mbps
+/// 且同步压低服务端/客户端峰值 RSS。可经 `RH_USER_NOTSENT_LOWAT` 覆盖(`0` = 不设置)。
+const DEFAULT_USER_NOTSENT_LOWAT: u32 = 64 * 1024;
 
 fn user_notsent_lowat() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();

@@ -274,11 +274,72 @@ fn load_control_cfgs(cfg: &config::ServerConfig) -> anyhow::Result<Vec<ServerTra
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+extern "C" {
+    fn mi_collect(force: bool);
+}
+
+/// 空闲全线程 mimalloc 回收纪元:每次从活跃进入空闲时递增。
+///
+/// mimalloc 的跨线程释放(`xthread_free`)会挂在原分配线程的私有堆上,
+/// 仅在原线程再次分配或主动调用 `mi_collect(true)` 时才会被回收并 `madvise`
+/// 归还操作系统。仅在单个定时器线程调用 `mi_collect(true)` 会让其余已休眠的
+/// Tokio worker 长期滞留 60~200 MiB 空闲页;配合 `on_thread_park` 与空闲唤醒波,
+/// 可在热路径零开销的前提下回收全部 worker 线程的延迟释放堆。
+static MI_COLLECT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static LAST_MI_COLLECT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn mi_collect_if_stale() -> bool {
+    let epoch = MI_COLLECT_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    LAST_MI_COLLECT_EPOCH.with(|last| {
+        if last.get() != epoch {
+            last.set(epoch);
+            // SAFETY: 全局分配器为 mimalloc,mi_collect(true) 仅强制回收当前线程堆的空闲页。
+            unsafe {
+                mi_collect(true);
+            }
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// 递增回收纪元并轻触各休眠 worker 线程,使每条 Tokio worker 都能执行一次 `mi_collect(true)`。
+fn trigger_all_worker_mi_collect() {
+    MI_COLLECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    mi_collect_if_stale();
+    let handle = tokio::runtime::Handle::current();
+    let workers = handle.metrics().num_workers().max(1);
+    let collected = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    tokio::task::spawn_blocking(move || {
+        for _wave in 0..3 {
+            if collected.load(std::sync::atomic::Ordering::Acquire) >= workers {
+                break;
+            }
+            for _ in 0..workers {
+                let c = collected.clone();
+                handle.spawn(async move {
+                    if mi_collect_if_stale() {
+                        c.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+}
+
 fn main() -> anyhow::Result<()> {
     // 必须在单线程、创建 Tokio Runtime 之前禁用 THP(避免宿主机 THP=always 合并 2MiB 大页)。
     rh_transport::disable_thp_if_needed();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .on_thread_park(|| {
+            mi_collect_if_stale();
+        })
         .build()?
         .block_on(async_main())
 }
@@ -366,29 +427,29 @@ async fn async_main() -> anyhow::Result<()> {
         });
     }
     // 传输层缓冲池 + HTTP 上游连接池周期空闲收缩:每 10s 检视一次,
-    // 连续空闲即排空池内缓冲并触发 mimalloc purge,将空闲段及时归还 OS。
+    // 连续空闲即排空池内缓冲并触发全 worker mimalloc purge,将空闲段及时归还 OS。
     {
-        extern "C" {
-            fn mi_collect(force: bool);
-        }
         let sd = state.shutdown.clone();
         let st = state.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             tick.tick().await; // 跳过启动即刻 tick
+            let mut armed = false;
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
-                        let freed = rh_transport::shrink_idle_pools();
+                        let (freed, active) = rh_transport::shrink_idle_pools_with_activity();
                         let mut swept = 0usize;
                         for entry in st.proxies.runtimes.iter() {
                             swept += entry.value().http_upstream.sweep_idle();
                         }
-                        if freed > 0 || swept > 0 {
-                            // SAFETY: 全局分配器为 mimalloc,mi_collect(true) 仅强制回收已释放的空闲段。
-                            unsafe { mi_collect(true); }
-                            tracing::debug!(freed, swept, "idle pools shrunk and mimalloc collected");
+                        if active {
+                            armed = true;
+                        } else if freed > 0 || swept > 0 || armed {
+                            armed = false;
+                            trigger_all_worker_mi_collect();
+                            tracing::debug!(freed, swept, "idle pools shrunk and all workers mimalloc collected");
                         }
                     }
                     _ = sd.cancelled() => break,

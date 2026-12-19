@@ -39,7 +39,15 @@ pub use compress::compress_stream;
 
 /// 周期空闲收缩传输层全局缓冲池(若自上次调用以来无活跃 `get`,释放空闲缓冲给分配器)。
 pub fn shrink_idle_pools() -> usize {
-    yamux::pool::shrink_idle() + copy::shrink_idle() + kcp::shrink_idle_pkt_pool()
+    shrink_idle_pools_with_activity().0
+}
+
+/// 同 [`shrink_idle_pools`],同时回报本周期 yamux 缓冲池是否仍处于活跃态。
+/// 用于上层在 `active → idle` 跃迁时即使池条目为 0(如大块溢出/池禁用)也能触发分配器回收。
+pub fn shrink_idle_pools_with_activity() -> (usize, bool) {
+    let (yamux_freed, yamux_active) = yamux::pool::shrink_idle_with_activity();
+    let total = yamux_freed + copy::shrink_idle() + kcp::shrink_idle_pkt_pool();
+    (total, yamux_active)
 }
 
 /// 解析 `/proc/self/maps` 中需要补打 `MADV_NOHUGEPAGE` 的匿名大映射(`rw-p`、无路径、

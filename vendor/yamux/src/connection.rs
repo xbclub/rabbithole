@@ -370,8 +370,9 @@ pub(crate) const STREAM_COMMAND_CAP: usize = 64;
 /// 线上 `up_chunk_cap` 提至 256 KiB 后,原仅按槽位 `STREAM_COMMAND_CAP=64`
 /// 约束会让 16 条高速源流(如 loopback sink)在用户态每流积压 6 MiB = 共 96 MiB
 /// 堆内存并制造跨流突发抖动。按字节设上限既保留 64 槽位给小帧/控制帧与既有单测,
-/// 又将每流在途大帧稳态内存锁死在 ~1 MiB(可经 `RH_STREAM_CMD_MAX_BYTES` 覆盖)。
-const DEFAULT_STREAM_CMD_MAX_BYTES: usize = 1024 * 1024;
+/// 又将每流在途大帧稳态内存锁死在 512 KiB(双块流水线,单流零空泡,16 流总计 ≤8 MiB;
+/// 可经 `RH_STREAM_CMD_MAX_BYTES` 覆盖)。
+const DEFAULT_STREAM_CMD_MAX_BYTES: usize = 512 * 1024;
 
 pub(crate) fn stream_cmd_max_bytes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -5457,14 +5458,22 @@ mod tests {
         st.borrow().writev_calls.store(0, Ordering::SeqCst);
         let before = st.borrow().written.lock().unwrap().len();
 
-        // 第一阶段:16 个 64KiB 帧 → 恰 1 次 writev
+        // 第一阶段:16 个 64KiB 帧 → 恰 1 次 writev。
+        // 单流命令通道字节上限为 512 KiB(8 × 64 KiB),期间驱动一次 SendWorker
+        // 把已排帧搬入 send_out(1 MiB 上限),FlushTask 仍未启动,最终 16 帧仍在
+        // 同一次 FlushTask poll 中合并为 1 次 writev。
         let payloads: Vec<Vec<u8>> = (0..SCENARIO_FRAMES)
             .map(|i| vec![(i + 1) as u8; FRAME_BODY])
             .collect();
         for p in &payloads {
-            match Pin::new(&mut stream).poll_write(&mut cx, p) {
-                Poll::Ready(Ok(n)) if n == FRAME_BODY => {}
-                other => panic!("queue 64KiB data frame, got {other:?}"),
+            if matches!(Pin::new(&mut stream).poll_write(&mut cx, p), Poll::Pending) {
+                for w in send_workers.iter_mut() {
+                    let _ = w.poll_unpin(&mut cx);
+                }
+                match Pin::new(&mut stream).poll_write(&mut cx, p) {
+                    Poll::Ready(Ok(n)) if n == FRAME_BODY => {}
+                    other => panic!("queue 64KiB data frame after worker drain, got {other:?}"),
+                }
             }
         }
         // round-6:流命令由 SendWorker 消费进 send_out,再由 FlushTask

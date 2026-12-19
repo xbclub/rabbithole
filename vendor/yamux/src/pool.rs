@@ -448,10 +448,10 @@ impl Pool {
 
     /// 周期空闲收缩:仅在上次调用以来**完全无 `get` 活动**时排空所有空闲条目,
     /// 将缓冲移到锁外释放,并严格对称扣减 `large_bytes` 避免预算泄漏。
-    /// 返回本次释放的条目数。
-    pub(crate) fn shrink_idle(&self) -> usize {
+    /// 返回 `(本次释放条目数, 上周期是否存在活动)`。
+    pub(crate) fn shrink_idle_with_activity(&self) -> (usize, bool) {
         if self.active.swap(false, Ordering::Relaxed) {
-            return 0;
+            return (0, true);
         }
         let mut dropped = Vec::new();
         for idx in 0..SHARDS {
@@ -472,7 +472,11 @@ impl Pool {
         }
         let n = dropped.len();
         drop(dropped);
-        n
+        (n, false)
+    }
+
+    pub(crate) fn shrink_idle(&self) -> usize {
+        self.shrink_idle_with_activity().0
     }
 
     /// 新分配计数(测试诊断缝)。
@@ -500,6 +504,11 @@ pub fn put(b: BytesMut) {
 /// 周期空闲收缩全局缓冲池(若自上次调用以来无活跃 `get`,释放空闲缓冲给分配器)。
 pub fn shrink_idle() -> usize {
     POOL.shrink_idle()
+}
+
+/// 同 [`shrink_idle`],同时回报上一周期是否发生过活跃 `get`(供上层识别 active→idle 跃迁)。
+pub fn shrink_idle_with_activity() -> (usize, bool) {
+    POOL.shrink_idle_with_activity()
 }
 
 /// 全局池新分配次数(仅 `test` / `test-probes` 探针用)。

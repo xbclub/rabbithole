@@ -47,6 +47,57 @@ struct Cli {
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+extern "C" {
+    fn mi_collect(force: bool);
+}
+
+/// 空闲全线程 mimalloc 回收纪元(说明见 rh-server/src/main.rs 同处)。
+static MI_COLLECT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static LAST_MI_COLLECT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn mi_collect_if_stale() -> bool {
+    let epoch = MI_COLLECT_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    LAST_MI_COLLECT_EPOCH.with(|last| {
+        if last.get() != epoch {
+            last.set(epoch);
+            // SAFETY: 全局分配器为 mimalloc,mi_collect(true) 仅强制回收当前线程堆的空闲页。
+            unsafe {
+                mi_collect(true);
+            }
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn trigger_all_worker_mi_collect() {
+    MI_COLLECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    mi_collect_if_stale();
+    let handle = tokio::runtime::Handle::current();
+    let workers = handle.metrics().num_workers().max(1);
+    let collected = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    tokio::task::spawn_blocking(move || {
+        for _wave in 0..3 {
+            if collected.load(std::sync::atomic::Ordering::Acquire) >= workers {
+                break;
+            }
+            for _ in 0..workers {
+                let c = collected.clone();
+                handle.spawn(async move {
+                    if mi_collect_if_stale() {
+                        c.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+}
+
 /// 轻量随机数(仅用于重连抖动;不需要密码学强度)。
 ///
 /// 用 `RandomState` 的哈希器播种:标准库已带、不引入新依赖,
@@ -68,6 +119,9 @@ fn main() -> anyhow::Result<()> {
     rh_transport::disable_thp_if_needed();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .on_thread_park(|| {
+            mi_collect_if_stale();
+        })
         .build()?
         .block_on(async_main())
 }
@@ -160,25 +214,26 @@ async fn async_main() -> anyhow::Result<()> {
             sd.cancel();
         });
     }
-    // 传输层缓冲池周期空闲收缩:每 10s 检视一次,连续空闲即排空池并触发 mimalloc purge。
+    // 传输层缓冲池周期空闲收缩:每 10s 检视一次,连续空闲即排空池并触发全 worker mimalloc purge。
     {
-        extern "C" {
-            fn mi_collect(force: bool);
-        }
         let sd = shutdown.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             tick.tick().await; // 跳过启动即刻 tick
+            let mut armed = false;
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
-                        let freed = rh_transport::shrink_idle_pools()
-                            + udpchan::shrink_idle_udp_recv_pool();
-                        if freed > 0 {
-                            // SAFETY: 全局分配器为 mimalloc,mi_collect(true) 仅强制回收已释放的空闲段。
-                            unsafe { mi_collect(true); }
-                            tracing::debug!(freed, "idle transport/udp buffer pool shrunk and mimalloc collected");
+                        let (pool_freed, active) = rh_transport::shrink_idle_pools_with_activity();
+                        let udp_freed = udpchan::shrink_idle_udp_recv_pool();
+                        let freed = pool_freed + udp_freed;
+                        if active {
+                            armed = true;
+                        } else if freed > 0 || armed {
+                            armed = false;
+                            trigger_all_worker_mi_collect();
+                            tracing::debug!(freed, "idle transport/udp buffer pool shrunk and all workers mimalloc collected");
                         }
                     }
                     _ = sd.cancelled() => break,

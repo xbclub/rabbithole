@@ -1545,9 +1545,20 @@ const SMALL_CHUNK_SEGS: usize = 128;
 /// 里 partial_writes 已占 86%),多出的部分仍要下一轮 await 补写;
 /// 1MiB 在 10GbE + 0.1ms RTT 下约等于 0.8ms 的在途量,既能摊薄
 /// syscall,又不会把单轮写拖成"写满整个发送缓冲"的长阻塞。
-/// 下行单批冲刷字节上限(512 KiB,与用户侧 `TCP_NOTSENT_LOWAT=512 KiB` 对齐),
-/// 避免 1 MiB 巨批冲刷导致用户口写阻塞长尾与内核 `Send-Q` 膨胀。
-const DOWN_BATCH_BYTES: usize = 512 * 1024;
+/// 下行单批冲刷字节上限默认 256 KiB(对齐主力 256 KiB 块与用户侧 `TCP_NOTSENT_LOWAT=64 KiB`),
+/// 避免 512 KiB~1 MiB 巨批冲刷制造用户口微突发与 RTT 膨胀。可经 `RH_DOWN_BATCH_BYTES` 覆盖。
+const DOWN_BATCH_BYTES: usize = 256 * 1024;
+
+fn down_batch_bytes() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("RH_DOWN_BATCH_BYTES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(32 * 1024, 1024 * 1024))
+            .unwrap_or(DOWN_BATCH_BYTES)
+    })
+}
 
 /// down 侧搬运:mux 块 → a 写。
 ///
@@ -1763,11 +1774,12 @@ async fn pump_down<W: tokio::io::AsyncWrite + Unpin>(
         let mut batch_eof = false;
         let mut read_err = false;
 
+        let max_batch = down_batch_bytes();
         // 组装本轮批:先把预取队列整体并入(round-76),无料时直接阻塞等第一块,
         // 仅来自预取队列或单块 ≥ 1024B(UDP/批量流)时再抢收已就绪块,小包 RTT 跳过多余锁/waker 克隆。
         let had_pending = !pending.is_empty();
         while let Some(c) = pending.pop_front() {
-            if batch_bytes >= DOWN_BATCH_BYTES || batch.len() >= SMALL_CHUNK_SEGS {
+            if batch_bytes >= max_batch || batch.len() >= SMALL_CHUNK_SEGS {
                 // R2:不得再加 pending_bytes —— 此块弹出时未扣减(扣减只在
                 // 正常路径),计数仍含它;修前每放回一次虚增一块,约 16 批
                 // (≈16MiB)后计数恒超限,预取永久停摆、流退化为串行节奏。
@@ -1790,7 +1802,7 @@ async fn pump_down<W: tokio::io::AsyncWrite + Unpin>(
             }
         }
         if had_pending || batch_bytes >= 1024 {
-            while batch_bytes < DOWN_BATCH_BYTES && batch.len() < SMALL_CHUNK_SEGS {
+            while batch_bytes < max_batch && batch.len() < SMALL_CHUNK_SEGS {
                 match b_read.try_read_chunk().await {
                     Ok(Some(c)) if !c.is_empty() => {
                         batch_bytes += c.len();
@@ -1856,14 +1868,14 @@ async fn pump_down<W: tokio::io::AsyncWrite + Unpin>(
         let __ok = if prefetch_enabled()
             && !batch_eof
             && !read_err
-            && (limiter.is_none() || batch_bytes < DOWN_BATCH_BYTES)
+            && (limiter.is_none() || batch_bytes < max_batch)
         {
             let write_fut = flush(a_w, &mut batch, &mut batch_bytes, limiter);
             futures::pin_mut!(write_fut);
             loop {
                 // 预取已够下一轮用:不再发起新读,专心等写完成。
                 // C5:增量计数,不再每轮 O(n) 重算
-                if pending_bytes >= DOWN_BATCH_BYTES || pending.len() >= SMALL_CHUNK_SEGS {
+                if pending_bytes >= max_batch || pending.len() >= SMALL_CHUNK_SEGS {
                     break write_fut.await;
                 }
                 let read_fut = b_read.read_chunk();
