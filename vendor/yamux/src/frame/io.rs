@@ -702,15 +702,20 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Writev2> Stream for Io<T> {
                     let body = this.read.take_body(body_len);
                     return Poll::Ready(Some(Ok(Frame { header: hdr, body })));
                 }
-                // 帧体不完整:若当前底盘剩余空间已够容纳本帧剩余字节(missing),
-                // 直接原地读完当前帧,避免 missing < READ_RESERVE 时误触发换块/扩容
-                // 至 520KiB 与整帧 memcpy;单次读窗口仍受 spare.min(missing.max(READ_RESERVE)) 约束。
+                // 帧体不完整:优先完整预留 `need = missing.max(READ_RESERVE)` 保证每次
+                // `poll_read` 至少有 64KiB 批量读取窗口;仅当 `reserve(need)` 会撑破
+                // `STAGING_POOL_CAP`(例如 256KiB 大帧尾段)且当前底盘剩余空间 `spare >= missing`
+                // 时原地读完当前帧,避免触发 520KiB 扩容与整帧 memcpy。
                 let missing = body_len - (this.read.len() - header::HEADER_SIZE);
+                let need = missing.max(READ_RESERVE);
                 let spare = this.read.buf.capacity() - this.read.len();
-                if spare >= missing {
-                    spare.min(missing.max(READ_RESERVE))
+                if spare >= need {
+                    need
+                } else if spare >= missing
+                    && this.read.len().saturating_add(need) > STAGING_POOL_CAP
+                {
+                    spare
                 } else {
-                    let need = missing.max(READ_RESERVE);
                     this.read.reserve(need);
                     need
                 }
