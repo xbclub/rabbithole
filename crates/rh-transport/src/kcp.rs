@@ -1112,48 +1112,81 @@ impl SendAgg {
 #[cfg(target_os = "linux")]
 impl SendAgg {
     fn send_batch_mmsg(&self, q: &AggQueue) -> std::io::Result<usize> {
+        use std::mem::MaybeUninit;
         use std::os::fd::AsRawFd as _;
         let n = q.lens.len().min(AGG_BATCH);
-        let mut iovs: [libc::iovec; AGG_BATCH] = unsafe { std::mem::zeroed() };
-        let mut hdrs: [libc::mmsghdr; AGG_BATCH] = unsafe { std::mem::zeroed() };
-        let mut addrs: [libc::sockaddr_storage; AGG_BATCH] = unsafe { std::mem::zeroed() };
+        if n == 0 {
+            return Ok(0);
+        }
+        // 单包快路径:免栈上初始化 64 槽 iovec/mmsghdr/sockaddr_storage(13KiB)
+        if n == 1 {
+            let pkt = &q.buf[q.off..q.off + q.lens[0]];
+            return match self.dest.try_send(&self.sock, pkt) {
+                Ok(sent) if sent == pkt.len() => Ok(1),
+                Ok(sent) => Err(std::io::Error::other(format!(
+                    "kcp udp short write {sent}/{}",
+                    pkt.len()
+                ))),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
+                Err(e) => Err(e),
+            };
+        }
+        let mut iovs: [MaybeUninit<libc::iovec>; AGG_BATCH] =
+            [const { MaybeUninit::uninit() }; AGG_BATCH];
+        let mut hdrs: [MaybeUninit<libc::mmsghdr>; AGG_BATCH] =
+            [const { MaybeUninit::uninit() }; AGG_BATCH];
+        let mut addrs: [MaybeUninit<libc::sockaddr_storage>; AGG_BATCH] =
+            [const { MaybeUninit::uninit() }; AGG_BATCH];
         let mut off = q.off;
-        for i in 0..n {
-            iovs[i].iov_base = q.buf[off..].as_ptr() as *mut libc::c_void;
-            iovs[i].iov_len = q.lens[i];
-            // 目的地址先取值再填 sockaddr(或-pattern 绑定不同类型变量
-            // 编不过;Punch 按 per-packet 语义在此取 current(),与逐包
-            // try_send 的轮换一致)
+        // 用切片 zip 逐槽借用(循环前仅借用数组一次),满足 Stacked Borrows / Miri 安全
+        for ((iov_slot, hdr_slot), (addr_slot, &pkt_len)) in iovs[..n]
+            .iter_mut()
+            .zip(&mut hdrs[..n])
+            .zip(addrs[..n].iter_mut().zip(q.lens.iter().take(n)))
+        {
+            let iov_ptr = iov_slot.write(libc::iovec {
+                iov_base: q.buf[off..].as_ptr() as *mut libc::c_void,
+                iov_len: pkt_len,
+            }) as *mut libc::iovec;
+            let hdr = hdr_slot.write(unsafe { std::mem::zeroed() });
+            // 目的地址先取值再填 sockaddr(Connected 变体免清零 sockaddr_storage;
+            // Punch 经 PunchPeer::current() 锁定后走 OnceLock 无锁快路径)
             let dest_addr: Option<SocketAddr> = match &self.dest {
                 Dest::Connected => None,
                 Dest::Peer(p) => Some(*p),
                 Dest::Punch(pc) => Some(pc.current()),
             };
             if let Some(addr) = dest_addr {
-                let a: &mut libc::sockaddr_storage = &mut addrs[i];
+                let a = addr_slot.write(unsafe { std::mem::zeroed() });
                 let len = fill_sockaddr(a, addr);
-                hdrs[i].msg_hdr.msg_namelen = len;
-                hdrs[i].msg_hdr.msg_name = a as *mut libc::sockaddr_storage as *mut libc::c_void;
+                hdr.msg_hdr.msg_namelen = len;
+                hdr.msg_hdr.msg_name = (a as *mut libc::sockaddr_storage).cast::<libc::c_void>();
             }
-            hdrs[i].msg_hdr.msg_iov = &mut iovs[i];
-            hdrs[i].msg_hdr.msg_iovlen = 1;
-            off += q.lens[i];
+            hdr.msg_hdr.msg_iov = iov_ptr;
+            hdr.msg_hdr.msg_iovlen = 1;
+            off += pkt_len;
         }
-        let rc = unsafe {
-            libc::sendmmsg(
-                self.sock.as_raw_fd(),
-                hdrs.as_mut_ptr(),
-                n as libc::c_uint,
-                0,
-            )
+        let rc = loop {
+            let rc = unsafe {
+                libc::sendmmsg(
+                    self.sock.as_raw_fd(),
+                    hdrs.as_mut_ptr().cast::<libc::mmsghdr>(),
+                    n as libc::c_uint,
+                    0,
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Ok(0);
+                }
+                return Err(err);
+            }
+            break rc;
         };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock {
-                return Ok(0);
-            }
-            return Err(err);
-        }
         Ok(rc as usize)
     }
 }
@@ -1303,21 +1336,10 @@ impl Write for UdpOutput {
         // A-3 聚合路径:空闲直发改为入聚合批(单一大缓冲,零稳态分配),
         // 会话任务迭代尾 sendmmsg 批量提交;硬错误/容量满语义与直发
         // 路径一致(fatal 桥 + backlog 串行化)。聚合批注册在 backlog 上
-        // (生产 wiring;测试与 PunchOutput 未注册 → 修前逐包路径)。
+        // (生产 listen/connect/punch 均已接线;测试未注册 → 逐包路径)。
         // 顺带免去每数据报的 Arc clone 闭包(A-7 同款收益)。
-        if let Some(agg) = self.backlog.agg() {
-            if self.backlog.is_fatal() {
-                if let Some(e) = self.backlog.fatal_error() {
-                    return Err(other_err(e));
-                }
-            }
-            if self.backlog.is_idle() {
-                bump_counter!(send_attempts);
-                agg.push(buf);
-                return Ok(buf.len());
-            }
-            let _ = self.backlog.push(buf);
-            return Ok(buf.len());
+        if let Some(res) = try_write_via_agg(&self.backlog, buf) {
+            return res;
         }
         // 非 Linux/未启用聚合:修前逐包直发路径。direct 是 FnOnce 局部
         // 闭包,借用即可(A-7:修前每数据报 clone Arc + 搬移标量)。
@@ -1355,9 +1377,10 @@ enum SessionCmd {
 
 // ---------------- A-4:入站包池(M4:分片化) ----------------
 
-/// 入站包缓冲大小(单包上限;与修前收包缓冲一致)。
-const PKT_BUF: usize = 65536;
-/// 池槽上限:在途槽 ≈ 收包任务数 + 通道容量;256 槽 = 16MiB 硬上界。
+/// 入站包缓冲大小(KCP MTU=1200,4KiB 留 >3x 余量且 256 槽总上限从 16MiB 降至 1MiB,
+/// 单槽完整落 L1 cache 避免 64KiB 池槽引发缓存/TLB 抖动)。
+const PKT_BUF: usize = 4096;
+/// 池槽上限:在途槽 ≈ 收包任务数 + 通道容量;256 槽 = 1MiB 硬上界。
 const PKT_POOL_CAP: usize = 256;
 /// M4:分片数。修前单 Mutex:demux 每包 get、N 会话任务每包 put,
 /// 同一锁字跨核乒乓(~17 万临界区/秒 @85k pps)。16 片把每片压到
@@ -1381,6 +1404,8 @@ struct ShardedPktPool {
     shards: [std::sync::Mutex<Vec<Vec<u8>>>; PKT_POOL_SHARDS],
     get_tick: std::sync::atomic::AtomicUsize,
     put_tick: std::sync::atomic::AtomicUsize,
+    /// 自上次空闲收缩以来是否有活跃 get(与 CopyBufPool / yamux::pool 同式)
+    active: std::sync::atomic::AtomicBool,
 }
 
 impl ShardedPktPool {
@@ -1389,11 +1414,13 @@ impl ShardedPktPool {
             shards: [const { std::sync::Mutex::new(Vec::new()) }; PKT_POOL_SHARDS],
             get_tick: std::sync::atomic::AtomicUsize::new(0),
             put_tick: std::sync::atomic::AtomicUsize::new(0),
+            active: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     fn get(&self) -> Vec<u8> {
         use std::sync::atomic::Ordering;
+        self.active.store(true, Ordering::Relaxed);
         let start = self.get_tick.fetch_add(1, Ordering::Relaxed) % PKT_POOL_SHARDS;
         for i in 0..PKT_POOL_SHARDS {
             if let Ok(mut g) = self.shards[(start + i) % PKT_POOL_SHARDS].try_lock() {
@@ -1417,9 +1444,30 @@ impl ShardedPktPool {
         }
         // 超片上限直接丢弃(槽会再分配;总量硬上界不变)
     }
+
+    fn shrink_idle(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        if self.active.swap(false, Ordering::AcqRel) {
+            return 0;
+        }
+        let mut freed = 0usize;
+        for shard in &self.shards {
+            let drained: Vec<Vec<u8>> = {
+                let mut g = shard.lock().unwrap_or_else(|e| e.into_inner());
+                freed += g.len();
+                std::mem::take(&mut *g)
+            };
+            drop(drained);
+        }
+        freed
+    }
 }
 
 static PKT_POOL: ShardedPktPool = ShardedPktPool::new();
+
+pub(crate) fn shrink_idle_pkt_pool() -> usize {
+    PKT_POOL.shrink_idle()
+}
 
 fn pkt_pool_get() -> Vec<u8> {
     PKT_POOL.get()
@@ -1446,12 +1494,39 @@ impl PooledPkt {
     /// 从切片拷入新槽(首包投喂与测试;热路径直接读进槽再移交)。
     fn copy_of(src: &[u8]) -> Self {
         let mut buf = pkt_pool_get();
+        if src.len() > buf.len() {
+            // 防御性兜底:异常超长报文不越界 panic,退回槽位并独立分配(归还时自动丢弃)
+            pkt_pool_put(buf);
+            return Self {
+                buf: src.to_vec(),
+                len: src.len(),
+            };
+        }
         buf[..src.len()].copy_from_slice(src);
         Self {
             buf,
             len: src.len(),
         }
     }
+}
+
+/// A-3 公共聚合写路径(UdpOutput 与 PunchOutput 共用):
+/// 若 backlog 已注册 SendAgg,直接推入聚合批(或非空闲时入 backlog)并返回 Some(res);
+/// 未注册聚合时返回 None,由调用方走逐包直发路径。
+fn try_write_via_agg(backlog: &UdpBacklog, buf: &[u8]) -> Option<std::io::Result<usize>> {
+    let agg = backlog.agg()?;
+    if backlog.is_fatal() {
+        if let Some(e) = backlog.fatal_error() {
+            return Some(Err(other_err(e)));
+        }
+    }
+    if backlog.is_idle() {
+        bump_counter!(send_attempts);
+        agg.push(buf);
+        return Some(Ok(buf.len()));
+    }
+    let _ = backlog.push(buf);
+    Some(Ok(buf.len()))
 }
 
 async fn run_session<O: std::io::Write>(
@@ -1912,6 +1987,18 @@ impl SessionGate {
         if g.len() > 4096 && sweep.elapsed() >= Duration::from_secs(1) {
             *sweep = now;
             g.retain(|_, (_, last)| now.duration_since(*last) < Duration::from_secs(60));
+            if g.capacity() > 8192 && g.len() * 4 < g.capacity() {
+                g.shrink_to_fit();
+            }
+        }
+        // 60s 窗口内极端随机源洪泛的硬上限兜底:加滞回低水位(3/4),防临界洪泛逐包全表扫描
+        const MAX_PER_IP_ENTRIES: usize = 65536;
+        if g.len() > MAX_PER_IP_ENTRIES {
+            g.retain(|_, (_, last)| now.duration_since(*last) < Duration::from_secs(5));
+            if g.len() > MAX_PER_IP_ENTRIES * 3 / 4 {
+                g.clear();
+                g.shrink_to_fit();
+            }
         }
         self.live.fetch_add(1, Ordering::Relaxed);
         true
@@ -2385,6 +2472,7 @@ fn spawn_server_session(
     }
 }
 
+#[cfg(test)]
 fn new_io() -> (KcpIo, Arc<Shared>) {
     new_io_with(None)
 }
@@ -2561,7 +2649,7 @@ pub async fn punch_listen(
     //    向候选发送 RHPUNCH 原始包(7B < KCP_OVERHEAD,dial 侧静默丢弃),
     //    让 listen 侧在 Address/Port-Restricted NAT 后也能主动打通洞口。
     //    不 spawn 后台任务:调用方经 timeout/drop 取消时不会泄漏任务或 socket 引用。
-    let mut buf = vec![0u8; 65536];
+    let mut buf = vec![0u8; PKT_BUF];
     let mut probe_tick = tokio::time::interval(Duration::from_millis(300));
     probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (n, peer) = loop {
@@ -2712,18 +2800,24 @@ enum PunchPeerState {
 }
 
 struct PunchPeer {
+    /// 锁定后的无锁快路径(learn 成功后写入一次,后续每包发送零加锁)
+    learned: std::sync::OnceLock<SocketAddr>,
     st: Mutex<PunchPeerState>,
 }
 
 impl PunchPeer {
     fn new(first: SocketAddr) -> Self {
         Self {
+            learned: std::sync::OnceLock::new(),
             st: Mutex::new(PunchPeerState::Rotating(first)),
         }
     }
 
     /// 候选轮换:仅 Rotating 阶段生效。
     fn rotate(&self, c: SocketAddr) {
+        if self.learned.get().is_some() {
+            return;
+        }
         if let PunchPeerState::Rotating(p) = &mut *self.st.lock().unwrap() {
             *p = c;
         }
@@ -2734,6 +2828,7 @@ impl PunchPeer {
         let mut g = self.st.lock().unwrap();
         if matches!(&*g, PunchPeerState::Rotating(_)) {
             *g = PunchPeerState::Learned(a);
+            let _ = self.learned.set(a);
             true
         } else {
             false
@@ -2741,6 +2836,9 @@ impl PunchPeer {
     }
 
     fn current(&self) -> SocketAddr {
+        if let Some(&a) = self.learned.get() {
+            return a;
+        }
         match &*self.st.lock().unwrap() {
             PunchPeerState::Rotating(p) | PunchPeerState::Learned(p) => *p,
         }
@@ -2772,6 +2870,9 @@ impl PunchOutput {
 
 impl Write for PunchOutput {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(res) = try_write_via_agg(&self.backlog, buf) {
+            return res;
+        }
         // A-7:direct 闭包借用 self(FnOnce,无需每数据报 clone 两个 Arc)
         let this = &*self;
         output_write_via_backlog(
@@ -2838,10 +2939,10 @@ pub async fn punch_dial(
     }
     let conv = (CONV_COUNTER.fetch_add(1, Ordering::Relaxed) as u32) ^ rand_u32();
     let peer = Arc::new(PunchPeer::new(send_cands[0]));
-    let (io, shared) = new_io();
-    // C:打洞输出接入同一积压队列 + 错误桥(idle 会话也能及时收到
-    // 真实输出错误,与 connect/listen 接线一致)
+    // C:打洞输出接入同一积压队列 + 错误桥 + Linux SendAgg 批量提交
     let backlog = Arc::new(UdpBacklog::new());
+    let agg = SendAgg::new(&backlog, udp.clone(), Dest::Punch(peer.clone()));
+    let (io, shared) = new_io_with(agg);
     backlog.attach_session(&shared);
     let output = PunchOutput {
         sock: udp.clone(),
@@ -3866,7 +3967,7 @@ mod kcp_regress {
         // 对端开始消费 → drain 任务经 writable 通知清空积压
         spawn_udp_backlog_drain(sender, Dest::Peer(peer_addr), backlog.clone());
         let reader = tokio::spawn(async move {
-            let mut buf = vec![0u8; 65536];
+            let mut buf = vec![0u8; PKT_BUF];
             loop {
                 if peer.recv_from(&mut buf).await.is_err() {
                     break;
@@ -4474,7 +4575,7 @@ mod boundary_tests {
             let pkt_tx = pkt_tx;
             let recv_sock = sock_b.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
+                let mut buf = vec![0u8; PKT_BUF];
                 loop {
                     tokio::select! {
                         r = recv_sock.recv_from(&mut buf) => {
@@ -4573,7 +4674,7 @@ mod boundary_tests {
             let pkt_tx = pkt_tx;
             let recv_sock = client_sock.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
+                let mut buf = vec![0u8; PKT_BUF];
                 loop {
                     tokio::select! {
                         r = recv_sock.recv_from(&mut buf) => {
@@ -4611,7 +4712,7 @@ mod boundary_tests {
             let pkt_tx2 = pkt_tx2;
             let recv_sock = server_sock.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
+                let mut buf = vec![0u8; PKT_BUF];
                 loop {
                     tokio::select! {
                         r = recv_sock.recv_from(&mut buf) => {
@@ -4850,7 +4951,7 @@ mod boundary_tests {
             let recv_sock = client_sock.clone();
             let shared = shared.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
+                let mut buf = vec![0u8; PKT_BUF];
                 loop {
                     tokio::select! {
                         r = recv_sock.recv_from(&mut buf) => {
@@ -4885,7 +4986,7 @@ mod boundary_tests {
             let recv_sock = server_sock.clone();
             let shared2 = shared2.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
+                let mut buf = vec![0u8; PKT_BUF];
                 loop {
                     tokio::select! {
                         r = recv_sock.recv_from(&mut buf) => {
@@ -5265,7 +5366,7 @@ mod stronger_tests {
             let recv_sock = client_sock.clone();
             let shared = shared.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
+                let mut buf = vec![0u8; PKT_BUF];
                 loop {
                     tokio::select! {
                         r = recv_sock.recv_from(&mut buf) => {
@@ -5303,7 +5404,7 @@ mod stronger_tests {
             let recv_sock = server_sock.clone();
             let shared2 = shared2.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
+                let mut buf = vec![0u8; PKT_BUF];
                 loop {
                     tokio::select! {
                         r = recv_sock.recv_from(&mut buf) => {
@@ -5511,7 +5612,7 @@ mod unaccepted_tests {
             let recv_sock = client_sock.clone();
             let shared = shared_c.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
+                let mut buf = vec![0u8; PKT_BUF];
                 loop {
                     tokio::select! {
                         r = recv_sock.recv_from(&mut buf) => {
@@ -6452,7 +6553,7 @@ mod c84_closure_tests {
             let recv_sock = client_sock.clone();
             let shared = shared.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
+                let mut buf = vec![0u8; PKT_BUF];
                 loop {
                     tokio::select! {
                         r = recv_sock.recv_from(&mut buf) => {
@@ -6494,7 +6595,7 @@ mod c84_closure_tests {
             let recv_sock = server_sock.clone();
             let shared2 = shared2.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
+                let mut buf = vec![0u8; PKT_BUF];
                 loop {
                     tokio::select! {
                         r = recv_sock.recv_from(&mut buf) => {
@@ -6757,7 +6858,7 @@ mod c84_closure_tests {
         assert!(st.fatal == 0, "容量排队不是错误");
         // 对端开始消费 → drain 经 writable 补送,恰好一次(真实 socket)
         out.spawn_drain();
-        let mut buf = vec![0u8; 65536];
+        let mut buf = vec![0u8; PKT_BUF];
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut got_probe = 0usize;
         loop {
@@ -7346,7 +7447,7 @@ mod c84_closure_tests {
             let dropped_inbound = dropped_inbound.clone();
             let stop_nat = stop_nat.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
+                let mut buf = vec![0u8; PKT_BUF];
                 loop {
                     tokio::select! {
                         r = nat_sock.recv_from(&mut buf) => {

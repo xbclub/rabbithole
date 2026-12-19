@@ -52,6 +52,10 @@ pub fn server_config_with_alpn(
         .with_single_cert(certs, key)
         .map_err(|e| io::Error::other(format!("tls: build server config: {e}")))?;
     cfg.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
+    // 显式启用无状态 TLS 会话票据(配合客户端 1-RTT PSK 恢复),保持 0-RTT 永久禁用。
+    if let Ok(ticketer) = rustls::crypto::ring::Ticketer::new() {
+        cfg.ticketer = ticketer;
+    }
     // 0-RTT 永久禁用(B12 / docs/0rtt-remediation.md §3.1):early data 无
     // 防重放保护。依赖库默认值即为 0,这里显式置零以把"依赖默认"升级为
     // "代码承诺",并由 `tests::server_disables_early_data` 锁定。
@@ -259,24 +263,29 @@ pub fn client_config_cached(
     alpn: &[String],
 ) -> io::Result<(Arc<rustls::ClientConfig>, ClientVerify)> {
     use std::collections::HashMap;
-    use std::hash::Hash;
     use std::sync::{Mutex, OnceLock};
 
-    fn cache_key(opts: &crate::TlsClientOptions, alpn: &[String]) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        opts.trusted_ca.hash(&mut h);
-        opts.insecure_skip_verify.hash(&mut h);
-        opts.pin_sha256.hash(&mut h);
-        opts.secret_verified.hash(&mut h);
-        for a in alpn {
-            a.hash(&mut h);
-        }
-        std::hash::Hasher::finish(&h)
+    // 使用结构化键(精确 Eq 比较)替代 u64 哈希键,杜绝哈希碰撞混用安全策略;
+    // 并加容量上界防止动态配置场景无限增长。
+    #[derive(PartialEq, Eq, Hash)]
+    struct ClientCacheKey {
+        trusted_ca: Option<Vec<u8>>,
+        insecure_skip_verify: bool,
+        pin_sha256: Option<String>,
+        secret_verified: bool,
+        alpn: Vec<String>,
     }
 
-    type ConfigCache = HashMap<u64, (Arc<rustls::ClientConfig>, ClientVerify)>;
+    const MAX_CLIENT_CFG_CACHE: usize = 64;
+    type ConfigCache = HashMap<ClientCacheKey, (Arc<rustls::ClientConfig>, ClientVerify)>;
     static CACHE: OnceLock<Mutex<ConfigCache>> = OnceLock::new();
-    let key = cache_key(opts, alpn);
+    let key = ClientCacheKey {
+        trusted_ca: opts.trusted_ca.clone(),
+        insecure_skip_verify: opts.insecure_skip_verify,
+        pin_sha256: opts.pin_sha256.clone(),
+        secret_verified: opts.secret_verified,
+        alpn: alpn.to_vec(),
+    };
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = cache.lock() {
         if let Some(v) = g.get(&key) {
@@ -285,6 +294,9 @@ pub fn client_config_cached(
     }
     let v = client_config_with_alpn(opts, alpn)?;
     if let Ok(mut g) = cache.lock() {
+        if g.len() >= MAX_CLIENT_CFG_CACHE && !g.contains_key(&key) {
+            g.clear();
+        }
         g.insert(key, v.clone());
     }
     Ok(v)
