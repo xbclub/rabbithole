@@ -367,12 +367,12 @@ pub(crate) const STREAM_COMMAND_CAP: usize = 64;
 
 /// 单流命令通道在途数据帧字节上限(默认 1 MiB = 4 × 256 KiB 主力帧)。
 ///
-/// 线上 `up_chunk_cap` 提至 256 KiB 后,原仅按槽位 `STREAM_COMMAND_CAP=64`
+/// 线上 `up_chunk_cap` 为 256 KiB,原仅按槽位 `STREAM_COMMAND_CAP=64`
 /// 约束会让 16 条高速源流(如 loopback sink)在用户态每流积压 6 MiB = 共 96 MiB
 /// 堆内存并制造跨流突发抖动。按字节设上限既保留 64 槽位给小帧/控制帧与既有单测,
-/// 又将每流在途大帧稳态内存锁死在 512 KiB(双块流水线,单流零空泡,16 流总计 ≤8 MiB;
-/// 可经 `RH_STREAM_CMD_MAX_BYTES` 覆盖)。
-const DEFAULT_STREAM_CMD_MAX_BYTES: usize = 512 * 1024;
+/// 又将每流在途大帧稳态内存锁死在 1 MiB(覆盖 4ms RTT 下的 800 KiB 单流 BDP 不饿死,
+/// 16 流总计 ≤16 MiB;可经 `RH_STREAM_CMD_MAX_BYTES` 覆盖)。
+const DEFAULT_STREAM_CMD_MAX_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn stream_cmd_max_bytes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
