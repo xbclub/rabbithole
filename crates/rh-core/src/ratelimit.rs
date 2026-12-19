@@ -68,8 +68,44 @@ impl TokenBucket {
         granted
     }
 
+    /// 原子尝试一次性扣除 `n` 个令牌;不足时不囤积零碎令牌,直接返回需等待时长。
+    /// 仅当 `n <= capacity` 时使用,消除多并发流互相抢占零碎令牌与 1ms 忙等轮询。
+    fn try_take_all_or_wait(&self, n: usize) -> Result<(), Duration> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let elapsed = now.duration_since(s.last).as_secs_f64();
+        s.tokens = (s.tokens + elapsed * self.rate_per_sec).min(self.capacity);
+        s.last = now;
+        let need = n as f64;
+        if s.tokens >= need {
+            s.tokens -= need;
+            drop(s);
+            #[cfg(test)]
+            if n > 0 {
+                self.consumed_total.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            Ok(())
+        } else {
+            let deficit = need - s.tokens;
+            let wait = (deficit / self.rate_per_sec).clamp(0.001, 1.0);
+            Err(Duration::from_secs_f64(wait))
+        }
+    }
+
     /// 等待直到凑足 n 字节额度(n 超过容量时按容量分批)。
     pub async fn acquire(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        // 轻争抢快路径(最多尝试 2 次零囤积精确等待;持续多流争抢时回落分批 take,防止大块被小块饿死)
+        if (n as f64) <= self.capacity {
+            for _ in 0..2 {
+                match self.try_take_all_or_wait(n) {
+                    Ok(()) => return,
+                    Err(wait) => tokio::time::sleep(wait).await,
+                }
+            }
+        }
         let mut remain = n;
         while remain > 0 {
             let got = self.take(remain).await;
@@ -110,6 +146,27 @@ impl TokenBucket {
     /// * 等待期间 future 被 drop:已扣部分自动退还(不丢令牌);
     /// * 完成后 `consume(n)` 消费(不可退);drop 未消费部分即退还。
     pub async fn acquire_reserved(self: std::sync::Arc<Self>, n: usize) -> Reservation {
+        if n == 0 {
+            return Reservation(Held {
+                bucket: None,
+                held: 0,
+            });
+        }
+        // 常态快路径(n <= capacity):最多尝试 2 次凑足一次性扣除,等待期间不囤积零碎令牌;
+        // 多流重争抢下未命中则回落下方分批 take 循环,确保大块不被小块持续饿死且仍保持取消安全。
+        if (n as f64) <= self.capacity {
+            for _ in 0..2 {
+                match self.try_take_all_or_wait(n) {
+                    Ok(()) => {
+                        return Reservation(Held {
+                            bucket: Some(self),
+                            held: n,
+                        });
+                    }
+                    Err(wait) => tokio::time::sleep(wait).await,
+                }
+            }
+        }
         let mut held = Held {
             bucket: Some(self.clone()),
             held: 0,

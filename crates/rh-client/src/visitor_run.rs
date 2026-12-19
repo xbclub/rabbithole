@@ -169,8 +169,20 @@ pub async fn start(sess: Arc<ClientSession>, visitor_id: u64, spec: VisitorSpec)
 
     match spec.kind {
         VisitorKind::Stcp | VisitorKind::Xtcp => {
-            let addr = format!("{}:{}", spec.bind_addr, spec.bind_port);
-            let l = match tokio::net::TcpListener::bind(&addr).await {
+            // 使用带显式高 backlog 的监听器(对齐 server 侧 DEFAULT_TCP_LISTEN_BACKLOG=4096,
+            // 消除 TcpListener::bind 默认 128 backlog 突发丢 SYN);同时兼容 "[::1]" 带括号 IPv6。
+            let bind_host = spec
+                .bind_addr
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&spec.bind_addr);
+            let l = match rh_transport::bind_tcp_listener_host(
+                bind_host,
+                spec.bind_port,
+                rh_transport::DEFAULT_TCP_LISTEN_BACKLOG,
+            )
+            .await
+            {
                 Ok(l) => l,
                 Err(e) => {
                     // 回收自己插入的登记项(`bind_port` 允许为 0,所以这里
@@ -298,6 +310,7 @@ async fn run_tcp(
     l: tokio::net::TcpListener,
     cancel: CancellationToken,
 ) {
+    let spec = Arc::new(spec);
     loop {
         tokio::select! {
             acc = l.accept() => {
@@ -321,7 +334,7 @@ async fn run_tcp(
 async fn handle_user_conn(
     sess: Arc<ClientSession>,
     visitor_id: u64,
-    spec: VisitorSpec,
+    spec: Arc<VisitorSpec>,
     mut conn: tokio::net::TcpStream,
     src: String,
 ) {
@@ -487,7 +500,7 @@ async fn run_udp(
 ) {
     let (tx, mut rx) = mpsc::channel::<BoxedIo>(1);
     sess.sudp_deliver.lock().await.insert(visitor_id, tx);
-    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut armed = false;
     // ★VecDeque,不用 Vec:超限时要丢**最旧**的包,`Vec::remove(0)` 是 O(n)
     // 整体搬移。容量上限 512 包 × 最大 65507B ≈ 32MiB,每来一个新包搬 32MiB
     // 在 UDP 高 PPS 下是纯浪费。`pop_front` 是 O(1)。
@@ -497,9 +510,9 @@ async fn run_udp(
     loop {
         tokio::select! {
             r = sock.recv_from(&mut pkt) => {
-                let Ok((n, peer)) = r else { return };
-                if !armed.load(std::sync::atomic::Ordering::Relaxed) {
-                    armed.store(true, std::sync::atomic::Ordering::Relaxed);
+                let Ok((n, peer)) = r else { break };
+                if !armed {
+                    armed = true;
                     let uc = UserConnect {
                         visitor_id,
                         user_conn_id: 0,
@@ -507,7 +520,7 @@ async fn run_udp(
                         udp: true,
                     };
                     if !sess.send_msg(ClientMessage::UserConnect(uc)).await {
-                        armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                        armed = false;
                     }
                 }
                 pending.push_back((peer, pkt[..n].to_vec()));
@@ -517,35 +530,31 @@ async fn run_udp(
                 }
             }
             c = rx.recv() => {
-                let Some(channel) = c else { return };
-                let s2 = sess.clone();
-                let aw = armed.clone();
+                let Some(channel) = c else { break };
                 let sk = sock.clone();
                 let c2 = cancel.clone();
                 let p = std::mem::take(&mut pending);
-                let vid = visitor_id;
                 let mut handle = tokio::spawn(async move {
                     crate::udpchan::run_visitor_side(channel, sk, c2, p).await;
-                    // 通道死亡:重新武装(下一本地包触发重建)
-                    aw.store(false, std::sync::atomic::Ordering::Relaxed);
-                    let uc = UserConnect {
-                        visitor_id: vid,
-                        user_conn_id: 0,
-                        src_addr: String::new(),
-                        udp: true,
-                    };
-                    let _ = s2.send_msg(ClientMessage::UserConnect(uc)).await;
                 });
-                // 通道在位:等待其结束(不与本循环竞争 socket)
+                // 通道在位:等待其结束(含 panic 异常退出均重置 armed,等下一条本地 UDP 包再触发重建)
                 tokio::select! {
-                    _ = &mut handle => {}
-                    _ = cancel.cancelled() => { handle.abort(); return; }
-                    _ = sess.cancel.cancelled() => { handle.abort(); return; }
+                    _ = &mut handle => {
+                        armed = false;
+                    }
+                    _ = cancel.cancelled() => { handle.abort(); break; }
+                    _ = sess.cancel.cancelled() => { handle.abort(); break; }
                 }
             }
-            _ = cancel.cancelled() => return,
-            _ = sess.cancel.cancelled() => return,
+            _ = cancel.cancelled() => break,
+            _ = sess.cancel.cancelled() => break,
         }
+    }
+    // 先 drop 本任务的 rx,仅当 map 中仍是已关闭的本代 sender 时才摘除,防止误删新一代 visitor
+    drop(rx);
+    let mut deliver = sess.sudp_deliver.lock().await;
+    if deliver.get(&visitor_id).is_some_and(|cur| cur.is_closed()) {
+        deliver.remove(&visitor_id);
     }
 }
 

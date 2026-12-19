@@ -83,8 +83,8 @@ pub async fn handle_start_forward(
         // 客户端侧终结打洞多路流:取不限制(策略上限在服务端)
         let mux =
             rh_transport::wrap_stream_as_server(channel, true, rh_transport::MUX_STREAMS_UNLIMITED);
-        let spec = spec.clone();
-        let fwd = fwd.clone();
+        let spec = Arc::new(spec.clone());
+        let fwd = Arc::new(fwd);
         let sess = sess.clone();
         tokio::spawn(async move {
             while let Ok(stream) = mux.accept().await {
@@ -102,6 +102,52 @@ pub async fn handle_start_forward(
             }
         });
         return Ok(());
+    }
+
+    // 带宽(客户端模式):提前解析以便决定插件是否可走直通路径(零 duplex/零二次拷贝)
+    let bucket = match (
+        &spec.transport.bandwidth_limit,
+        spec.transport.bandwidth_mode,
+    ) {
+        (Some(limit), rh_protocol::BandwidthMode::Client) => {
+            // ★解析失败必须告警,不能静默关闭限速。
+            match rh_core::bandwidth::BandwidthQuantity::parse(limit) {
+                Some(q) => Some(Arc::new(rh_core::ratelimit::TokenBucket::new(
+                    q.bytes_per_sec() as f64,
+                ))),
+                None => {
+                    tracing::warn!(
+                        proxy = %spec.name,
+                        limit = %limit,
+                        "带宽限速配置无法解析,本规则限速**未生效**(检查 bandwidth_limit 格式)"
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
+    // 插件直通快路径:当无 PROXY protocol 且无客户端限速时,直接把通道交给插件服务,
+    // 消除每连接 128KiB tokio::io::duplex 缓冲、额外 spawn 与双倍拷贝。
+    if fwd.proxy_proto == rh_protocol::message::ProxyProto::None && bucket.is_none() {
+        if let Some(plugin) = &spec.plugin {
+            if crate::plugins::supports_direct_serve(plugin) {
+                let compressed = fwd.flags & forward_flags::COMPRESSED != 0;
+                drop(fwd);
+                let peer = match prefix {
+                    Some(p) => rh_transport::PrependedIo::wrap(channel, p),
+                    None => channel,
+                };
+                let peer = if compressed {
+                    rh_transport::compress_stream(peer).await
+                } else {
+                    peer
+                };
+                crate::plugins::serve_plugin_direct(plugin, peer, &sess.cfg.relay_mode).await?;
+                return Ok(());
+            }
+        }
     }
 
     let mut local = dial_target(&sess, spec, &fwd).await?;
@@ -158,35 +204,9 @@ pub async fn handle_start_forward(
         channel
     };
 
-    // 带宽(客户端模式)
+    // 带宽(客户端模式)已在上方解析完毕(bucket)
     #[allow(unused_mut)]
     let mut peer = peer;
-    let bucket = match (
-        &spec.transport.bandwidth_limit,
-        spec.transport.bandwidth_mode,
-    ) {
-        (Some(limit), rh_protocol::BandwidthMode::Client) => {
-            // ★解析失败必须告警,不能静默关闭限速。
-            //
-            // 修前 `.map(...)` 直接得到 None:配置写错(如 "100Mbps" 用了
-            // 不支持的写法)时**限速完全不生效**,而运维以为已经限了。
-            // 这是"配了没生效"里最难发现的一类 —— 没有任何信号。
-            match rh_core::bandwidth::BandwidthQuantity::parse(limit) {
-                Some(q) => Some(Arc::new(rh_core::ratelimit::TokenBucket::new(
-                    q.bytes_per_sec() as f64,
-                ))),
-                None => {
-                    tracing::warn!(
-                        proxy = %spec.name,
-                        limit = %limit,
-                        "带宽限速配置无法解析,本规则限速**未生效**(检查 bandwidth_limit 格式)"
-                    );
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
 
     // Y1 零拷贝 mux 中继:peer 为未包装 RhMuxStream(mux 模式常态)时,
     // 数据以 Bytes 引用直达帧体/内核,消除两次中间拷贝。
@@ -302,23 +322,59 @@ fn client_chunk_gate(use_compression_flag_clear: bool, relay_mode: &str) -> bool
 ///
 /// 用于没有规则级联取消的 visitor 路径,故 `cancel` 恒 `None`。
 pub async fn relay_stream(peer: BoxedIo, local: BoxedIo, relay_mode: &str) {
+    relay_stream_inner(peer, local, relay_mode, true).await;
+}
+
+/// 不触碰 `relay_path_probe` 全局计数器的直通中继(供 plugins 内部会话复用,
+/// 避免插件并行测试向 visitor/tcpmux 探针注入跨用例计数污染)。
+pub async fn relay_stream_unprobed(peer: BoxedIo, local: BoxedIo, relay_mode: &str) {
+    relay_stream_inner(peer, local, relay_mode, false).await;
+}
+
+async fn relay_stream_inner(
+    peer: BoxedIo,
+    local: BoxedIo,
+    relay_mode: &str,
+    #[allow(unused_variables)] record_probe: bool,
+) {
     if relay_mode != "copy" && rh_transport::mux::is_mux_stream(&peer) {
         let mut p = peer;
         if let Some((b_r, b_w)) = rh_transport::mux::steal_mux_halves(&mut p) {
             drop(p); // 壳(halves 已偷出)
             #[cfg(test)]
-            relay_path_probe::note(relay_path_probe::Path::Chunk);
+            if record_probe {
+                relay_path_probe::note(relay_path_probe::Path::Chunk);
+            }
             rh_transport::mux::mux_relay(local, b_r, b_w, None, None).await;
             return;
         }
         // steal 失败(理论不可达):壳仍完整,回落 copy
         #[cfg(test)]
-        relay_path_probe::note(relay_path_probe::Path::Copy);
+        if record_probe {
+            relay_path_probe::note(relay_path_probe::Path::Copy);
+        }
         splice(p, local, None).await;
         return;
     }
+    // Linux 裸 TCP visitor/插件回退快路径(非 mux 双端裸 TCP):走内核零拷贝 splice_relay
+    #[cfg(target_os = "linux")]
+    if relay_mode != "copy" {
+        if let (Some(p), Some(l)) = (
+            rh_transport::splice::plain_tcp(&peer),
+            rh_transport::splice::plain_tcp(&local),
+        ) {
+            if rh_transport::splice::splice_relay(p, l, Default::default())
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
     #[cfg(test)]
-    relay_path_probe::note(relay_path_probe::Path::Copy);
+    if record_probe {
+        relay_path_probe::note(relay_path_probe::Path::Copy);
+    }
     splice(peer, local, None).await;
 }
 
