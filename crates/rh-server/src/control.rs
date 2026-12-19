@@ -164,6 +164,12 @@ impl ChallengeTable {
                 if removed > 0 || order.len() > map.len() + 4096 {
                     order.retain(|n| map.contains_key(n));
                 }
+                if map.capacity() > 1024 && map.len() * 4 < map.capacity() {
+                    map.shrink_to_fit();
+                }
+                if order.capacity() > 1024 && order.len() * 4 < order.capacity() {
+                    order.shrink_to_fit();
+                }
                 removed
             };
             if removed > 0 {

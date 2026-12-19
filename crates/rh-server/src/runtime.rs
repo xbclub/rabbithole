@@ -342,13 +342,17 @@ pub async fn spawn_runtime(
     ));
     rt.latest_revision.store(revision, Ordering::Relaxed);
     state.proxies.runtimes.insert(spec.id, rt.clone());
-    // R2:by-client 索引(spawn 生命周期点)
-    state
-        .proxies
-        .runtimes_by_client
-        .entry(client_id.to_string())
-        .or_default()
-        .push(spec.id);
+    // R2:by-client 索引(spawn 生命周期点,去重防重建时累积重复 proxy_id)
+    {
+        let mut ids = state
+            .proxies
+            .runtimes_by_client
+            .entry(client_id.to_string())
+            .or_default();
+        if !ids.contains(&spec.id) {
+            ids.push(spec.id);
+        }
+    }
     let session = state.sessions.get(client_id);
     let online = session.is_some();
     let enabled_client = state
@@ -468,7 +472,7 @@ async fn tcp_bind_and_serve(
     if let Some(k) = key {
         let g = state.proxies.group_entry(&k);
         if g.listener_bound
-            .swap(true, std::sync::atomic::Ordering::Relaxed)
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
             // 共享监听已在位(同组其他成员持有)
             rt.bound.store(true, Ordering::Relaxed);

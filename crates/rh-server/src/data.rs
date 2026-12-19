@@ -39,10 +39,11 @@ pub async fn bind_udp_socket(
 }
 
 pub async fn close_proxy_channels(rt: &Arc<ProxyRuntime>) {
-    // 池与通道由取消/关闭级联;此处显式清空池。
+    // 池与通道由取消/关闭级联;此处显式清空 TCP 池与 HTTP 上游空闲连接池。
     if let Some(p) = rt.pool.get() {
         p.clear_ready();
     }
+    rt.http_upstream.clear();
     // ★A2:UDP 通道 sender **不置 None**。
     //
     // 置 None 会让 udp_serve_loop 的 `new_rx.recv()` 立刻返回 None,泵直接
@@ -438,9 +439,29 @@ pub(crate) async fn relay_user_channel<T: rh_transport::Io + 'static>(
     user: CountedUserIo<T>,
     channel: rh_transport::BoxedIo,
 ) {
-    relay_user_channel_impl(
+    relay_user_channel_impl_with_spec(
         state,
         rt,
+        None,
+        Box::new(user) as rh_transport::BoxedIo,
+        channel,
+        secondary_fastpath_enabled(),
+    )
+    .await
+}
+
+/// 已持有 `Arc<ProxySpec>` 时的次级数据面快路径入口,省去重复读取 `rt.spec` RwLock。
+pub(crate) async fn relay_user_channel_with_spec<T: rh_transport::Io + 'static>(
+    state: &Arc<AppState>,
+    rt: &Arc<ProxyRuntime>,
+    spec: Arc<rh_protocol::ProxySpec>,
+    user: CountedUserIo<T>,
+    channel: rh_transport::BoxedIo,
+) {
+    relay_user_channel_impl_with_spec(
+        state,
+        rt,
+        Some(spec),
         Box::new(user) as rh_transport::BoxedIo,
         channel,
         secondary_fastpath_enabled(),
@@ -449,9 +470,21 @@ pub(crate) async fn relay_user_channel<T: rh_transport::Io + 'static>(
 }
 
 /// enabled 参数化形态(kill-switch 测试注入;生产恒经 secondary_fastpath_enabled)。
+#[cfg(test)]
 async fn relay_user_channel_impl(
     state: &Arc<AppState>,
     rt: &Arc<ProxyRuntime>,
+    user: rh_transport::BoxedIo,
+    channel: rh_transport::BoxedIo,
+    enabled: bool,
+) {
+    relay_user_channel_impl_with_spec(state, rt, None, user, channel, enabled).await
+}
+
+async fn relay_user_channel_impl_with_spec(
+    state: &Arc<AppState>,
+    rt: &Arc<ProxyRuntime>,
+    spec: Option<Arc<rh_protocol::ProxySpec>>,
     user: rh_transport::BoxedIo,
     channel: rh_transport::BoxedIo,
     enabled: bool,
@@ -461,7 +494,10 @@ async fn relay_user_channel_impl(
         let _ = copy_bidirectional_bounded(user, channel).await;
         return;
     }
-    let spec = rt.spec.read().await.clone(); // Arc<ProxySpec>
+    let spec = match spec {
+        Some(s) => s,
+        None => rt.spec.read().await.clone(), // Arc<ProxySpec>
+    };
     if !spec.transport.use_compression && state.cfg.relay_mode != "copy" {
         // B1:剥 QuotaIo 壳(route_data_stream 包装),guard 保活至本函数
         // 返回=转发结束,与 QuotaIo::Drop 等价,不得提前释放。非 QuotaIo
@@ -472,6 +508,32 @@ async fn relay_user_channel_impl(
         match try_chunk_relay(state, rt, user, channel, &bucket, &client_bucket).await {
             Ok(()) => return,
             Err((u, ch)) => {
+                // Linux 裸 TCP 次级路径(如非 mux HTTPS / tcpmux 透传):尝试 splice 零拷贝
+                // (外层已校验 !use_compression && relay_mode != "copy",与主路径 assign_forward 对齐)
+                #[cfg(target_os = "linux")]
+                {
+                    let dynio: &dyn rh_transport::Io = &*u;
+                    let user_tcp = dynio
+                        .as_any()
+                        .downcast_ref::<CountedUserIo<tokio::net::TcpStream>>()
+                        .filter(|c| !c.reversed)
+                        .map(|c| c.inner_ref());
+                    let chan_tcp = rh_transport::splice::plain_tcp(&ch);
+                    if let (Some(utcp), Some(ctcp)) = (user_tcp, chan_tcp) {
+                        state.metrics.count_relay_path("splice");
+                        debug!(proxy = rt.id, "relay path: splice (secondary)");
+                        if splice_forward(state, rt, utcp, ctcp, &bucket, &client_bucket)
+                            .await
+                            .is_ok()
+                        {
+                            return;
+                        }
+                        debug!(
+                            proxy = rt.id,
+                            "relay path: secondary splice failed, fallback copy"
+                        );
+                    }
+                }
                 // steal 未命中(非 mux 通道/包装流):回落现状 copy。
                 // S4:对齐主路径未命中即计 copy 的口径。
                 state.metrics.count_relay_path("copy");
@@ -2627,7 +2689,12 @@ async fn udp_pump_down_with(
     timing: PumpTiming,
 ) {
     use std::sync::atomic::Ordering;
-    let mut fbuf = bytes::BytesMut::with_capacity(64 * 1024);
+    // 默认 Chunks 路径从不向 fbuf 读入字节;仅回退 Stream 路径才需要 64KiB 读缓冲。
+    let mut fbuf = if matches!(ch_r, UdpChanReader::Stream(_)) {
+        bytes::BytesMut::with_capacity(64 * 1024)
+    } else {
+        bytes::BytesMut::new()
+    };
     let mut batch_items: Vec<(bytes::Bytes, SocketAddr)> =
         Vec::with_capacity(rh_transport::udp_batch::UDP_BATCH_MAX);
     let dummy_addr = SocketAddr::from(([0, 0, 0, 0], 0));
@@ -2719,7 +2786,13 @@ async fn udp_pump_down_with(
             _ = gc.tick() => {
                 // 会话表淘汰必须在通道存活期间执行(源地址轮换的对端会无界积累)
                 let now = Instant::now();
-                sessions.lock().unwrap().retain(|_, t| now.duration_since(*t) < timing.session_idle);
+                {
+                    let mut s = sessions.lock().unwrap();
+                    s.retain(|_, t| now.duration_since(*t) < timing.session_idle);
+                    if s.capacity() > 1024 && s.len() * 4 < s.capacity() {
+                        s.shrink_to_fit();
+                    }
+                }
                 // ★保活与探活挂在固定 interval 上(流量无关);修前曾有
                 // sleep 分支被高频事件饿死的缺陷,此结构保持 interval 版本。
                 if now.duration_since(last_ping_sent) >= timing.ping_every {
@@ -6002,7 +6075,11 @@ pub async fn copy_bidirectional_bounded(
     };
     let grace = rh_transport::halfclose_grace();
     let second = if grace == std::time::Duration::MAX {
-        None
+        if first_up {
+            (&mut down).await
+        } else {
+            (&mut up).await
+        }
     } else {
         match tokio::time::timeout(grace, async {
             if first_up {

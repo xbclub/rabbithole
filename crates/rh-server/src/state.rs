@@ -1755,7 +1755,15 @@ impl ProxyManager {
         if empty {
             g.serve_cancel.read().await.cancel();
             g.listener_bound
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+                .store(false, std::sync::atomic::Ordering::Release);
+            // 仅当无人持有该 GroupRuntime 引用(map 1 + 局部 g 1 = 2)、未绑定共享监听
+            // 且仍为空时才摘除,防止与并发 tcp_bind_and_serve / group_entry 产生分裂实例。
+            self.groups.remove_if(key, |_, v| {
+                Arc::ptr_eq(v, &g)
+                    && Arc::strong_count(v) == 2
+                    && !v.listener_bound.load(std::sync::atomic::Ordering::Acquire)
+                    && v.members.try_read().is_ok_and(|m| m.is_empty())
+            });
         }
     }
 
