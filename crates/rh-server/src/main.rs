@@ -315,11 +315,11 @@ fn trigger_all_worker_mi_collect() {
     let workers = handle.metrics().num_workers().max(1);
     let collected = Arc::new(std::sync::atomic::AtomicUsize::new(1));
     tokio::task::spawn_blocking(move || {
-        for _wave in 0..3 {
+        for _wave in 0..5 {
             if collected.load(std::sync::atomic::Ordering::Acquire) >= workers {
                 break;
             }
-            for _ in 0..workers {
+            for _ in 0..(workers * 2) {
                 let c = collected.clone();
                 handle.spawn(async move {
                     if mi_collect_if_stale() {

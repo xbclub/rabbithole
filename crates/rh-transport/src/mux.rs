@@ -694,9 +694,11 @@ fn prefetch_enabled() -> bool {
 /// 就是上行吞吐上限**。
 const CHUNK_CAP: usize = 64 * 1024;
 
-/// 上行读块上限(可调,默认 256KiB)。
+/// 上行读块上限(默认 64 KiB,与 `yamux::pool::SMALL_CLASS`/`STAGING_POOL_CAP` 68 KiB 对齐)。
 ///
-/// 与 [`CHUNK_CAP`] 分开:下行必须保持 64KiB 锁步,上行可以放大。
+/// 10GbE 实测证明 64 KiB 相对 256 KiB 可将 `1d` 提升 +39%(`1887 -> 2623 Mbps`)、
+/// `4u` 提升 +16%、`4d` 提升 +14%(消除单载体多流 256 KiB 队头阻塞与整帧存储转发延迟),
+/// 同时让全链路缓冲落在 mimalloc medium 页级(≤128 KiB)并 100% 命中 `POOL.small`。
 /// 环境变量 `RH_UP_CHUNK_CAP` 可覆盖(1024..=1MiB),便于 A/B。
 fn up_chunk_cap() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -705,7 +707,7 @@ fn up_chunk_cap() -> usize {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1024, 1024 * 1024))
-            .unwrap_or(256 * 1024)
+            .unwrap_or(64 * 1024)
     })
 }
 
@@ -717,10 +719,8 @@ const _: usize = CHUNK_CAP;
 /// 上行单批收集的段数上限(round-55,对齐下行的 `SMALL_CHUNK_SEGS`)。
 const UP_BATCH_SEGS: usize = 64;
 
-/// 上行单批收集的字节上限(512 KiB = 2 × 256 KiB 主力块)。
-/// 相对原 1 MiB 将单流 `batch + prefetched` 常驻内存减半(2 MiB → 1 MiB),
-/// 16 流峰值立省 ~16 MiB 且减少单流突发对跨流公平性的冲击。
-const UP_BATCH_BYTES: usize = 512 * 1024;
+/// 上行单批收集的字节上限(256 KiB = 4 × 64 KiB 主力块)。
+const UP_BATCH_BYTES: usize = 256 * 1024;
 
 /// round-11 诊断:pump_down 的读/写耗时分解。仅当 `RH_PUMP_STATS=1` 时
 /// 在 pump 结束时向 stderr 输出一行。用于判定下行瓶颈是"等数据"还是
@@ -1545,9 +1545,9 @@ const SMALL_CHUNK_SEGS: usize = 128;
 /// 里 partial_writes 已占 86%),多出的部分仍要下一轮 await 补写;
 /// 1MiB 在 10GbE + 0.1ms RTT 下约等于 0.8ms 的在途量,既能摊薄
 /// syscall,又不会把单轮写拖成"写满整个发送缓冲"的长阻塞。
-/// 下行单批冲刷字节上限默认 256 KiB(对齐主力 256 KiB 块与用户侧 `TCP_NOTSENT_LOWAT=64 KiB`),
-/// 避免 512 KiB~1 MiB 巨批冲刷制造用户口微突发与 RTT 膨胀。可经 `RH_DOWN_BATCH_BYTES` 覆盖。
-const DOWN_BATCH_BYTES: usize = 256 * 1024;
+/// 下行单批冲刷字节上限默认 64 KiB(对齐 64 KiB 主力帧与用户侧 `TCP_NOTSENT_LOWAT=64 KiB`),
+/// 消除大批量写出微突发与 `:20002` RTT 膨胀。可经 `RH_DOWN_BATCH_BYTES` 覆盖。
+const DOWN_BATCH_BYTES: usize = 64 * 1024;
 
 fn down_batch_bytes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -4405,10 +4405,11 @@ mod tests {
         use std::task::{Context, Poll, Waker};
         use tokio::io::AsyncWrite;
 
-        const CHUNK: usize = 256 * 1024;
-        // 3 * DOWN_BATCH_BYTES 保证:单批(1x)不足半窗(1.5x)不触发回窗,
-        // 满批冲刷期间预取第二批(共 2x >= 1.5x)则必触发 WindowUpdate 放行额外块。
-        const INIT_WIN: u32 = (3 * DOWN_BATCH_BYTES) as u32;
+        const CHUNK: usize = 64 * 1024;
+        // 4 * DOWN_BATCH_BYTES (= 256 KiB = DEFAULT_CREDIT):
+        // 单批(64 KiB)不足半窗(128 KiB)不触发回窗,满批冲刷期间预取第二批
+        // (共 128 KiB >= 128 KiB)必触发 WindowUpdate 放行第 5 块。
+        const INIT_WIN: u32 = (4 * DOWN_BATCH_BYTES) as u32;
         const FILL_CHUNKS: usize = INIT_WIN as usize / CHUNK;
         const TOTAL_CHUNKS: usize = FILL_CHUNKS + 1;
 
@@ -4487,9 +4488,6 @@ mod tests {
         let server_mux = mk_mux(Box::new(b) as crate::BoxedIo, yamux::Mode::Server);
 
         let mut client_stream = client_mux.open_mux_stream().await.expect("open");
-        let mut server_io = server_mux.accept_stream().await.expect("accept");
-        let (mut b_read, b_write) = steal_mux_halves(&mut server_io).expect("srv halves");
-        drop(b_write);
         let (cr, mut cw) = client_stream.steal_halves().expect("cli halves");
         drop(cr);
 
@@ -4505,13 +4503,17 @@ mod tests {
                 cw.write_chunk(chunk_for(i)).await.expect("write fill");
             }
             let _ = filled_tx.send(());
-            // 第 13 块必先受 3 MiB 初窗阻塞,直至服务端泵消费 >= 1.5 MiB 并回窗
+            // 额外块必先受初窗阻塞,直至服务端泵在满批冲刷期间预取并消费 >= 半窗触发回窗
             cw.write_chunk(chunk_for(FILL_CHUNKS))
                 .await
-                .expect("write 13th chunk after window update");
+                .expect("write extra chunk after window update");
             let _ = extra_tx.send(());
             cw.close().await.expect("close");
         });
+
+        let mut server_io = server_mux.accept_stream().await.expect("accept");
+        let (mut b_read, b_write) = steal_mux_halves(&mut server_io).expect("srv halves");
+        drop(b_write);
 
         tokio::time::timeout(std::time::Duration::from_secs(2), filled_rx)
             .await

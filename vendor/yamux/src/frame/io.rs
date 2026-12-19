@@ -51,10 +51,10 @@ pub(crate) const MAX_FRAME_BODY_LEN: usize = crate::MIB;
 /// 不阻塞 WU 回程节奏的形态。
 const READ_RESERVE: usize = 64 * 1024;
 
-/// P2-1: staging 批量接收池化初始容量(260 KiB = 256 KiB + 4 KiB 帧头余量,
-/// 与 `crate::pool::LARGE_CLASS` 一致,完整容纳 1 帧 256 KiB 主力上行帧或
-/// 4 帧 64 KiB 主力下行帧,消除 12 B 帧头差额导致的每帧 512 KiB 扩容与拷贝)。
-const STAGING_POOL_CAP: usize = crate::pool::LARGE_CLASS;
+/// Staging 批量接收池化初始容量(68 KiB = 64 KiB + 4 KiB 帧头/页对齐余量,
+/// 与 `crate::pool::SMALL_CLASS` 一致,单帧 64 KiB 独占底盘且与 `UpReader(64 KiB)`
+/// 100% 互通,杜绝 260 KiB 大底盘被多流切分后乱序释放无法回池导致的 mimalloc 膨胀)。
+const STAGING_POOL_CAP: usize = crate::pool::SMALL_CLASS;
 
 /// 小帧 copy-out 阈值(≤ READ_RESERVE)。goal-repair C1:帧体不完整时
 /// staging 按 `missing.max(READ_RESERVE)` 预留,交错大帧会驱动 backing
@@ -1623,8 +1623,8 @@ mod tests {
         );
     }
 
-    /// P2-1:多个 64KiB 主力帧共享同一个 256KiB 池化 staging backing
-    /// (前 3 帧连续切分在同一块内、零重分配),跨过 256KiB 边界时平滑
+    /// P2-1:多个 16KiB 帧共享同一个 68KiB 池化 staging backing
+    /// (前 3 帧连续切分在同一块内、零重分配),跨过 68KiB 边界时平滑
     /// 从池中借入下一块并保持载荷完整。
     #[test]
     fn p2_staging_reuses_pool_across_frames() {
@@ -1638,14 +1638,23 @@ mod tests {
         );
         drop(st);
 
-        // 预先向池归还一块 256KiB 缓冲,验证从池借取路径干净可用
+        // 预先向池归还一块 STAGING_POOL_CAP 缓冲,验证从池借取路径干净可用
         crate::pool::put(BytesMut::with_capacity(STAGING_POOL_CAP));
         let _allocs = crate::pool::global_allocations();
 
-        let (wire, expected) = build_64k_frames_wire(5);
+        const BODY: usize = 16 * 1024;
+        let mut wire = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..5u8 {
+            let body = vec![i.wrapping_mul(37).wrapping_add(11); BODY];
+            let hdr = header::Header::data(crate::StreamId::new(1), BODY as u32);
+            wire.extend_from_slice(&header::encode(&hdr));
+            wire.extend_from_slice(&body);
+            expected.push(body);
+        }
         let mut io = Io::new(crate::connection::Id::next(), UninitMockIo::new(wire));
 
-        // 前 3 帧合计 3 × (12 + 65536) = 196,644B ≤ 256KiB,必须共享同一块 staging backing
+        // 前 3 帧合计 3 × (12 + 16384) = 49,188B ≤ 68KiB,必须共享同一块 staging backing
         let f1 = futures::executor::block_on(io.try_next())
             .unwrap()
             .expect("frame 1");
@@ -1659,27 +1668,27 @@ mod tests {
         let p1 = f1.body.as_ptr() as usize;
         let p2 = f2.body.as_ptr() as usize;
         let p3 = f3.body.as_ptr() as usize;
-        let stride = header::HEADER_SIZE + 64 * 1024;
+        let stride = header::HEADER_SIZE + BODY;
         assert_eq!(
             p2,
             p1 + stride,
-            "frame 2 must share frame 1's 256KiB staging backing"
+            "frame 2 must share frame 1's staging backing"
         );
         assert_eq!(
             p3,
             p2 + stride,
-            "frame 3 must share frame 1/2's 256KiB staging backing"
+            "frame 3 must share frame 1/2's staging backing"
         );
         assert_eq!(
             io.read.buf.as_ptr() as usize,
-            p3 + 64 * 1024,
-            "staging cursor must advance contiguously within the same 256KiB backing"
+            p3 + BODY,
+            "staging cursor must advance contiguously within the same backing"
         );
         assert_eq!(&f1.body[..], &expected[0][..]);
         assert_eq!(&f2.body[..], &expected[1][..]);
         assert_eq!(&f3.body[..], &expected[2][..]);
 
-        // 释放前 3 帧后继续读取跨越 256KiB 边界的第 4、5 帧:平滑借入新块且载荷保真
+        // 释放前 3 帧后继续读取跨越 68KiB 边界的第 4、5 帧:平滑借入新块且载荷保真
         drop((f1, f2, f3));
         let f4 = futures::executor::block_on(io.try_next())
             .unwrap()
@@ -1703,20 +1712,21 @@ mod tests {
 
     #[test]
     fn staging_reserve_reclaims_in_place_and_drops_oversized() {
-        // 1. 常规 256KiB 底盘:已切分切片全部释放后,reserve 原地复卷到同一地址,零重分配
+        // 1. 常规 68KiB 底盘:已切分切片全部释放后,reserve 原地复卷到同一地址,零重分配
         let mut st = Staging::new();
         st.reserve(READ_RESERVE);
         let base_ptr = st.buf.as_ptr();
         let orig_cap = st.buf.capacity();
         assert_eq!(orig_cap, STAGING_POOL_CAP);
 
-        st.buf.resize(200 * 1024, 0x11);
+        st.buf.resize(50 * 1024, 0x11);
         st.zeroed = st.buf.len();
-        let f1 = st.split_to(64 * 1024);
-        let f2 = st.split_to(64 * 1024);
-        let f3 = st.split_to(64 * 1024);
-        // 剩余 8KiB 留在 st.buf 中,剩余容量 < READ_RESERVE
-        assert_eq!(st.len(), 8 * 1024);
+        let f1 = st.split_to(16 * 1024);
+        let f2 = st.split_to(16 * 1024);
+        let f3 = st.split_to(16 * 1024);
+        // 剩余 2KiB 留在 st.buf 中:当前剩余容量 < READ_RESERVE,
+        // 但复卷至底盘起点后 2KiB + 64KiB = 66KiB ≤ 68KiB(STAGING_POOL_CAP) 可原地回收。
+        assert_eq!(st.len(), 2 * 1024);
         assert!(st.buf.capacity() - st.len() < READ_RESERVE);
         drop((f1, f2, f3));
 
@@ -1724,11 +1734,11 @@ mod tests {
         assert_eq!(
             st.buf.as_ptr(),
             base_ptr,
-            "独占底盘时 reserve 必须原地 try_reclaim 复用原 256KiB 内存"
+            "独占底盘时 reserve 必须原地 try_reclaim 复用原 68KiB 内存"
         );
         assert_eq!(st.buf.capacity(), STAGING_POOL_CAP);
-        assert_eq!(st.len(), 8 * 1024);
-        assert_eq!(st.zeroed, 8 * 1024);
+        assert_eq!(st.len(), 2 * 1024);
+        assert_eq!(st.zeroed, 2 * 1024);
 
         // 2. 超大帧(> STAGING_POOL_CAP)后回归常规读:不得永久钉住超大底盘
         let mut big = Staging::new();
@@ -1748,11 +1758,11 @@ mod tests {
         );
     }
 
-    /// 回归:连续接收 256KiB 主力上行帧(12B 帧头 + 256KiB 载荷 = 262,156B)时,
-    /// Staging 底盘(260KiB)必须一次完整容纳整帧,绝不因差 12B 扩容至 512KiB。
+    /// 回归:连续接收 64KiB 主力帧(12B 帧头 + 64KiB 载荷 = 65,548B)时,
+    /// Staging 底盘(68KiB)必须一次完整容纳整帧,绝不因差 12B 扩容至 136KiB。
     #[test]
-    fn staging_256k_frame_fits_without_512k_realloc() {
-        const FRAME_BODY: usize = 256 * 1024;
+    fn staging_64k_frame_fits_without_realloc() {
+        const FRAME_BODY: usize = 64 * 1024;
         let mut wire = Vec::new();
         let mut expected = Vec::new();
         for i in 0..4u8 {
