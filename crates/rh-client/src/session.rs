@@ -2071,14 +2071,18 @@ async fn start_health(sess: &Arc<ClientSession>, id: u64, spec: &std::sync::Arc<
 // ---------------- 数据通道 ----------------
 
 async fn open_data_channel(sess: Arc<ClientSession>, m: CreateDataChannel) -> anyhow::Result<()> {
-    let scope = match &m.entity {
-        ChannelEntity::Proxy { proxy_id } => *proxy_id,
-        ChannelEntity::Visitor { visitor_id, .. } => *visitor_id ^ (1u64 << 63),
+    let (scope, pooled) = match &m.entity {
+        ChannelEntity::Proxy { proxy_id } => (*proxy_id, true),
+        ChannelEntity::Visitor { visitor_id, .. } => (*visitor_id ^ (1u64 << 63), false),
     };
     // 会话退出时 `mux.shutdown_all()` 会立即中止全部底层载体并唤醒在途 open/write;
     // 此处不在 open_stream_for / write_frame 上套 `sess.cancel.cancelled()`,
     // 避免 64~4096 并发建连每秒数万次争抢同一 CancellationToken 内部等待链表锁。
-    let mut stream = sess.mux.open_stream_for(scope).await?;
+    let mut stream = if pooled {
+        sess.mux.open_stream_for_pooled(scope).await?
+    } else {
+        sess.mux.open_stream_for(scope).await?
+    };
     let mut buf = bytes::BytesMut::with_capacity(512);
     let hello = DataChannelHello {
         session_id: sess.session_id.clone(),
@@ -2097,7 +2101,8 @@ async fn open_data_channel(sess: Arc<ClientSession>, m: CreateDataChannel) -> an
                 anyhow::bail!("unknown proxy {proxy_id}");
             };
             if spec.kind == ProxyKind::Udp || spec.kind == ProxyKind::Sudp {
-                // UDP 语义:无指派帧,直接进入 UDP 帧模式(代理侧)
+                // UDP 语义:无指派帧,立即激活租约并进入 UDP 帧模式(代理侧)
+                rh_transport::activate_mux_stream(&stream);
                 // hello 之后可能紧跟已抵达的 UDP 帧:预置进帧缓冲
                 crate::udpchan::run_proxy_side(stream, spec, buf.to_vec()).await;
                 return Ok(());
@@ -2119,6 +2124,8 @@ async fn open_data_channel(sess: Arc<ClientSession>, m: CreateDataChannel) -> an
                 if ty != FrameType::START_FORWARD {
                     anyhow::bail!("expected START_FORWARD, got {ty:?}");
                 }
+                // 收到业务指派帧:由预热空闲态转为活跃转发态,后续补池可立即识别该载体池空缺。
+                rh_transport::activate_mux_stream(&stream);
                 let fwd: StartForward = serde_json::from_slice(&payload)?;
                 let leftover: Vec<u8> = if buf.is_empty() {
                     Vec::new()

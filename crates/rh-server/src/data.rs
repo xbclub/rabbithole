@@ -110,6 +110,7 @@ pub async fn tcp_on_channel(
     sess: &Arc<Session>,
     proxy_id: u64,
     request_id: u64,
+    carrier_id: u64,
     stream: BoxedIo,
 ) {
     let Some(rt) = state.proxies.get(proxy_id) else {
@@ -118,7 +119,7 @@ pub async fn tcp_on_channel(
     let Some(pool) = rt.pool.get().cloned() else {
         return;
     };
-    if !pool.deliver_or_push(sess.epoch, request_id, stream) {
+    if !pool.deliver_or_push(sess.epoch, request_id, carrier_id, stream) {
         return; // 旧会话晚到的通道:已在锁内拒绝并锁外关闭
     }
     // 取一补一(仅水位不足且抢到预占名额时才签发)
@@ -2874,7 +2875,7 @@ mod tests {
 
         // 抵达 1 条通道:跳过死 waiter w1,直接 FIFO 交付给存活的 w2(而非 w3,也不回 ready)
         let (a, _b) = tokio::io::duplex(64);
-        assert!(pool.deliver_or_push(1, 10, Box::new(a)));
+        assert!(pool.deliver_or_push(1, 10, 0, Box::new(a)));
         assert_eq!(
             pool.ready_len(),
             0,
@@ -2884,7 +2885,7 @@ mod tests {
 
         // 再抵达 1 条通道:交付给 w3
         let (c, _d) = tokio::io::duplex(64);
-        assert!(pool.deliver_or_push(1, 11, Box::new(c)));
+        assert!(pool.deliver_or_push(1, 11, 0, Box::new(c)));
         assert!(rx3.await.is_ok(), "应交付给 w3");
     }
 
@@ -2904,7 +2905,7 @@ mod tests {
 
         // 旧会话 epoch=1 晚到的通道必须被锁内拒绝:既不递减新 epoch inflight 也不交付新 waiter
         let (stale_a, _stale_b) = tokio::io::duplex(64);
-        assert!(!pool.deliver_or_push(1, 99, Box::new(stale_a)));
+        assert!(!pool.deliver_or_push(1, 99, 0, Box::new(stale_a)));
         assert_eq!(
             pool.inflight.load(Ordering::Acquire),
             1,
@@ -2912,6 +2913,35 @@ mod tests {
         );
         assert_eq!(pool.ready_len(), 0, "旧通道不得污染 ready");
         assert!(rx.try_recv().is_err(), "旧通道不得交付给新会话 waiter");
+    }
+
+    /// 回归:多载体通道乱序扎堆抵达入池([c1, c1, c2, c2])时,连续取出必须按载体交错均衡。
+    #[tokio::test]
+    async fn tcp_pool_pop_interleaves_carriers_even_when_arriving_clustered() {
+        use crate::state::TcpPool;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let pool = TcpPool::new(4);
+        assert_eq!(pool.reserve_refill(1), 4);
+        // 模拟 c1 的 2 条先抵达、c2 的 2 条后抵达
+        for (req_id, carrier_id, tag) in [(1, 1, 11u8), (2, 1, 12u8), (3, 2, 21u8), (4, 2, 22u8)] {
+            let (a, mut b) = tokio::io::duplex(64);
+            b.write_all(&[tag]).await.unwrap();
+            assert!(pool.deliver_or_push(1, req_id, carrier_id, Box::new(a)));
+        }
+
+        let mut tags = Vec::new();
+        for _ in 0..4 {
+            let mut s = pool.pop_ready_or_wait(1).ok().unwrap();
+            let mut buf = [0u8; 1];
+            s.read_exact(&mut buf).await.unwrap();
+            tags.push(buf[0]);
+        }
+        assert_eq!(
+            tags,
+            vec![11, 21, 12, 22],
+            "乱序扎堆入池的 [c1,c1,c2,c2] 必须按载体交错弹出为 [c1,c2,c1,c2]"
+        );
     }
 
     /// 会话失败计数用的独立 Metrics(与生产实例同构造)。

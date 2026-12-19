@@ -20,16 +20,47 @@ use tokio::io::ReadBuf;
 use tokio::io::{AsyncRead as _, AsyncWrite as _};
 use tokio::sync::{mpsc, oneshot};
 
+struct ScopeCounters {
+    idle: AtomicUsize,
+    active: AtomicUsize,
+}
+
+impl ScopeCounters {
+    fn new() -> Self {
+        Self {
+            idle: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+        }
+    }
+}
+
 struct CarrierLeaseInner {
     global: Arc<AtomicUsize>,
-    scope: Option<Arc<AtomicUsize>>,
+    scope: Option<Arc<ScopeCounters>>,
+    activated: AtomicBool,
+}
+
+impl CarrierLeaseInner {
+    /// 将预热池中的空闲流租约转为活跃转发流租约(幂等)。
+    fn activate(&self) {
+        if !self.activated.swap(true, Ordering::AcqRel) {
+            if let Some(s) = &self.scope {
+                s.idle.fetch_sub(1, Ordering::AcqRel);
+                s.active.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
 }
 
 impl Drop for CarrierLeaseInner {
     fn drop(&mut self) {
         self.global.fetch_sub(1, Ordering::AcqRel);
         if let Some(s) = &self.scope {
-            s.fetch_sub(1, Ordering::AcqRel);
+            if self.activated.load(Ordering::Acquire) {
+                s.active.fetch_sub(1, Ordering::AcqRel);
+            } else {
+                s.idle.fetch_sub(1, Ordering::AcqRel);
+            }
         }
     }
 }
@@ -49,6 +80,8 @@ pub struct RhMuxStream {
     pending: Option<Bytes>,
     /// 所属池载体活跃流租约(仅池路径持有;steal_halves 后拆给读/写双半共持)。
     lease: Option<CarrierLease>,
+    /// 所属多载体池成员身份(0 = 非池或单载体)。
+    carrier_id: u64,
 }
 
 impl RhMuxStream {
@@ -57,11 +90,29 @@ impl RhMuxStream {
             inner: Some(inner),
             pending: None,
             lease: None,
+            carrier_id: 0,
         }
     }
 
-    fn attach_lease(&mut self, lease: CarrierLease) {
+    fn attach_lease(&mut self, lease: CarrierLease, carrier_id: u64) {
         self.lease = Some(lease);
+        self.carrier_id = carrier_id;
+    }
+
+    fn set_carrier_id(&mut self, carrier_id: u64) {
+        self.carrier_id = carrier_id;
+    }
+
+    /// 所属多载体池成员身份(0 = 非池)。
+    pub fn carrier_id(&self) -> u64 {
+        self.carrier_id
+    }
+
+    /// 将该流的池租约从预热空闲态转为活跃转发态(幂等;非池/已激活为空操作)。
+    pub fn activate_lease(&self) {
+        if let Some(l) = &self.lease {
+            l.activate();
+        }
     }
 
     /// 经 &mut 引用拆出读/写半(独占所有权场景;调用方随后丢弃壳)。
@@ -2578,9 +2629,10 @@ struct PoolMember {
     redial: std::sync::Mutex<Option<PoolRedial>>,
     /// 当前载体上的总活跃流数(含在途未归还的开流请求)。
     active_streams: Arc<AtomicUsize>,
-    /// 按作用域(`scope`,如 `proxy_id`)统计的活跃流数,确保单条规则的预热池
-    /// 与活跃流均衡铺满各物理载体,不因其它规则交错建流发生 `3+1`/`4+0` 倾斜。
-    scope_active: std::sync::Mutex<std::collections::HashMap<u64, Arc<AtomicUsize>>>,
+    /// 按作用域(`scope`,如 `proxy_id`)统计的预热空闲流与活跃转发流数,
+    /// 确保预热池通道与活跃转发流分别均衡铺满各物理载体,避免单流/突发补池
+    /// 混计导致的 `3+1`/`4+0` 载体倾斜。
+    scope_active: std::sync::Mutex<std::collections::HashMap<u64, Arc<ScopeCounters>>>,
 }
 
 impl PoolMember {
@@ -2594,32 +2646,46 @@ impl PoolMember {
         }
     }
 
-    fn scope_count(&self, scope: u64) -> usize {
+    fn scope_counts(&self, scope: u64) -> (usize, usize) {
         let map = self.scope_active.lock().unwrap();
         map.get(&scope)
-            .map(|c| c.load(Ordering::Acquire))
-            .unwrap_or(0)
+            .map(|c| {
+                (
+                    c.idle.load(Ordering::Acquire),
+                    c.active.load(Ordering::Acquire),
+                )
+            })
+            .unwrap_or((0, 0))
     }
 
-    fn acquire_lease(&self, scope: Option<u64>) -> CarrierLease {
+    fn acquire_lease(&self, scope: Option<u64>, pooled: bool) -> CarrierLease {
         self.active_streams.fetch_add(1, Ordering::AcqRel);
+        let activated = !pooled;
         let scope_counter = scope.map(|sc| {
             let mut map = self.scope_active.lock().unwrap();
             if map.len() > 256 {
                 map.retain(|k, v| {
-                    *k == sc || v.load(Ordering::Relaxed) > 0 || Arc::strong_count(v) > 1
+                    *k == sc
+                        || v.idle.load(Ordering::Relaxed) > 0
+                        || v.active.load(Ordering::Relaxed) > 0
+                        || Arc::strong_count(v) > 1
                 });
             }
             let counter = map
                 .entry(sc)
-                .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+                .or_insert_with(|| Arc::new(ScopeCounters::new()))
                 .clone();
-            counter.fetch_add(1, Ordering::AcqRel);
+            if activated {
+                counter.active.fetch_add(1, Ordering::AcqRel);
+            } else {
+                counter.idle.fetch_add(1, Ordering::AcqRel);
+            }
             counter
         });
         Arc::new(CarrierLeaseInner {
             global: self.active_streams.clone(),
             scope: scope_counter,
+            activated: AtomicBool::new(activated),
         })
     }
 
@@ -2642,6 +2708,9 @@ struct PoolInner {
     rr: AtomicUsize,
     /// 按作用域隔离的轮转基 cursor(等价负载下的决胜序),避免不同规则交替建流打乱轮转锁定。
     scope_rr: std::sync::Mutex<std::collections::HashMap<u64, usize>>,
+    /// 选点+租约递增的极短同步临界区(零 await,仅扫描 K≤8 成员),
+    /// 彻底消除并发 open_stream 读到同一旧计数而扎堆选同一载体的 TOCTOU 偏斜。
+    pick_lock: std::sync::Mutex<()>,
     /// 池死:成员表空且无在途重拨。
     dead: AtomicBool,
     /// 成员表变更通知(剔除/追加后唤醒等待中的 open_stream/accept)。
@@ -2800,6 +2869,7 @@ impl YamuxMultiplexerPool {
             members: tokio::sync::RwLock::new(members),
             rr: AtomicUsize::new(0),
             scope_rr: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pick_lock: std::sync::Mutex::new(()),
             dead: AtomicBool::new(false),
             changed: tokio::sync::Notify::new(),
             shutdown: AtomicBool::new(false),
@@ -2837,6 +2907,7 @@ impl YamuxMultiplexerPool {
             members: tokio::sync::RwLock::new(members.clone()),
             rr: AtomicUsize::new(0),
             scope_rr: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pick_lock: std::sync::Mutex::new(()),
             dead: AtomicBool::new(false),
             changed: tokio::sync::Notify::new(),
             shutdown: AtomicBool::new(false),
@@ -2964,7 +3035,11 @@ impl YamuxMultiplexerPool {
                     break;
                 }
                 match member.mux.accept_stream().await {
-                    Ok(s) => {
+                    Ok(mut s) => {
+                        let dynio: &mut dyn crate::Io = &mut *s;
+                        if let Some(ms) = dynio.as_any_mut().downcast_mut::<RhMuxStream>() {
+                            ms.set_carrier_id(member.id);
+                        }
                         if tx.send(s).await.is_err() {
                             break; // 池侧已释放
                         }
@@ -3006,30 +3081,46 @@ impl YamuxMultiplexerPool {
     /// (默认 usize::MAX = 全表,零漂移)。成员被剔除后表会压缩,后续成员
     /// 因此前移进入前缀——这是"前缀"而非"载体身份"的既有语义。
     pub async fn open_stream(&self) -> io::Result<BoxedIo> {
-        self.open_stream_inner(None).await.map(|(s, _id)| s)
+        self.open_stream_inner(None, false).await.map(|(s, _id)| s)
     }
 
     /// 客户端:按业务作用域(`scope`,如 `proxy_id`)打开均衡流——优先选当前
     /// 该作用域活跃流最少(且全局/同域等价时按独立 cursor 轮转)的载体,
     /// 彻底避免多规则交错 warmup 导致的单规则 `3+1` / `4+0` 载体倾斜。
     pub async fn open_stream_for(&self, scope: u64) -> io::Result<BoxedIo> {
-        self.open_stream_inner(Some(scope)).await.map(|(s, _id)| s)
+        self.open_stream_inner(Some(scope), false)
+            .await
+            .map(|(s, _id)| s)
+    }
+
+    /// 客户端:为预热池打开均衡数据通道(初始租约记为 `idle`,收到业务指派帧
+    /// 后由 [`activate_mux_stream`] 转为 `active`)。选点优先按 `(idle, active)`
+    /// 配平池内通道分布,确保每轮池补齐严格均匀铺满各物理载体。
+    pub async fn open_stream_for_pooled(&self, scope: u64) -> io::Result<BoxedIo> {
+        self.open_stream_inner(Some(scope), true)
+            .await
+            .map(|(s, _id)| s)
     }
 
     /// 打开一个流并返回其落点成员身份(round-10.1):报到循环据此精确摘除
     /// 失败的载体,不依赖易漂移的下标。语义与 open_stream 完全一致(同轮转/
     /// 同死亡重试),仅在成功返回时附带成员 id(非池/无成员时不可能出现)。
     pub async fn open_stream_tagged(&self) -> io::Result<(BoxedIo, u64)> {
-        self.open_stream_inner(None).await
+        self.open_stream_inner(None, false).await
     }
 
     /// open_stream 的实现本体:成功返回时附带落点成员 id。
-    async fn open_stream_inner(&self, scope: Option<u64>) -> io::Result<(BoxedIo, u64)> {
+    async fn open_stream_inner(
+        &self,
+        scope: Option<u64>,
+        pooled: bool,
+    ) -> io::Result<(BoxedIo, u64)> {
         loop {
-            // 读锁内直接完成最小负载选点,只 clone 1 个选中成员 Arc,
-            // 消除每开流临时 Vec 堆分配与多余的 K-1 次 Arc 原子计数。
+            // 读锁 + pick_lock 极短同步临界区(无 await):原子完成最小负载选点与
+            // acquire_lease,彻底消除并发补池/建流同时读到旧负载导致的 3+1/4+0 倾斜。
             let (chosen, prefix_pending) = {
                 let ms = self.inner.members.read().await;
+                let _pick = self.inner.pick_lock.lock().unwrap();
                 let limit = self
                     .inner
                     .active_prefix
@@ -3052,9 +3143,21 @@ impl YamuxMultiplexerPool {
                         Some(sc) => self.inner.next_scope_rr(sc),
                         None => self.inner.rr.fetch_add(1, Ordering::Relaxed),
                     } % alive_count;
-                    // 单遍按轮转起点顺序扫描存活成员:先收集从第 start 个存活成员起的
-                    // 相对顺序(等价于原 alive[start..]+alive[..start] 的平局打破语义)。
-                    let mut best_load = usize::MAX;
+                    let load_of = |m: &PoolMember| -> (usize, usize) {
+                        match scope {
+                            Some(sc) => {
+                                let (idle, active) = m.scope_counts(sc);
+                                if pooled {
+                                    (idle, active)
+                                } else {
+                                    (active, idle)
+                                }
+                            }
+                            None => (m.active_streams.load(Ordering::Acquire), 0),
+                        }
+                    };
+                    // 单遍按轮转起点顺序扫描存活成员(等价于 alive[start..]+alive[..start])。
+                    let mut best_load = (usize::MAX, usize::MAX);
                     let mut best_member: Option<&Arc<PoolMember>> = None;
                     let mut seen_alive = 0usize;
                     // 第一段:alive_idx ∈ [start, alive_count)
@@ -3063,14 +3166,11 @@ impl YamuxMultiplexerPool {
                             continue;
                         }
                         if seen_alive >= start {
-                            let load = match scope {
-                                Some(sc) => m.scope_count(sc),
-                                None => m.active_streams.load(Ordering::Acquire),
-                            };
+                            let load = load_of(m);
                             if load < best_load {
                                 best_load = load;
                                 best_member = Some(m);
-                                if load == 0 {
+                                if load == (0, 0) {
                                     break;
                                 }
                             }
@@ -3078,7 +3178,7 @@ impl YamuxMultiplexerPool {
                         seen_alive += 1;
                     }
                     // 第二段:alive_idx ∈ [0, start)
-                    if best_load > 0 && start > 0 {
+                    if best_load > (0, 0) && start > 0 {
                         let mut seen2 = 0usize;
                         for m in prefix {
                             if m.mux.is_dead() {
@@ -3087,21 +3187,21 @@ impl YamuxMultiplexerPool {
                             if seen2 >= start {
                                 break;
                             }
-                            let load = match scope {
-                                Some(sc) => m.scope_count(sc),
-                                None => m.active_streams.load(Ordering::Acquire),
-                            };
+                            let load = load_of(m);
                             if load < best_load {
                                 best_load = load;
                                 best_member = Some(m);
-                                if load == 0 {
+                                if load == (0, 0) {
                                     break;
                                 }
                             }
                             seen2 += 1;
                         }
                     }
-                    best_member.cloned()
+                    best_member.map(|m| {
+                        let lease = m.acquire_lease(scope, pooled);
+                        (m.clone(), lease)
+                    })
                 };
                 (picked, any_dead)
             };
@@ -3165,13 +3265,12 @@ impl YamuxMultiplexerPool {
                     notified.await;
                     continue;
                 }
-                Some(m) => {
+                Some((m, lease)) => {
                     // 先取身份再移动成员:成功即死的分支会在返回前消费 m。
                     let member_id = m.id;
-                    let lease = m.acquire_lease(scope);
                     match m.mux.open_mux_stream().await {
                         Ok(mut s) => {
-                            s.attach_lease(lease);
+                            s.attach_lease(lease, member_id);
                             if m.mux.is_dead() {
                                 // 成功即死(连接在开流瞬间终结):顺手收敛,
                                 // 流本身随错误语义由上层处理
@@ -3200,7 +3299,10 @@ impl YamuxMultiplexerPool {
         ms.iter()
             .map(|m| {
                 let c = match scope {
-                    Some(sc) => m.scope_count(sc),
+                    Some(sc) => {
+                        let (idle, active) = m.scope_counts(sc);
+                        idle + active
+                    }
                     None => m.active_streams.load(Ordering::Acquire),
                 };
                 (m.id, c)
@@ -7572,5 +7674,79 @@ mod carrier_balance_tests {
             hit,
             "recycle_chunk 在最后切片释放时必须把完整 LARGE_CLASS 底盘归还 POOL.large"
         );
+    }
+
+    #[tokio::test]
+    async fn open_stream_for_pooled_balances_idle_pool_under_active_load_and_concurrency() {
+        let (pool, servers) = mk_pool_k(2);
+        let srv_pool = YamuxMultiplexerPool::new_server(servers);
+        let srv_task = tokio::spawn(async move {
+            let mut ids = Vec::new();
+            let mut hold = Vec::new();
+            for _ in 0..5 {
+                let st = srv_pool.accept_stream().await.unwrap();
+                ids.push(crate::mux_stream_carrier_id(&st));
+                hold.push(st);
+            }
+            (ids, hold)
+        });
+
+        // 1) 4 个并发预热补池不得因读锁 TOCTOU 偏斜,必须精确 2+2
+        let (r0, r1, r2, r3) = tokio::join!(
+            pool.open_stream_for_pooled(42),
+            pool.open_stream_for_pooled(42),
+            pool.open_stream_for_pooled(42),
+            pool.open_stream_for_pooled(42),
+        );
+        let mut streams = vec![r0.unwrap(), r1.unwrap(), r2.unwrap(), r3.unwrap()];
+        let c1_cnt = streams
+            .iter()
+            .filter(|s| crate::mux_stream_carrier_id(s) == 1)
+            .count();
+        let c2_cnt = streams
+            .iter()
+            .filter(|s| crate::mux_stream_carrier_id(s) == 2)
+            .count();
+        assert_eq!((c1_cnt, c2_cnt), (2, 2), "4 并发预热必须严格 2+2");
+
+        // 2) 模拟 1u 取出 carrier=1 的一条流进入活跃转发(尚未 drop!)同时立刻补池:
+        //    修复前因 idle 与 active 混计,补池平局可能落到 carrier=2 导致池永久 3:1;
+        //    修复后 carrier=1 的 idle=1 < carrier=2 的 idle=2,补池必须落回 carrier=1。
+        let idx_c1 = streams
+            .iter()
+            .position(|s| crate::mux_stream_carrier_id(s) == 1)
+            .unwrap();
+        let active_stream = streams.remove(idx_c1);
+        crate::activate_mux_stream(&active_stream);
+
+        let refill = pool.open_stream_for_pooled(42).await.unwrap();
+        assert_eq!(
+            crate::mux_stream_carrier_id(&refill),
+            1,
+            "活跃流在途时补池必须优先填补缺口的 carrier=1,保持池内 2+2"
+        );
+        streams.push(refill);
+
+        // 活跃流结束后,池内剩余 4 条空闲流严格 2+2
+        drop(active_stream);
+        let idle_c1 = streams
+            .iter()
+            .filter(|s| crate::mux_stream_carrier_id(s) == 1)
+            .count();
+        let idle_c2 = streams
+            .iter()
+            .filter(|s| crate::mux_stream_carrier_id(s) == 2)
+            .count();
+        assert_eq!((idle_c1, idle_c2), (2, 2));
+
+        let (srv_ids, _hold) = srv_task.await.unwrap();
+        assert!(
+            srv_ids.iter().all(|&id| id == 1 || id == 2),
+            "服务端 accept 的流必须附带真实载体 id: {srv_ids:?}"
+        );
+        assert_eq!(srv_ids.iter().filter(|&&id| id == 1).count(), 3);
+        assert_eq!(srv_ids.iter().filter(|&&id| id == 2).count(), 2);
+
+        drop(streams);
     }
 }

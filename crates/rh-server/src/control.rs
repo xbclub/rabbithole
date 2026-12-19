@@ -1181,10 +1181,19 @@ pub async fn route_data_stream(
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         return Err(anyhow::anyhow!("data connection limit"));
     }
+    let carrier_id = rh_transport::mux_stream_carrier_id(&stream);
     let stream = QuotaIo::new(stream, sess.clone());
     match req.purpose {
         RequestPurpose::TcpPool { proxy_id } => {
-            crate::data::tcp_on_channel(&state, &sess, proxy_id, hello.request_id, stream).await;
+            crate::data::tcp_on_channel(
+                &state,
+                &sess,
+                proxy_id,
+                hello.request_id,
+                carrier_id,
+                stream,
+            )
+            .await;
         }
         RequestPurpose::UdpChannel { proxy_id } => {
             crate::data::udp_on_channel(&state, &sess, proxy_id, stream).await;

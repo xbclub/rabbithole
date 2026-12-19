@@ -153,6 +153,24 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Io for T {
 
 pub type BoxedIo = Box<dyn Io>;
 
+/// 读取多载体 yamux 流的所属物理载体身份(0 = 非池或单载体流)。
+pub fn mux_stream_carrier_id(io: &BoxedIo) -> u64 {
+    let dynio: &dyn Io = &**io;
+    dynio
+        .as_any()
+        .downcast_ref::<mux::RhMuxStream>()
+        .map(|s| s.carrier_id())
+        .unwrap_or(0)
+}
+
+/// 将预热池 yamux 流的租约从空闲态转为活跃转发态(幂等;非池流为空操作)。
+pub fn activate_mux_stream(io: &BoxedIo) {
+    let dynio: &dyn Io = &**io;
+    if let Some(s) = dynio.as_any().downcast_ref::<mux::RhMuxStream>() {
+        s.activate_lease();
+    }
+}
+
 /// 把 `BoxedIo` 无锁拆成独立读写半(round-69);不支持时把 IO 原样还回
 /// `Err`,调用方回落 [`tokio::io::split`]。
 ///
@@ -1346,6 +1364,15 @@ impl Multiplexer {
     pub async fn open_stream_for(&self, scope: u64) -> std::io::Result<BoxedIo> {
         match &self.inner {
             MultiplexerInner::YamuxPool(p) => p.open_stream_for(scope).await,
+            _ => self.open_stream().await,
+        }
+    }
+
+    /// 客户端:为预热池打开均衡数据通道(初始租约记为 `idle`,收到业务指派帧
+    /// 后由 [`activate_mux_stream`] 转为 `active`)。非池变体回落 [`Self::open_stream`]。
+    pub async fn open_stream_for_pooled(&self, scope: u64) -> std::io::Result<BoxedIo> {
+        match &self.inner {
+            MultiplexerInner::YamuxPool(p) => p.open_stream_for_pooled(scope).await,
             _ => self.open_stream().await,
         }
     }

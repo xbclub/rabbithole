@@ -893,7 +893,11 @@ impl ProxyState {
 }
 
 struct TcpPoolInner {
-    ready: VecDeque<(u64, u64, BoxedIo)>,
+    /// `(epoch, request_id, carrier_id, stream)`。
+    ready: VecDeque<(u64, u64, u64, BoxedIo)>,
+    /// 最近弹出过的物理载体身份 LRU(队头=最久未用,队尾=刚刚弹出),
+    /// 保证多载体通道乱序抵达入池时,连续取出仍严格交错覆盖全部物理载体。
+    recent_carriers: VecDeque<u64>,
     /// FIFO 等待者队列:先到先交付,消除 LIFO 饥饿与死 waiter 不顺延问题。
     waiters: VecDeque<(u64, tokio::sync::oneshot::Sender<BoxedIo>)>,
 }
@@ -921,6 +925,7 @@ impl TcpPool {
         Self {
             inner: std::sync::Mutex::new(TcpPoolInner {
                 ready: VecDeque::new(),
+                recent_carriers: VecDeque::new(),
                 waiters: VecDeque::new(),
             }),
             ready_len: std::sync::atomic::AtomicUsize::new(0),
@@ -1002,7 +1007,7 @@ impl TcpPool {
         &self,
         g: &mut TcpPoolInner,
         sess_epoch: u64,
-    ) -> Vec<(u64, u64, BoxedIo)> {
+    ) -> Vec<(u64, u64, u64, BoxedIo)> {
         use std::sync::atomic::Ordering;
         if sess_epoch <= self.epoch.load(Ordering::Relaxed) {
             return Vec::new();
@@ -1017,6 +1022,7 @@ impl TcpPool {
             }
         }
         g.ready = keep;
+        g.recent_carriers.clear();
         self.ready_len.store(g.ready.len(), Ordering::Release);
         // B1:换 epoch 必须清零旧会话在途计数,防池永久饥饿;且必须在发布新 epoch 之前完成。
         self.inflight.store(0, Ordering::Release);
@@ -1024,7 +1030,77 @@ impl TcpPool {
         dropped
     }
 
-    /// 锁内完成 epoch 认领并尝试 FIFO 弹出一条匹配当前 epoch 的就绪通道;
+    /// 从当前 `g.ready` 中选择最久未弹出的物理载体对应的最早条目(LRU 载体均衡 + 同载体 FIFO)。
+    fn pop_balanced_ready(
+        g: &mut TcpPoolInner,
+        owner: u64,
+        stale: &mut Vec<BoxedIo>,
+    ) -> Option<BoxedIo> {
+        // 先剔除队首过期 epoch 条目(常规路径 0 次循环)
+        while let Some((epoch, _, _, _)) = g.ready.front() {
+            if *epoch == owner {
+                break;
+            }
+            if let Some((_, _, _, s)) = g.ready.pop_front() {
+                stale.push(s);
+            }
+        }
+        if g.ready.is_empty() {
+            return None;
+        }
+        // 快路径:单条目或未携带载体身份时直接 O(1) FIFO 弹出
+        if g.ready.len() == 1 || g.ready.iter().all(|(_, _, cid, _)| *cid == 0) {
+            let (_, _, cid, s) = g.ready.pop_front()?;
+            if cid != 0 {
+                if let Some(pos) = g.recent_carriers.iter().position(|&c| c == cid) {
+                    g.recent_carriers.remove(pos);
+                }
+                g.recent_carriers.push_back(cid);
+                while g.recent_carriers.len() > 16 {
+                    g.recent_carriers.pop_front();
+                }
+            }
+            return Some(s);
+        }
+        // 多载体均衡:未出现在 recent_carriers 中的载体优先级最高(rank=0),
+        // 其余按在 recent_carriers 中的下标越小(越久未用)越优先,平局取 FIFO 最靠前者。
+        let mut best_idx: Option<usize> = None;
+        let mut best_rank = usize::MAX;
+        for (i, (epoch, _, cid, _)) in g.ready.iter().enumerate() {
+            if *epoch != owner {
+                continue;
+            }
+            let rank = if *cid == 0 {
+                usize::MAX - 1
+            } else {
+                match g.recent_carriers.iter().position(|&c| c == *cid) {
+                    None => 0,
+                    Some(pos) => pos + 1,
+                }
+            };
+            if rank < best_rank {
+                best_rank = rank;
+                best_idx = Some(i);
+                if rank == 0 {
+                    break;
+                }
+            }
+        }
+        let idx = best_idx?;
+        let (_, _, cid, s) = g.ready.remove(idx)?;
+        if cid != 0 {
+            if let Some(pos) = g.recent_carriers.iter().position(|&c| c == cid) {
+                g.recent_carriers.remove(pos);
+            }
+            g.recent_carriers.push_back(cid);
+            while g.recent_carriers.len() > 16 {
+                g.recent_carriers.pop_front();
+            }
+        }
+        Some(s)
+    }
+
+    /// 锁内完成 epoch 认领并尝试按物理载体均衡弹出一条匹配当前 epoch 的就绪通道;
     /// 若无就绪通道则在同一临界区内原子登记 waiter 并预增 `inflight += 1`,
     /// 彻底消除 ready/waiters 丢唤醒窗口以及 `claim_epoch` 清零 `inflight` 竞态。
     pub fn pop_ready_or_wait(
@@ -1037,14 +1113,7 @@ impl TcpPool {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let claimed_dropped = self.claim_epoch_locked(&mut g, sess_epoch);
             let owner = self.epoch.load(Ordering::Relaxed);
-            let mut hit = None;
-            while let Some((epoch, _rid, s)) = g.ready.pop_front() {
-                if epoch == owner {
-                    hit = Some(s);
-                    break;
-                }
-                stale.push(s);
-            }
+            let hit = Self::pop_balanced_ready(&mut g, owner, &mut stale);
             self.ready_len.store(g.ready.len(), Ordering::Release);
             let res = match hit {
                 Some(s) => Ok(s),
@@ -1066,7 +1135,13 @@ impl TcpPool {
     /// 通道抵达:与 `claim_epoch` 在同一锁内互斥校验 epoch、饱和递减 inflight 并 FIFO
     /// 顺延交付给首个存活 waiter(跳过已超时放弃的死 waiter);若无存活 waiter 则入 `ready`。
     /// 返回 `true` 表示属于当前会话且已处理,`false` 表示旧会话晚到通道已丢弃。
-    pub fn deliver_or_push(&self, epoch: u64, request_id: u64, mut stream: BoxedIo) -> bool {
+    pub fn deliver_or_push(
+        &self,
+        epoch: u64,
+        request_id: u64,
+        carrier_id: u64,
+        mut stream: BoxedIo,
+    ) -> bool {
         use std::sync::atomic::Ordering;
         let (accepted, overflow): (bool, Option<BoxedIo>) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1082,7 +1157,20 @@ impl TcpPool {
                 let overflow = loop {
                     match g.waiters.pop_front() {
                         Some((_, tx)) => match tx.send(stream) {
-                            Ok(()) => break None,
+                            Ok(()) => {
+                                if carrier_id != 0 {
+                                    if let Some(pos) =
+                                        g.recent_carriers.iter().position(|&c| c == carrier_id)
+                                    {
+                                        g.recent_carriers.remove(pos);
+                                    }
+                                    g.recent_carriers.push_back(carrier_id);
+                                    while g.recent_carriers.len() > 16 {
+                                        g.recent_carriers.pop_front();
+                                    }
+                                }
+                                break None;
+                            }
                             Err(returned) => {
                                 // 该 waiter 已超时放弃:顺延尝试下一个存活 waiter
                                 stream = returned;
@@ -1090,7 +1178,7 @@ impl TcpPool {
                         },
                         None => {
                             if g.ready.len() < self.size {
-                                g.ready.push_back((epoch, request_id, stream));
+                                g.ready.push_back((epoch, request_id, carrier_id, stream));
                                 self.ready_len.store(g.ready.len(), Ordering::Release);
                                 break None;
                             } else {
@@ -1116,7 +1204,7 @@ impl TcpPool {
     #[cfg(test)]
     pub fn push_ready_for_test(&self, epoch: u64, request_id: u64, stream: BoxedIo) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.ready.push_back((epoch, request_id, stream));
+        g.ready.push_back((epoch, request_id, 0, stream));
         self.ready_len
             .store(g.ready.len(), std::sync::atomic::Ordering::Relaxed);
     }
@@ -1125,7 +1213,7 @@ impl TcpPool {
     #[cfg(test)]
     pub fn pop_ready_raw_for_test(&self) -> Option<(u64, u64, BoxedIo)> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let item = g.ready.pop_front();
+        let item = g.ready.pop_front().map(|(e, r, _cid, s)| (e, r, s));
         self.ready_len
             .store(g.ready.len(), std::sync::atomic::Ordering::Relaxed);
         item
