@@ -1188,6 +1188,9 @@ pub struct ProxyRuntime {
     /// 全仓无 `remove_label_values`,IntGaugeVec 子项按 proxy_id 无界累积,
     /// 长跑 + 频繁建删规则时内存与 /metrics 输出持续增长(teardown 已回收)。
     pub metrics_label: String,
+    /// 缓存已解析的 TCP 连接数 IntGauge 句柄(RwLock:热路径多核共享读锁,
+    /// 消除 Mutex 独占争用与每连接 2 次全局 IntGaugeVec 哈希查找)。
+    tcp_conn_gauge: std::sync::RwLock<Option<prometheus::IntGauge>>,
     /// R7:所属客户端的用量条目缓存(OnceLock 惰性填充,不改 new() 签名)。
     /// client_id 规则生命周期内不变;配额更新经 set_quota 原地改同一对象,
     /// 缓存 Arc 不会读到旧值。修前每条 TCP 连接(vhost HTTP 为每请求)
@@ -1231,6 +1234,7 @@ impl ProxyRuntime {
             udp_new_channel_tx: Mutex::new(None),
             udp_reject_log: crate::data::UdpRejectLog::default(),
             metrics_label: id.to_string(),
+            tcp_conn_gauge: std::sync::RwLock::new(None),
             usage_cache: std::sync::OnceLock::new(),
             warm_session: std::sync::Mutex::new(None),
         }
@@ -1252,6 +1256,42 @@ impl ProxyRuntime {
         self.usage_cache
             .get_or_init(|| state.client_usage(&self.client_id))
             .clone()
+    }
+
+    /// 取缓存的 TCP 连接数 IntGauge 句柄(命中走共享读锁,仅冷启动/重连首次走写锁)。
+    pub fn tcp_conn_gauge(&self, metrics: &Metrics) -> prometheus::IntGauge {
+        if let Some(ref gauge) = *self
+            .tcp_conn_gauge
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return gauge.clone();
+        }
+        let mut g = self
+            .tcp_conn_gauge
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref gauge) = *g {
+            return gauge.clone();
+        }
+        let gauge = metrics
+            .connections
+            .with_label_values(&[self.metrics_label.as_str(), "tcp"]);
+        *g = Some(gauge.clone());
+        gauge
+    }
+
+    /// 在写锁临界区内原子清空缓存并从 registry 移除 TCP 连接数 gauge,
+    /// 彻底杜绝并发连接在清空与 remove 之间回填旧句柄导致重连后指标丢失的竞态。
+    pub fn remove_tcp_conn_gauge(&self, metrics: &Metrics) {
+        let mut g = self
+            .tcp_conn_gauge
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = None;
+        let _ = metrics
+            .connections
+            .remove_label_values(&[self.metrics_label.as_str(), "tcp"]);
     }
 
     pub async fn set_state(&self, s: ProxyState, reason: &str) {
@@ -2033,6 +2073,44 @@ impl AppState {
     ) -> Option<u64> {
         self.issue_create_channel_with(sess, entity, purpose, None)
             .await
+    }
+
+    /// 同步快路径签发数据通道请求:直接 `try_send` 入控制队列,零 `.await` 零 `tokio::spawn`。
+    /// - `Ok(rid)`:已成功入队;
+    /// - `Err(true)`:队列瞬时满(pending 已静默清理,调用方转交异步 `issue_refill_batch`);
+    /// - `Err(false)`:会话队列已关闭(pending 已静默清理,调用方归还 inflight)。
+    pub fn try_issue_create_channel_with(
+        &self,
+        sess: &Arc<Session>,
+        entity: ChannelEntity,
+        purpose: crate::session::RequestPurpose,
+        on_expire: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<u64, bool> {
+        let rid = sess.alloc_request_id();
+        sess.add_pending_request_sync(
+            rid,
+            crate::session::PendingRequest {
+                expires: Instant::now() + std::time::Duration::from_secs(10),
+                purpose,
+                on_expire,
+            },
+        );
+        let msg = ServerMessage::CreateDataChannel(CreateDataChannel {
+            request_id: rid,
+            entity,
+        });
+        match sess.queue_tx.try_send(msg) {
+            Ok(()) => Ok(rid),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                // 消息未入队:同步摘除 pending,消除跨 spawn 悬空 pending 双减窗口
+                sess.take_pending_request_quiet_sync(rid);
+                Err(true)
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                sess.take_pending_request_quiet_sync(rid);
+                Err(false)
+            }
+        }
     }
 
     /// 同 [`Self::issue_create_channel`],但可指定**过期回收钩子**。

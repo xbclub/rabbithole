@@ -229,11 +229,8 @@ impl Session {
         self.next_request_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// 登记一个在途数据通道请求。
-    pub async fn add_pending_request(&self, id: u64, req: PendingRequest) {
-        // 摘出过期项并调用其回收钩子(锁外执行回调,避免与钩子内部锁形成环)。
-        // 最小堆仅弹出堆顶 <= now 的条目,常态无过期时 O(1),彻底消除
-        // 4096 并发突发下每次全表扫描的 O(P^2) 持锁争用。
+    /// 同步登记一个在途数据通道请求并触发已过期项的回收钩子(锁外执行)。
+    pub fn add_pending_request_sync(&self, id: u64, req: PendingRequest) {
         let expired: Vec<PendingRequest> = {
             let mut tbl = self
                 .pending_requests
@@ -249,6 +246,11 @@ impl Session {
                 f();
             }
         }
+    }
+
+    /// 登记一个在途数据通道请求。
+    pub async fn add_pending_request(&self, id: u64, req: PendingRequest) {
+        self.add_pending_request_sync(id, req);
     }
 
     /// 是否有该规则的在途 UDP 通道请求。
@@ -275,12 +277,17 @@ impl Session {
         }
     }
 
-    /// 摘掉条目但**不**触发 `on_expire` 钩子(调用方自行回收资源)。
-    pub async fn take_pending_request_quiet(&self, id: u64) {
+    /// 同步摘掉条目但**不**触发 `on_expire` 钩子(调用方自行回收资源)。
+    pub fn take_pending_request_quiet_sync(&self, id: u64) {
         self.pending_requests
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
+    }
+
+    /// 摘掉条目但**不**触发 `on_expire` 钩子(调用方自行回收资源)。
+    pub async fn take_pending_request_quiet(&self, id: u64) {
+        self.take_pending_request_quiet_sync(id);
     }
 
     pub async fn take_pending_request(&self, id: u64) -> Option<PendingRequest> {

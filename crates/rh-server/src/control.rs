@@ -853,32 +853,28 @@ async fn run_session_loop(
         let st = state.clone();
         let sess = sess.clone();
         async move {
+            // mux_pool 一旦从 None 升级为 Some 在会话生命周期内永不回退:
+            // 本地缓存 Arc 后,每条数据流 accept 零锁直走双源 select!。
+            let mut cached_pool: Option<Arc<rh_transport::Multiplexer>> = None;
             loop {
-                let s = {
-                    let pool = sess.mux_pool.lock().await.clone();
-                    match pool {
-                        Some(p) => tokio::select! {
+                let s = match cached_pool.as_ref() {
+                    Some(p) => tokio::select! {
+                        r = mux.accept() => match r { Ok(s) => s, Err(_) => break },
+                        r = p.accept() => match r { Ok(s) => s, Err(_) => break },
+                    },
+                    None => {
+                        // 单源路径与池升级等待并跑:先 enable 订阅再锁复查池态,
+                        // 唤醒后回到顶层缓存 cached_pool 并切入零锁 Some 分支。
+                        let upgraded = sess.mux_pool_changed.notified();
+                        tokio::pin!(upgraded);
+                        upgraded.as_mut().enable();
+                        if let Some(p) = sess.mux_pool.lock().await.clone() {
+                            cached_pool = Some(p);
+                            continue;
+                        }
+                        tokio::select! {
                             r = mux.accept() => match r { Ok(s) => s, Err(_) => break },
-                            r = p.accept() => match r { Ok(s) => s, Err(_) => break },
-                        },
-                        None => {
-                            // 单源路径与池升级等待并跑:park 期间附加载体
-                            // (报到/重拨补位)可能把 mux_pool 升级为 Some,
-                            // 只 park 在首载体 accept 的话,池侧合流通道的
-                            // 新流无人接收。先 enable 订阅再复查池态,升级
-                            // 落入复查后间隙也能被唤醒;唤醒即重读走 Some
-                            // 分支(池一旦建立即复用同一合流通道,后续附加
-                            // 载体靠通道 recv 自行唤醒,无需再通知)。
-                            let upgraded = sess.mux_pool_changed.notified();
-                            tokio::pin!(upgraded);
-                            upgraded.as_mut().enable();
-                            if sess.mux_pool.lock().await.is_some() {
-                                continue;
-                            }
-                            tokio::select! {
-                                r = mux.accept() => match r { Ok(s) => s, Err(_) => break },
-                                _ = &mut upgraded => continue,
-                            }
+                            _ = &mut upgraded => continue,
                         }
                     }
                 };
@@ -912,6 +908,13 @@ async fn run_session_loop(
     hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let _ = hb.tick().await;
     let mut last_frame = std::time::Instant::now();
+    // 写臂复用单个 Vec<u8> 并做小批合写(最多 8 帧 / 4KiB):
+    // 兼顾 4096 突发下的减帧收益与 64 并发建连下的低队头延迟。
+    const CTRL_WRITE_BUF_INIT: usize = 4096;
+    const CTRL_WRITE_BUF_SHRINK_AT: usize = 64 * 1024;
+    const CTRL_WRITE_BATCH_MAX_FRAMES: usize = 8;
+    const CTRL_WRITE_BATCH_MAX_BYTES: usize = 4 * 1024;
+    let mut write_buf = Vec::<u8>::with_capacity(CTRL_WRITE_BUF_INIT);
     let result: anyhow::Result<()> = loop {
         tokio::select! {
             r = read_frame(&mut stream, &mut read_buf) => {
@@ -956,20 +959,50 @@ async fn run_session_loop(
             out = qrx.recv() => {
                 match out {
                     Some(msg) => {
-                        let payload = serde_json::to_vec(&msg)?;
-                        // N8:写臂有界超时。A1/A3 修的是队列侧背压,这里是
-                        // socket 写侧 —— 对端零窗口时该 await 内联挂起,
-                        // select 不再回顶,心跳/取消/队列消费全部失联,
-                        // 只能等 90s 死链检测兜底。超时视同链路死亡。
+                        write_buf.clear();
+                        if let Err(e) = rh_protocol::frame::encode_json_frame_into_vec(
+                            &mut write_buf,
+                            frame_type_of(&msg),
+                            &msg,
+                        ) {
+                            break Err(anyhow::anyhow!("control encode: {e}"));
+                        }
+                        let mut batched = 1usize;
+                        let mut encode_err: Option<std::io::Error> = None;
+                        while batched < CTRL_WRITE_BATCH_MAX_FRAMES
+                            && write_buf.len() < CTRL_WRITE_BATCH_MAX_BYTES
+                        {
+                            match qrx.try_recv() {
+                                Ok(next) => {
+                                    if let Err(e) = rh_protocol::frame::encode_json_frame_into_vec(
+                                        &mut write_buf,
+                                        frame_type_of(&next),
+                                        &next,
+                                    ) {
+                                        encode_err = Some(e);
+                                        break;
+                                    }
+                                    batched += 1;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if let Some(e) = encode_err {
+                            break Err(anyhow::anyhow!("control encode: {e}"));
+                        }
+                        // N8:写臂有界超时(单次整批 write_all,帧格式逐字节等价逐帧写出)。
                         let res = tokio::time::timeout(
                             std::time::Duration::from_secs(2),
-                            write_frame(&mut stream, frame_type_of(&msg), &payload),
+                            stream.write_all(&write_buf),
                         )
                         .await
                         .unwrap_or(Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "control write arm stalled 2s",
                         )));
+                        if write_buf.capacity() > CTRL_WRITE_BUF_SHRINK_AT {
+                            write_buf = Vec::with_capacity(CTRL_WRITE_BUF_INIT);
+                        }
                         if res.is_err() {
                             break Err(anyhow::anyhow!("control write failed"));
                         }

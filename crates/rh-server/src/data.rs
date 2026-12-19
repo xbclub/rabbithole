@@ -136,18 +136,39 @@ pub async fn get_channel(state: &Arc<AppState>, rt: &Arc<ProxyRuntime>) -> Optio
     // 同一同步临界区内完成 epoch 认领 + 「取就绪通道 或 原子登记 waiter 并 inflight += 1」。
     let (waiter_id, rx) = match pool.pop_ready_or_wait(sess.epoch) {
         Ok(s) => {
-            // 命中就绪通道立即返回给用户转发;先原子预占补池名额,仅 n > 0 才异步签发,
-            // 既不把控制面排队算进 TTFB,又彻底杜绝并发 TOCTOU 超额签发与多余 spawn。
+            // 命中就绪通道立即返回给用户转发;先原子预占补池名额并同步 try_send
+            // 零 spawn 入队(99.9% 无阻塞无调度延迟),仅在控制队列满时才 spawn 异步补发。
             if pool.needs_refill() {
                 let n = pool.reserve_refill(sess.epoch);
-                if n > 0 {
-                    let st = state.clone();
-                    let se = sess.clone();
-                    let pid = rt.id;
-                    let pl = pool.clone();
-                    tokio::spawn(async move {
-                        issue_refill_batch(&st, &se, pid, &pl, n).await;
+                for i in 0..n {
+                    let pool_for_expire = pool.clone();
+                    let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+                        pool_for_expire.release_inflight(1);
                     });
+                    match state.try_issue_create_channel_with(
+                        &sess,
+                        ChannelEntity::Proxy { proxy_id: rt.id },
+                        RequestPurpose::TcpPool { proxy_id: rt.id },
+                        Some(hook),
+                    ) {
+                        Ok(_rid) => {}
+                        Err(true) => {
+                            // 队列满:当前及剩余名额(n - i)一并转交异步补发,无悬空 pending
+                            let rem = n - i;
+                            let st = state.clone();
+                            let se = sess.clone();
+                            let pid = rt.id;
+                            let pl = pool.clone();
+                            tokio::spawn(async move {
+                                issue_refill_batch(&st, &se, pid, &pl, rem).await;
+                            });
+                            break;
+                        }
+                        Err(false) => {
+                            pool.release_inflight(n - i);
+                            break;
+                        }
+                    }
                 }
             }
             return Some(s);
@@ -1639,14 +1660,9 @@ async fn serve_tcp_user(
         debug!(proxy = target_rt.id, peer = %peer, "session failed: no data channel");
         return; // 池空超时:快速失败
     };
-    // C6c:label 字符串缓存在 ProxyRuntime(修前每连接建/关各一次
-    // to_string 分配 + with_label_values 内部按 label 查表)。
-    let conn_labels = [target_rt.metrics_label.as_str(), "tcp"];
-    state
-        .metrics
-        .connections
-        .with_label_values(&conn_labels)
-        .inc();
+    // 缓存已解析的 IntGauge 句柄:消除每连接建/关 2 次全局 IntGaugeVec RwLock + label 哈希。
+    let conn_gauge = target_rt.tcp_conn_gauge(&state.metrics);
+    conn_gauge.inc();
     assign_forward(
         &state,
         &target_rt,
@@ -1655,11 +1671,7 @@ async fn serve_tcp_user(
         &peer.to_string(),
     )
     .await;
-    state
-        .metrics
-        .connections
-        .with_label_values(&conn_labels)
-        .dec();
+    conn_gauge.dec();
 }
 
 /// 组内健康成员选取(公开:vhost 等复用)。

@@ -96,12 +96,8 @@ pub async fn on_session_down(state: &Arc<AppState>, sess: &Arc<Session>) {
     }
     for rt in rts {
         rt.confirmed_revision.store(0, Ordering::Relaxed);
-        // C6c:IntGaugeVec 子项按 proxy_id 回收(修前只增不减,长跑 +
-        // 频繁建删规则时 /metrics 输出与内存无界增长)。
-        let _ = state
-            .metrics
-            .connections
-            .remove_label_values(&[&rt.metrics_label, "tcp"]);
+        // C6c:IntGaugeVec 子项按 proxy_id 回收(锁内原子清缓存 + remove,防重连竞态)。
+        rt.remove_tcp_conn_gauge(&state.metrics);
         crate::data::close_proxy_channels(&rt).await;
         // L-A d(N12 孪生):只取枚举,免 reason String clone
         let st = rt.state_kind().await;
@@ -610,12 +606,8 @@ pub async fn teardown_runtime(state: &Arc<AppState>, proxy_id: u64) {
                 );
             }
         }
-        // C6c:IntGaugeVec 子项按 proxy_id 回收(修前只增不减,长跑 +
-        // 频繁建删规则时 /metrics 输出与内存无界增长)。
-        let _ = state
-            .metrics
-            .connections
-            .remove_label_values(&[&rt.metrics_label, "tcp"]);
+        // C6c:IntGaugeVec 子项按 proxy_id 回收(锁内原子清缓存 + remove,防重连竞态)。
+        rt.remove_tcp_conn_gauge(&state.metrics);
         crate::data::close_proxy_channels(&rt).await;
         // 失效该规则在途 CREATE 请求:迟到回显不得进入新运行时(§4.5 代次隔离)
         if let Some(sess) = state.sessions.get(&rt.client_id) {
