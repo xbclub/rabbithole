@@ -27,17 +27,12 @@ use bytes::BytesMut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-/// 池内小类目标容量(68 KiB = 64 KiB 主力帧 + 4 KiB 帧头/页对齐余量)。
-///
-/// 与 `frame::io::STAGING_POOL_CAP` 完全一致:单帧 64 KiB 线长 = 12 B + 65,536 B = 65,548 B,
-/// `UpReader(64 KiB)` 与 `Staging(68 KiB)` 在小类池内 100% 互通且一帧独占一个底盘,
-/// 彻底避免 260 KiB 大底盘被 4 条流切分后因乱序释放导致 75% 无法回池而跨线程泄入 mimalloc。
-pub const SMALL_CLASS: usize = 64 * 1024 + 4 * 1024;
-const CLASS: usize = SMALL_CLASS;
+/// 池内小类目标容量(64 KiB,对齐主力 64 KiB 读块 `up_chunk_cap`)。
+const CLASS: usize = 64 * 1024;
 /// 小类接收纳管的最大容量(标准类上界 = 64 KiB + 8 KiB 对齐余量)。
-const CLASS_MAX: usize = 64 * 1024 + 8 * 1024;
+const CLASS_MAX: usize = CLASS + 8 * 1024;
 /// 空闲缓冲条目上限(小类,全部分片合计;也是栈上 `skipped` 数组的静态上界)。
-/// 128 × 68 KiB ≈ 8.5 MiB,覆盖 16 流满载主力工作集且处于 mimalloc medium 页级(≤128 KiB)。
+/// 128 × 64 KiB = 8 MiB,覆盖 16 流满载主力工作集且处于 mimalloc medium 页级(≤128 KiB)。
 const MAX_IDLE: usize = 128;
 /// 归还的最小容量(过小缓冲不值得复用)。
 pub const MIN_RECYCLE: usize = 16 * 1024;
@@ -54,12 +49,17 @@ pub const MIN_RECYCLE: usize = 16 * 1024;
 // 此前精确 256KiB(262,144B)恰好差 12B/48B 装不下,导致接收侧 Staging 每帧
 // 触发 64KiB memcpy 并扩容至 512KiB 污染大类池。对齐至 260KiB 后,
 // UpReader(256KiB) 与 Staging(260KiB) 在大类池中 100% 互通且零扩容。
+/// 接收侧 Staging 标准档(128 KiB):
+/// - 处于 mimalloc medium 页级上界(≤ 128 KiB),不触发 260 KiB 大块 segment 钉住;
+/// - 相对 `READ_RESERVE=64 KiB` 留足整整 64 KiB 余量,连续小/中帧(如 4×6 KiB)稳态零换盘;
+/// - 对主力 64 KiB 帧(线长 65,548 B),余量 65,524 B < READ_RESERVE,单帧即换盘不跨 4 流共享。
+pub const STAGING_CLASS: usize = 128 * 1024;
 pub const LARGE_CLASS: usize = 256 * 1024 + 4 * 1024;
 //
-// 主力路径已统一回归 64 KiB 小类池;大类仅保留 4 MiB(16 槽)服务显式覆盖大帧场景。
+// 大类池主要承接 128 KiB Staging 缓冲(64 × 128 KiB = 8 MiB)及显式大帧覆盖。
 const LARGE_MAX: usize = 1024 * 1024 + 8 * 1024;
-const LARGE_BUDGET: usize = 4 * 1024 * 1024;
-const MAX_IDLE_LARGE: usize = 16;
+const LARGE_BUDGET: usize = 8 * 1024 * 1024;
+const MAX_IDLE_LARGE: usize = 64;
 /// 分片数(2 的幂,轮转指针位与即可)。
 const SHARDS: usize = 8;
 
@@ -92,9 +92,9 @@ impl PoolLimits {
 
 /// 根据可用物理/容器内存与环境变量计算全局池水位。
 ///
-/// - `>= 4 GiB` 或未知内存:满档(small=8.5MiB/128槽, large=4MiB/16槽);
-/// - `2..4 GiB`:居中档(small=4.25MiB/64槽, large=4MiB/16槽);
-/// - `< 2 GiB`(如 1GB VPS / 低配容器):紧凑档(small=2.1MiB/32槽, large=2MiB/8槽)。
+/// - `>= 4 GiB` 或未知内存:满档(small=8MiB/128槽, large=8MiB/64槽);
+/// - `2..4 GiB`:居中档(small=4MiB/64槽, large=4MiB/32槽);
+/// - `< 2 GiB`(如 1GB VPS / 低配容器):紧凑档(small=2MiB/32槽, large=2MiB/16槽)。
 /// - `RH_POOL_LARGE_MB` / `RH_POOL_SMALL_MB` 显式覆盖优先,严格钳制在静态上界内。
 fn resolve_limits(
     mem_bytes: Option<u64>,
@@ -104,13 +104,13 @@ fn resolve_limits(
     const GIB: u64 = 1024 * 1024 * 1024;
     let mut lim = match mem_bytes {
         Some(m) if m < 2 * GIB => PoolLimits {
-            small_per_shard: 4, // 32 × 68KiB ≈ 2.1 MiB
-            large_per_shard: 1, // 8 × 260KiB ≈ 2 MiB
+            small_per_shard: 4, // 32 × 64KiB = 2 MiB
+            large_per_shard: 2, // 16 × 128KiB = 2 MiB
             large_budget: 2 * 1024 * 1024,
         },
         Some(m) if m < 4 * GIB => PoolLimits {
-            small_per_shard: 8, // 64 × 68KiB ≈ 4.25 MiB
-            large_per_shard: 2, // 16 × 260KiB ≈ 4 MiB
+            small_per_shard: 8, // 64 × 64KiB = 4 MiB
+            large_per_shard: 4, // 32 × 128KiB = 4 MiB
             large_budget: 4 * 1024 * 1024,
         },
         _ => PoolLimits::default_full(),
@@ -122,8 +122,8 @@ fn resolve_limits(
         lim.large_per_shard = if mb == 0 {
             0
         } else {
-            // 按主力 256KiB 块折算每片槽数,且不超过栈数组上界 MAX_LARGE_PER_SHARD
-            (mb * 4).div_ceil(SHARDS).clamp(1, MAX_LARGE_PER_SHARD)
+            // 按主力 128KiB Staging 块折算每片槽数(每 MiB 8 块),且不超过栈数组上界
+            (mb * 8).div_ceil(SHARDS).clamp(1, MAX_LARGE_PER_SHARD)
         };
     }
 
@@ -352,7 +352,12 @@ impl Pool {
             }
             #[cfg(any(test, feature = "test-probes"))]
             self.allocations.fetch_add(1, Ordering::Relaxed);
-            return BytesMut::with_capacity(min.max(LARGE_CLASS));
+            let alloc_cap = if min <= STAGING_CLASS {
+                STAGING_CLASS
+            } else {
+                min.max(LARGE_CLASS)
+            };
+            return BytesMut::with_capacity(alloc_cap);
         }
         if min > CLASS_MAX {
             // 池内条目容量恒 ≤ CLASS_MAX,必然 miss:跳过扫描,避免
@@ -774,12 +779,12 @@ mod tests {
         const GIB: u64 = 1024 * 1024 * 1024;
         let small_vps = resolve_limits(Some(GIB), None, None);
         assert_eq!(small_vps.large_budget, 2 * 1024 * 1024);
-        assert_eq!(small_vps.large_per_shard, 1);
+        assert_eq!(small_vps.large_per_shard, 2);
         assert_eq!(small_vps.small_per_shard, 4);
 
         let mid = resolve_limits(Some(3 * GIB), None, None);
         assert_eq!(mid.large_budget, 4 * 1024 * 1024);
-        assert_eq!(mid.large_per_shard, 2);
+        assert_eq!(mid.large_per_shard, 4);
         assert_eq!(mid.small_per_shard, 8);
 
         let big = resolve_limits(Some(16 * GIB), None, None);

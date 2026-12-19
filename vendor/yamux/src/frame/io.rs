@@ -51,10 +51,10 @@ pub(crate) const MAX_FRAME_BODY_LEN: usize = crate::MIB;
 /// 不阻塞 WU 回程节奏的形态。
 const READ_RESERVE: usize = 64 * 1024;
 
-/// Staging 批量接收池化初始容量(68 KiB = 64 KiB + 4 KiB 帧头/页对齐余量,
-/// 与 `crate::pool::SMALL_CLASS` 一致,单帧 64 KiB 独占底盘且与 `UpReader(64 KiB)`
-/// 100% 互通,杜绝 260 KiB 大底盘被多流切分后乱序释放无法回池导致的 mimalloc 膨胀)。
-const STAGING_POOL_CAP: usize = crate::pool::SMALL_CLASS;
+/// Staging 批量接收池化初始容量(128 KiB,与 `crate::pool::STAGING_CLASS` 一致):
+/// 留足 64 KiB 余量承接连续小/中帧零换盘,同时单帧 64 KiB 主力帧不跨多流切分,
+/// 且处于 mimalloc medium 页级(≤ 128 KiB)。
+const STAGING_POOL_CAP: usize = crate::pool::STAGING_CLASS;
 
 /// 小帧 copy-out 阈值(≤ READ_RESERVE)。goal-repair C1:帧体不完整时
 /// staging 按 `missing.max(READ_RESERVE)` 预留,交错大帧会驱动 backing
@@ -1719,14 +1719,14 @@ mod tests {
         let orig_cap = st.buf.capacity();
         assert_eq!(orig_cap, STAGING_POOL_CAP);
 
-        st.buf.resize(50 * 1024, 0x11);
+        st.buf.resize(80 * 1024, 0x11);
         st.zeroed = st.buf.len();
-        let f1 = st.split_to(16 * 1024);
-        let f2 = st.split_to(16 * 1024);
-        let f3 = st.split_to(16 * 1024);
-        // 剩余 2KiB 留在 st.buf 中:当前剩余容量 < READ_RESERVE,
-        // 但复卷至底盘起点后 2KiB + 64KiB = 66KiB ≤ 68KiB(STAGING_POOL_CAP) 可原地回收。
-        assert_eq!(st.len(), 2 * 1024);
+        let f1 = st.split_to(24 * 1024);
+        let f2 = st.split_to(24 * 1024);
+        let f3 = st.split_to(24 * 1024);
+        // 剩余 8KiB 留在 st.buf 中:当前剩余容量(56-8=48KiB) < READ_RESERVE(64KiB),
+        // 复卷至底盘起点后 8KiB + 64KiB = 72KiB ≤ 128KiB(STAGING_POOL_CAP) 可原地回收。
+        assert_eq!(st.len(), 8 * 1024);
         assert!(st.buf.capacity() - st.len() < READ_RESERVE);
         drop((f1, f2, f3));
 
@@ -1734,11 +1734,11 @@ mod tests {
         assert_eq!(
             st.buf.as_ptr(),
             base_ptr,
-            "独占底盘时 reserve 必须原地 try_reclaim 复用原 68KiB 内存"
+            "独占底盘时 reserve 必须原地 try_reclaim 复用原 128KiB 内存"
         );
         assert_eq!(st.buf.capacity(), STAGING_POOL_CAP);
-        assert_eq!(st.len(), 2 * 1024);
-        assert_eq!(st.zeroed, 2 * 1024);
+        assert_eq!(st.len(), 8 * 1024);
+        assert_eq!(st.zeroed, 8 * 1024);
 
         // 2. 超大帧(> STAGING_POOL_CAP)后回归常规读:不得永久钉住超大底盘
         let mut big = Staging::new();
