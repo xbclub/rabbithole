@@ -6,7 +6,8 @@
 //! - pending_requests:request_id 一次性消费,10s 过期。
 
 use rh_protocol::message::ServerMessage;
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -54,6 +55,111 @@ pub enum RequestPurpose {
     RelayProxy { proxy_id: u64, compress: bool },
 }
 
+/// 在途数据通道请求表:HashMap O(1) 索引 + 最小堆按过期时刻升序弹出。
+///
+/// 消除此前 `BTreeMap::extract_if` 每次插入全表 O(P) 扫描导致 4096 并发突发退化
+/// 为 O(P^2) 持锁争用的问题;同时用 `std::sync::Mutex` 替代无 `.await` 的异步锁。
+#[derive(Default)]
+pub struct PendingTable {
+    map: HashMap<u64, PendingRequest>,
+    /// 可能含已消费/已覆写条目的陈旧槽位,弹出时对照 map 校验并惰性跳过。
+    expiry: BinaryHeap<Reverse<(Instant, u64)>>,
+}
+
+impl PendingTable {
+    pub fn insert(&mut self, id: u64, req: PendingRequest) {
+        let expires = req.expires;
+        self.map.insert(id, req);
+        self.expiry.push(Reverse((expires, id)));
+        // 惰性压缩:已消费槽位积累过多时按存活项重建堆,保证摊还 O(1) 与有界内存。
+        if self.expiry.len() > self.map.len().saturating_mul(2).max(256) {
+            self.compact_expiry();
+        }
+    }
+
+    pub fn remove(&mut self, id: &u64) -> Option<PendingRequest> {
+        let removed = self.map.remove(id);
+        if self.map.is_empty() && self.expiry.capacity() > 1024 {
+            self.expiry.clear();
+            self.expiry.shrink_to(256);
+            self.map.shrink_to(256);
+        }
+        removed
+    }
+
+    pub fn extract_expired(&mut self, now: Instant) -> Vec<PendingRequest> {
+        let mut expired = Vec::new();
+        while let Some(&Reverse((exp, id))) = self.expiry.peek() {
+            if exp > now {
+                break;
+            }
+            self.expiry.pop();
+            // 仅当 map 中仍存在该 id 且其当前 expires 确实 <= now 时摘除:
+            // 若同 id 已被覆写为更晚的 expires,此处跳过旧堆项,不误删新项。
+            let is_expired = self.map.get(&id).is_some_and(|v| v.expires <= now);
+            if is_expired {
+                if let Some(v) = self.map.remove(&id) {
+                    expired.push(v);
+                }
+            }
+        }
+        if self.map.is_empty() && self.expiry.capacity() > 1024 {
+            self.expiry.clear();
+            self.expiry.shrink_to(256);
+            self.map.shrink_to(256);
+        }
+        expired
+    }
+
+    pub fn extract_proxy(&mut self, proxy_id: u64) -> Vec<PendingRequest> {
+        let removed: Vec<PendingRequest> = self
+            .map
+            .extract_if(|_, v| {
+                matches!(
+                    v.purpose,
+                    crate::session::RequestPurpose::UdpChannel { proxy_id: id }
+                        | crate::session::RequestPurpose::RelayProxy { proxy_id: id, .. }
+                        | crate::session::RequestPurpose::TcpPool { proxy_id: id }
+                    if id == proxy_id
+                )
+            })
+            .map(|(_, v)| v)
+            .collect();
+        if self.map.is_empty() && self.expiry.capacity() > 1024 {
+            self.expiry.clear();
+            self.expiry.shrink_to(256);
+            self.map.shrink_to(256);
+        }
+        removed
+    }
+
+    pub fn has_udp_channel(&self, proxy_id: u64) -> bool {
+        self.map.values().any(
+            |p| matches!(p.purpose, RequestPurpose::UdpChannel { proxy_id: id } if id == proxy_id),
+        )
+    }
+
+    fn compact_expiry(&mut self) {
+        self.expiry.clear();
+        self.expiry
+            .extend(self.map.iter().map(|(&id, v)| Reverse((v.expires, id))));
+        if self.expiry.capacity() > self.map.len().saturating_mul(4).max(1024) {
+            self.expiry
+                .shrink_to(self.map.len().saturating_mul(2).max(256));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    pub fn contains_key(&self, id: &u64) -> bool {
+        self.map.contains_key(id)
+    }
+}
+
 pub struct Session {
     pub client_id: String,
     pub session_id: String,
@@ -77,8 +183,8 @@ pub struct Session {
     pub last_failed_resync: Mutex<Option<Instant>>,
     /// 会话内单调 request_id。
     next_request_id: AtomicU64,
-    /// 在途数据通道请求(request_id → 记录)。
-    pub pending_requests: Mutex<BTreeMap<u64, PendingRequest>>,
+    /// 在途数据通道请求(request_id → 记录;同步锁 + 最小堆 O(1) 过期清扫)。
+    pub pending_requests: std::sync::Mutex<PendingTable>,
     pub started_at: Instant,
     /// 本会话数据连接计数(限额)。
     pub data_conn_count: AtomicU64,
@@ -111,7 +217,7 @@ impl Session {
             last_sync_request: Mutex::new(None),
             last_failed_resync: Mutex::new(None),
             next_request_id: AtomicU64::new(1),
-            pending_requests: Mutex::new(BTreeMap::new()),
+            pending_requests: std::sync::Mutex::new(PendingTable::default()),
             started_at: Instant::now(),
             data_conn_count: AtomicU64::new(0),
             mux_pool: Mutex::new(None),
@@ -125,35 +231,17 @@ impl Session {
 
     /// 登记一个在途数据通道请求。
     pub async fn add_pending_request(&self, id: u64, req: PendingRequest) {
-        // 摘出过期项并**调用它们的回收钩子**。
-        //
-        // 修前只 `retain` 删掉,不通知任何记账方 —— 而 `tcp_refill` 在签发前
-        // 已 `inflight.fetch_add(1)`,只有交付或 send 失败才减。于是"客户端
-        // 在线但 10s 不回报通道"会让 inflight 永久 +1,池慢性饿死。
-        //
-        // 锁内只做摘除 + 插入,回调在锁外执行(钩子可能 await 或持别的锁)。
-        //
-        // ★清扫改为原地摘除,不再 `mem::take` + 重建整张表。
-        //
-        // 修前每登记一个请求都要把整张在途表搬进新 BTreeMap(每个节点重新
-        // 分配);`tcp_refill` 逐条签发时是 O(P) 一次,预热 N 条就是 O(N·P)。
-        //
-        // 用 `BTreeMap::extract_if` 一次遍历就把过期项**连所有权一起**移出,
-        // 不重建表、不二次查找,复杂度 O(P)。`retain` 不行 —— 它的闭包只拿
-        // `&mut V`,移不出所有权,再 `remove` 一次是白跑一趟(O(log P))。
-        // 两次加锁合并成一次。
-        //
-        // 这里刻意**没有**加"仅当 len 超过阈值才清扫"的优化:清扫是唯一
-        // 保证过期条目的回收钩子被调用的地方(交付路径只处理成功的),
-        // 跳过一次就多饿死一个池名额。
+        // 摘出过期项并调用其回收钩子(锁外执行回调,避免与钩子内部锁形成环)。
+        // 最小堆仅弹出堆顶 <= now 的条目,常态无过期时 O(1),彻底消除
+        // 4096 并发突发下每次全表扫描的 O(P^2) 持锁争用。
         let expired: Vec<PendingRequest> = {
-            let mut m = self.pending_requests.lock().await;
+            let mut tbl = self
+                .pending_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
-            let drop_list: Vec<PendingRequest> = m
-                .extract_if(.., |_, v| v.expires <= now)
-                .map(|(_, v)| v)
-                .collect();
-            m.insert(id, req);
+            let drop_list = tbl.extract_expired(now);
+            tbl.insert(id, req);
             drop_list
         };
         for mut p in expired {
@@ -163,28 +251,22 @@ impl Session {
         }
     }
 
-    /// 一次性消费 request_id;迟到/过期/未知一律 None。
+    /// 是否有该规则的在途 UDP 通道请求。
+    pub fn has_pending_udp_channel(&self, proxy_id: u64) -> bool {
+        self.pending_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_udp_channel(proxy_id)
+    }
+
     /// 失效某规则的全部在途数据通道请求(规则重建/删除的代次隔离)。
     pub async fn invalidate_proxy_requests(&self, proxy_id: u64) {
-        // 同 add_pending_request:被失效的条目也要跑回收钩子,否则规则重建/
-        // 删除时在途 CREATE 的 inflight 永久泄漏。
-        //
-        // 持锁期间原地 `extract_if` 摘除(与 add_pending_request 同型):
-        // 修前 `mem::take` + 整表搬进新 BTreeMap 再逐条重插,锁窗口与
-        // 表大小成正比,批量删除/禁用 N 条规则时是 O(N·P log P)。
         let removed: Vec<PendingRequest> = {
-            let mut m = self.pending_requests.lock().await;
-            m.extract_if(.., |_, v| {
-                matches!(
-                    v.purpose,
-                    crate::session::RequestPurpose::UdpChannel { proxy_id: id }
-                        | crate::session::RequestPurpose::RelayProxy { proxy_id: id, .. }
-                        | crate::session::RequestPurpose::TcpPool { proxy_id: id }
-                    if id == proxy_id
-                )
-            })
-            .map(|(_, v)| v)
-            .collect()
+            let mut tbl = self
+                .pending_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tbl.extract_proxy(proxy_id)
         };
         for mut p in removed {
             if let Some(f) = p.on_expire.take() {
@@ -194,18 +276,19 @@ impl Session {
     }
 
     /// 摘掉条目但**不**触发 `on_expire` 钩子(调用方自行回收资源)。
-    ///
-    /// 用于"签发失败"路径:调用方已经知道失败并会自己归还记账,
-    /// 若这里也调钩子就会双减。
     pub async fn take_pending_request_quiet(&self, id: u64) {
-        let mut m = self.pending_requests.lock().await;
-        m.remove(&id);
+        self.pending_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
 
     pub async fn take_pending_request(&self, id: u64) -> Option<PendingRequest> {
         let mut req = {
-            let mut m = self.pending_requests.lock().await;
-            m.remove(&id)?
+            self.pending_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id)?
         };
         if req.expires < Instant::now() {
             // 过期消费:同样要回收(此前直接 return None,资源无人释放)
@@ -800,7 +883,7 @@ mod pending_request_cleanup_tests {
         let sess = session();
         let hit = Arc::new(AtomicUsize::new(0));
         // 先塞一条已经过期的
-        sess.pending_requests.lock().await.insert(
+        sess.pending_requests.lock().unwrap().insert(
             1,
             PendingRequest {
                 expires: Instant::now() - std::time::Duration::from_secs(1),
@@ -818,7 +901,7 @@ mod pending_request_cleanup_tests {
             .await;
 
         assert_eq!(hit.load(Ordering::SeqCst), 1, "过期项的钩子必须被调用一次");
-        let m = sess.pending_requests.lock().await;
+        let m = sess.pending_requests.lock().unwrap();
         assert!(!m.contains_key(&1), "过期项必须被摘除");
         assert!(m.contains_key(&2), "新登记的条目必须在表内");
     }
@@ -835,7 +918,7 @@ mod pending_request_cleanup_tests {
         sess.add_pending_request(3, req(std::time::Duration::from_secs(60), hit.clone()))
             .await;
         assert_eq!(hit.load(Ordering::SeqCst), 0, "未过期项不得触发钩子");
-        let m = sess.pending_requests.lock().await;
+        let m = sess.pending_requests.lock().unwrap();
         assert_eq!(m.len(), 3, "全部未过期项都必须保留");
     }
 
@@ -845,7 +928,7 @@ mod pending_request_cleanup_tests {
         let sess = session();
         let hit = Arc::new(AtomicUsize::new(0));
         for id in 1..=5u64 {
-            sess.pending_requests.lock().await.insert(
+            sess.pending_requests.lock().unwrap().insert(
                 id,
                 PendingRequest {
                     expires: Instant::now() - std::time::Duration::from_secs(1),
@@ -862,7 +945,7 @@ mod pending_request_cleanup_tests {
         sess.add_pending_request(9, req(std::time::Duration::from_secs(60), hit.clone()))
             .await;
         assert_eq!(hit.load(Ordering::SeqCst), 5, "5 条过期项必须各调一次钩子");
-        let m = sess.pending_requests.lock().await;
+        let m = sess.pending_requests.lock().unwrap();
         assert_eq!(m.len(), 1, "只剩新登记的那条");
         assert!(m.contains_key(&9));
     }
@@ -872,10 +955,6 @@ mod pending_request_cleanup_tests {
     /// ```text
     /// cargo test -p rh-server --release pending_request_cleanup_tests::bench -- --ignored --nocapture
     /// ```
-    ///
-    /// 对比"重建整表"(修前 `mem::take` + 新 BTreeMap)与"原地摘除"
-    /// (修后 `extract_if`)。这里的耗时是**单次登记**在锁内的部分,
-    /// 不含钩子执行。
     #[tokio::test]
     #[ignore = "耗时基准,手动运行(--ignored --nocapture)"]
     async fn bench_pending_cleanup_scaling() {
@@ -883,7 +962,7 @@ mod pending_request_cleanup_tests {
             // 准备:表里 P 条未过期条目
             let sess = session();
             {
-                let mut m = sess.pending_requests.lock().await;
+                let mut m = sess.pending_requests.lock().unwrap();
                 for id in 0..p as u64 {
                     m.insert(
                         id,
@@ -910,16 +989,39 @@ mod pending_request_cleanup_tests {
         }
     }
 
-    /// 同一 id 重复登记:后写覆盖,不产生重复。
+    /// 同一 id 重复登记:后写覆盖,且较早的过期堆项不得误删被覆写的新条目。
     #[tokio::test]
     async fn reinsert_same_id_overwrites() {
         let sess = session();
         let hit = Arc::new(AtomicUsize::new(0));
-        sess.add_pending_request(1, req(std::time::Duration::from_secs(60), hit.clone()))
+        // 先塞一条已过期的 id=1,再用更晚的过期时间覆写 id=1
+        sess.pending_requests.lock().unwrap().insert(
+            1,
+            PendingRequest {
+                expires: Instant::now() - std::time::Duration::from_secs(1),
+                purpose: RequestPurpose::TcpPool { proxy_id: 1 },
+                on_expire: Some({
+                    let hit = hit.clone();
+                    Box::new(move || {
+                        hit.fetch_add(1, Ordering::SeqCst);
+                    })
+                }),
+            },
+        );
+        sess.pending_requests
+            .lock()
+            .unwrap()
+            .insert(1, req(std::time::Duration::from_secs(120), hit.clone()));
+        // 触发清扫:旧堆项到期但 id=1 已被续期,绝不得误删或误调钩子
+        sess.add_pending_request(2, req(std::time::Duration::from_secs(60), hit.clone()))
             .await;
-        sess.add_pending_request(1, req(std::time::Duration::from_secs(120), hit.clone()))
-            .await;
-        let m = sess.pending_requests.lock().await;
-        assert_eq!(m.len(), 1, "同一 id 不得重复");
+        assert_eq!(
+            hit.load(Ordering::SeqCst),
+            0,
+            "覆写后的新条目不得被旧堆项误伤"
+        );
+        let m = sess.pending_requests.lock().unwrap();
+        assert_eq!(m.len(), 2, "id=1 与 id=2 均应保留");
+        assert!(m.contains_key(&1));
     }
 }

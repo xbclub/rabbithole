@@ -1479,13 +1479,11 @@ async fn service_row_of(
         }
         None => ("disabled".into(), String::new()),
     };
-    let pool_ready = match rt.as_ref() {
-        Some(rt) => match rt.pool.lock().await.as_ref() {
-            Some(p) => p.ready.lock().await.len(),
-            None => 0,
-        },
-        None => 0,
-    };
+    let pool_ready = rt
+        .as_ref()
+        .and_then(|rt| rt.pool.get())
+        .map(|p| p.ready_len())
+        .unwrap_or(0);
     let rt_meter = rt.as_ref().map(|rt| {
         (
             rt.bytes_in.load(std::sync::atomic::Ordering::Relaxed),
@@ -3244,6 +3242,9 @@ async fn put_server_config(
                 &mut applied,
             );
             lim.pool_wait_timeout_ms = v;
+            state
+                .pool_wait_timeout_ms
+                .store(v, std::sync::atomic::Ordering::Relaxed);
         }
         // mux 顶热值同步给 transport accept 泵(新会话生效)
         state

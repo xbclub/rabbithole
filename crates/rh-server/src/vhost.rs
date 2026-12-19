@@ -1908,7 +1908,7 @@ mod tests {
             tx,
         );
         state.sessions.register(sess.clone());
-        *rt.pool.lock().await = Some(Arc::new(crate::state::TcpPool::new(4)));
+        let _ = rt.pool.set(Arc::new(crate::state::TcpPool::new(4)));
         let (a, b) = tokio::io::duplex(256 * 1024);
         let server = rh_transport::wrap_stream_as_server(Box::new(b), true, 64);
         let client = rh_transport::wrap_stream_as_client(Box::new(a), true, 64);
@@ -1917,12 +1917,9 @@ mod tests {
         // route_data_stream:1145 同款(计数 +1 随 QuotaIo 释放递减)
         sess.data_conn_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pool = rt.pool.lock().await.clone().unwrap();
+        let pool = rt.pool.get().unwrap().clone();
         // epoch 必须等于会话 epoch(claim_pool 会按它清退旧条目)
-        pool.ready
-            .lock()
-            .await
-            .push_back((1, 7, crate::control::QuotaIo::new(s, sess.clone())));
+        pool.push_ready_for_test(1, 7, crate::control::QuotaIo::new(s, sess.clone()));
         (rt, sess, chan_peer)
     }
 

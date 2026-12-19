@@ -428,7 +428,9 @@ pub async fn spawn_runtime(
         spec.kind,
         ProxyKind::Tcp | ProxyKind::Http | ProxyKind::Https | ProxyKind::TcpMux | ProxyKind::Stcp
     ) {
-        *rt.pool.lock().await = Some(Arc::new(TcpPool::new(spec.pool_size.max(1) as usize)));
+        let _ = rt
+            .pool
+            .set(Arc::new(TcpPool::new(spec.pool_size.max(1) as usize)));
     }
     // 状态:bind_error 保持(§4.1:期间照常收集客户端确认);否则按在线与否
     if !bind_error {
