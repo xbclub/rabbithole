@@ -1545,9 +1545,12 @@ const SMALL_CHUNK_SEGS: usize = 128;
 /// 里 partial_writes 已占 86%),多出的部分仍要下一轮 await 补写;
 /// 1MiB 在 10GbE + 0.1ms RTT 下约等于 0.8ms 的在途量,既能摊薄
 /// syscall,又不会把单轮写拖成"写满整个发送缓冲"的长阻塞。
-/// 下行单批冲刷字节上限默认 256 KiB(对齐主力 256 KiB 块与用户侧 `TCP_NOTSENT_LOWAT=64 KiB`),
-/// 避免 512 KiB~1 MiB 巨批冲刷制造用户口微突发与 RTT 膨胀。可经 `RH_DOWN_BATCH_BYTES` 覆盖。
-const DOWN_BATCH_BYTES: usize = 256 * 1024;
+/// 下行单批冲刷字节上限默认 1 MiB(可经 `RH_DOWN_BATCH_BYTES` 覆盖)。
+///
+/// 10GbE 消融实测显示,降至 256 KiB 会压缩满批冲刷期间的预取与回窗节奏,
+/// 导致 `4d` 下降 -670 Mbps、`16u/16d` 下降 -300 Mbps;保持 1 MiB 配合发送侧
+/// 1 MiB 字节上限队列可同时拿到 4u/4d/16u/16d 高吞吐与低 RSS。
+const DOWN_BATCH_BYTES: usize = 1024 * 1024;
 
 fn down_batch_bytes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();

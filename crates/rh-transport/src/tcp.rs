@@ -321,12 +321,12 @@ pub const USER_TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
 /// 也避免 Windows `SIO_KEEPALIVE_VALS` 在 `interval=None` 时传入 0ms。
 pub const USER_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
-/// 用户侧/目标侧转发 TCP socket 默认 `TCP_NOTSENT_LOWAT`(64 KiB)。
+/// 用户侧/目标侧转发 TCP socket 默认 `TCP_NOTSENT_LOWAT`(0 = 不设置)。
 ///
-/// 10GbE 4 流下行实测显示,未设低水位或 512 KiB 时服务端 `:20002` 用户口 `Send-Q`
-/// 仍堆积 3~14 MiB、拉高 LAN RTT 拖慢 CUBIC;设为 64 KiB 后 `4d` 吞吐提升 ~550 Mbps
-/// 且同步压低服务端/客户端峰值 RSS。可经 `RH_USER_NOTSENT_LOWAT` 覆盖(`0` = 不设置)。
-const DEFAULT_USER_NOTSENT_LOWAT: u32 = 64 * 1024;
+/// 10GbE 消融实测显示,在 4ms RTT 链路下对用户口设小值(64~512 KiB)会令内核提前进入
+/// `app_limited` 拖慢 4u/4d;默认关闭以保留完整发送跑道,保留 `RH_USER_NOTSENT_LOWAT`
+/// 供特定场景按需调优。
+const DEFAULT_USER_NOTSENT_LOWAT: u32 = 0;
 
 fn user_notsent_lowat() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -1623,10 +1623,15 @@ mod user_tcp_keepalive_tests {
             USER_TCP_KEEPALIVE_INTERVAL.as_secs() as libc::c_int
         );
         #[cfg(target_os = "linux")]
-        assert_eq!(
-            get_tcp_opt(libc::TCP_NOTSENT_LOWAT),
-            user_notsent_lowat() as libc::c_int
-        );
+        {
+            let want_lowat = user_notsent_lowat();
+            if want_lowat > 0 {
+                assert_eq!(
+                    get_tcp_opt(libc::TCP_NOTSENT_LOWAT),
+                    want_lowat as libc::c_int
+                );
+            }
+        }
     }
 
     #[test]
