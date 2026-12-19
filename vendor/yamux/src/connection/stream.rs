@@ -845,6 +845,56 @@ impl StreamWriteHalf {
         Poll::Ready(Ok(n))
     }
 
+    /// 字节切片写路径(对应 `AsyncWrite::poll_write`):先检查命令通道就绪与发送窗口,
+    /// 确认可写且算出实际写入长度 `k` 后再向池借缓冲拷贝,彻底消除 `Pending` 时的白拷贝与池流失。
+    pub fn poll_write(&mut self, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        ready!(self
+            .sender
+            .poll_ready(cx)
+            .map_err(|_| self.write_zero_err())?);
+        let (k, ack) = {
+            let mut shared = self.shared();
+            if !shared.state().can_write() {
+                return Poll::Ready(Err(self.write_zero_err()));
+            }
+            if shared.send_window() == 0 {
+                shared.writer = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let k = std::cmp::min(shared.send_window() as usize, buf.len());
+            let k = std::cmp::min(k, self.config.split_send_size);
+            shared
+                .consume_send_window(k as u32)
+                .expect("not exceed receive window");
+            let mut ack = shared.ack_pending;
+            shared.ack_pending = false;
+            if self.flag == Flag::Ack {
+                ack = true;
+            }
+            if ack {
+                shared.update_state(self.conn, self.id, State::Open { acknowledged: true });
+            }
+            (k, ack)
+        };
+        let mut bm = crate::pool::get(k);
+        bm.put_slice(&buf[..k]);
+        let body = bm.freeze();
+        let n = body.len();
+        let mut frame = Frame::data(self.id, body).expect("body <= u32::MAX").left();
+        self.add_flag(frame.header_mut());
+        if ack {
+            frame.header_mut().ack();
+        }
+        let cmd = StreamCommand::SendFrame(frame);
+        self.sender
+            .start_send(cmd)
+            .map_err(|_| self.write_zero_err())?;
+        Poll::Ready(Ok(n))
+    }
+
     /// FIN 半关闭(对应 [`AsyncWrite::poll_close`])。
     pub fn poll_close_half(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         if matches!(self.shared().state(), State::Closed) {

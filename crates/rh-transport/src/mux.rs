@@ -289,15 +289,20 @@ impl tokio::io::AsyncRead for RhMuxStreamRead {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
-            if let Some(b) = this.pending.pop_front() {
+            if let Some(mut b) = this.pending.pop_front() {
                 if b.is_empty() {
+                    recycle_chunk(b);
                     continue;
                 }
                 let k = b.len().min(buf.remaining());
                 buf.put_slice(&b[..k]);
                 if k < b.len() {
-                    // 截断余量放回队首:FIFO 先行交付的顺序不变
-                    this.pending.push_front(b.slice(k..));
+                    // 截断余量原地前进放回队首:零原子 refcount 拷贝且保持 FIFO 顺序
+                    bytes::Buf::advance(&mut b, k);
+                    this.pending.push_front(b);
+                } else {
+                    // 整块消费完毕:归还底层 Staging 大类缓冲池,闭合拆半读路径池回收
+                    recycle_chunk(b);
                 }
                 return Poll::Ready(Ok(()));
             }
@@ -317,14 +322,8 @@ impl tokio::io::AsyncWrite for RhMuxStreamWrite {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        // 池化拷贝入帧(与 vendor Stream 的 futures 字节路径同款:
-        // pool::get + put_slice + freeze,不走零拷贝队列)。部分写/
-        // Pending 时未消费字节由调用方按标准 AsyncWrite 契约重发。
-        let mut bm = pool_get(buf.len());
-        bm.put_slice(buf);
-        let mut chunk = Some(bm.freeze());
-        this.inner.poll_write_chunk(cx, &mut chunk)
+        // 先检查通道就绪与发送窗口再借池拷贝,消除 Pending 白拷贝与缓冲流失。
+        self.get_mut().inner.poll_write(cx, buf)
     }
     /// yamux 无应用层 flush:帧已入连接发送队列,由 FlushTask 统一写出。
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
@@ -860,7 +859,7 @@ pub async fn mux_relay(
     ) = match crate::split_boxed_io(a) {
         Ok((r, w)) => {
             note_mux_relay_lockless_split();
-            (Box::new(r), Box::new(w))
+            (r, w)
         }
         Err(io) => {
             note_mux_relay_split_fallback();
@@ -1054,7 +1053,7 @@ async fn pump_mux_to_mux(
 
     let mut pending: std::collections::VecDeque<Bytes> = std::collections::VecDeque::new();
     let mut pending_bytes: usize = 0;
-    let mut batch: Vec<Bytes> = Vec::with_capacity(max_segs);
+    let mut batch: Vec<Bytes> = Vec::new();
     let mut eof_seen = false;
     let mut read_err = false;
 
@@ -1270,7 +1269,7 @@ async fn pump_up<R: tokio::io::AsyncRead + Unpin>(
     // B10:批缓冲提到循环外复用(与 flush() 的 smalls 同型)。修前每轮
     // 重建 batch/prefetched —— 小流/滴流时每批只有 1 块,等于每 chunk
     // 一次 2KB 级分配,prefetched 还要额外 realloc。
-    let mut batch: Vec<Bytes> = Vec::with_capacity(UP_BATCH_SEGS);
+    let mut batch: Vec<Bytes> = Vec::new();
     let mut prefetched: Vec<Bytes> = Vec::new();
 
     loop {
@@ -1567,11 +1566,40 @@ async fn pump_down<W: tokio::io::AsyncWrite + Unpin>(
             Some(l) => Some(l.reserve(total).await),
             None => None,
         };
-        // (seg, off):当前未写起点(段索引 + 段内偏移);每轮从该点拼段
-        // 一次 writev,写出 k 后跨段烧穿推进。段数组栈上构造,零堆分配。
+        // (seg, off):当前未写起点(段索引 + 段内偏移);非 vectored 写端直接标量写,
+        // 避免每写一段就重新构造清零 [IoSlice; 128] 的 O(N^2) 退化。
         let mut seg = 0usize;
         let mut off = 0usize;
         let mut written = 0usize;
+        if !w.is_write_vectored() {
+            while written < total {
+                let slice = &chunks[seg][off..];
+                if slice.is_empty() {
+                    seg += 1;
+                    off = 0;
+                    continue;
+                }
+                match w.write(slice).await {
+                    Ok(0) => return false,
+                    Ok(k) => {
+                        if k > slice.len() {
+                            return false;
+                        }
+                        written += k;
+                        if let Some(r) = res.as_mut() {
+                            r.consume(k);
+                        }
+                        off += k;
+                        if off >= chunks[seg].len() {
+                            seg += 1;
+                            off = 0;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+            return true;
+        }
         while written < total {
             let mut slices = [IoSlice::new(&[]); SMALL_CHUNK_SEGS];
             let mut nsegs = 0usize;
@@ -1653,8 +1681,8 @@ async fn pump_down<W: tokio::io::AsyncWrite + Unpin>(
     let mut wr_cnt: u64 = 0;
     let mut by_bytes: u64 = 0;
     let mut wr_slow: u64 = 0;
-    // B10:批缓冲循环外复用(pump_up 同型)。
-    let mut batch: Vec<Bytes> = Vec::with_capacity(SMALL_CHUNK_SEGS);
+    // B10:批缓冲循环外复用(惰性分配,4096 并发空闲/滴流连接零预占)。
+    let mut batch: Vec<Bytes> = Vec::new();
     let clean = 'outer: loop {
         let __t0 = if pump_diag::enabled() {
             Some(std::time::Instant::now())
@@ -2997,7 +3025,9 @@ impl YamuxMultiplexerPool {
     /// open_stream 的实现本体:成功返回时附带落点成员 id。
     async fn open_stream_inner(&self, scope: Option<u64>) -> io::Result<(BoxedIo, u64)> {
         loop {
-            let (alive, prefix_pending) = {
+            // 读锁内直接完成最小负载选点,只 clone 1 个选中成员 Arc,
+            // 消除每开流临时 Vec 堆分配与多余的 K-1 次 Arc 原子计数。
+            let (chosen, prefix_pending) = {
                 let ms = self.inner.members.read().await;
                 let limit = self
                     .inner
@@ -3005,17 +3035,77 @@ impl YamuxMultiplexerPool {
                     .load(Ordering::Acquire)
                     .min(ms.len());
                 let prefix = &ms[..limit];
-                (
-                    prefix
-                        .iter()
-                        .filter(|m| !m.mux.is_dead())
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                    prefix.iter().any(|m| m.mux.is_dead()),
-                )
+                let mut alive_count = 0usize;
+                let mut any_dead = false;
+                for m in prefix {
+                    if m.mux.is_dead() {
+                        any_dead = true;
+                    } else {
+                        alive_count += 1;
+                    }
+                }
+                let picked = if alive_count == 0 {
+                    None
+                } else {
+                    let start = match scope {
+                        Some(sc) => self.inner.next_scope_rr(sc),
+                        None => self.inner.rr.fetch_add(1, Ordering::Relaxed),
+                    } % alive_count;
+                    // 单遍按轮转起点顺序扫描存活成员:先收集从第 start 个存活成员起的
+                    // 相对顺序(等价于原 alive[start..]+alive[..start] 的平局打破语义)。
+                    let mut best_load = usize::MAX;
+                    let mut best_member: Option<&Arc<PoolMember>> = None;
+                    let mut seen_alive = 0usize;
+                    // 第一段:alive_idx ∈ [start, alive_count)
+                    for m in prefix {
+                        if m.mux.is_dead() {
+                            continue;
+                        }
+                        if seen_alive >= start {
+                            let load = match scope {
+                                Some(sc) => m.scope_count(sc),
+                                None => m.active_streams.load(Ordering::Acquire),
+                            };
+                            if load < best_load {
+                                best_load = load;
+                                best_member = Some(m);
+                                if load == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        seen_alive += 1;
+                    }
+                    // 第二段:alive_idx ∈ [0, start)
+                    if best_load > 0 && start > 0 {
+                        let mut seen2 = 0usize;
+                        for m in prefix {
+                            if m.mux.is_dead() {
+                                continue;
+                            }
+                            if seen2 >= start {
+                                break;
+                            }
+                            let load = match scope {
+                                Some(sc) => m.scope_count(sc),
+                                None => m.active_streams.load(Ordering::Acquire),
+                            };
+                            if load < best_load {
+                                best_load = load;
+                                best_member = Some(m);
+                                if load == 0 {
+                                    break;
+                                }
+                            }
+                            seen2 += 1;
+                        }
+                    }
+                    best_member.cloned()
+                };
+                (picked, any_dead)
             };
-            match alive.len() {
-                0 => {
+            match chosen {
+                None => {
                     if self.inner.dead.load(Ordering::Acquire) {
                         return Err(other("yamux pool: no live carrier"));
                     }
@@ -3068,29 +3158,7 @@ impl YamuxMultiplexerPool {
                     notified.await;
                     continue;
                 }
-                n => {
-                    let start = match scope {
-                        Some(sc) => self.inner.next_scope_rr(sc),
-                        None => self.inner.rr.fetch_add(1, Ordering::Relaxed),
-                    } % n;
-                    let mut best_idx = start;
-                    let mut best_load = usize::MAX;
-                    for i in 0..n {
-                        let idx = (start + i) % n;
-                        let candidate = &alive[idx];
-                        let load = match scope {
-                            Some(sc) => candidate.scope_count(sc),
-                            None => candidate.active_streams.load(Ordering::Acquire),
-                        };
-                        if load < best_load {
-                            best_load = load;
-                            best_idx = idx;
-                            if load == 0 {
-                                break;
-                            }
-                        }
-                    }
-                    let m = alive[best_idx].clone();
+                Some(m) => {
                     // 先取身份再移动成员:成功即死的分支会在返回前消费 m。
                     let member_id = m.id;
                     let lease = m.acquire_lease(scope);

@@ -139,17 +139,19 @@ pub async fn handle_start_forward(
     }
 
     // 压缩:端到端 snappy,两端各自 compress_stream。
-    // 残留字节:未压缩时直接前转到本地;压缩时是压缩流首块,须喂给解压器
-    let peer = if fwd.flags & forward_flags::COMPRESSED != 0 {
+    // 消费 prefix 与 fwd(不再保留至长连接结束),减少 4096 并发驻留内存。
+    let compressed = fwd.flags & forward_flags::COMPRESSED != 0;
+    drop(fwd);
+    let peer = if compressed {
         let channel = match prefix {
             Some(p) => rh_transport::PrependedIo::wrap(channel, p),
             None => channel,
         };
         rh_transport::compress_stream(channel).await
     } else {
-        if let Some(p) = &prefix {
+        if let Some(p) = prefix {
             use tokio::io::AsyncWriteExt as _;
-            if local.write_all(p).await.is_err() {
+            if local.write_all(&p).await.is_err() {
                 return Ok(());
             }
         }
@@ -192,10 +194,8 @@ pub async fn handle_start_forward(
     // B7(与 data.rs assign_forward 同式):relay_mode=copy 是同二进制 A/B
     // 开关——copy 对照轮同样关闭 chunk 快路径,避免污染 copy 对照臂
     //(benchmark/README.md:223 承诺;修前客户端只关了 splice 分支)。
-    if client_chunk_gate(
-        fwd.flags & forward_flags::COMPRESSED == 0,
-        &sess.cfg.relay_mode,
-    ) && rh_transport::mux::is_mux_stream(&peer)
+    if client_chunk_gate(!compressed, &sess.cfg.relay_mode)
+        && rh_transport::mux::is_mux_stream(&peer)
     {
         let mut p = peer;
         if let Some((b_r, b_w)) = rh_transport::mux::steal_mux_halves(&mut p) {
@@ -211,7 +211,7 @@ pub async fn handle_start_forward(
     // 时走内核 splice;计量/限速/半关闭语义与下方用户态路径一致,失败回落。
     #[cfg(target_os = "linux")]
     {
-        if sess.cfg.relay_mode != "copy" && fwd.flags & forward_flags::COMPRESSED == 0 {
+        if sess.cfg.relay_mode != "copy" && !compressed {
             let peer_tcp = rh_transport::splice::plain_tcp(&peer);
             let local_tcp = rh_transport::splice::plain_tcp(&local);
             if let (Some(p), Some(l)) = (peer_tcp, local_tcp) {
@@ -242,10 +242,7 @@ pub async fn handle_start_forward(
     // 回落后,双方均为未压缩裸 TCP 且 relay_mode != "copy" 时走 chunk_relay
     // (ReadBuf 直读 + 批量 writev + 无锁拆半 + run_relay_pair 收敛)。
     if bare_fastpath_enabled()
-        && client_chunk_gate(
-            fwd.flags & forward_flags::COMPRESSED == 0,
-            &sess.cfg.relay_mode,
-        )
+        && client_chunk_gate(!compressed, &sess.cfg.relay_mode)
         && rh_transport::plain_tcp(&peer).is_some()
         && rh_transport::plain_tcp(&local).is_some()
     {
@@ -557,7 +554,7 @@ pub async fn splice(a: BoxedIo, b: BoxedIo, bucket: Option<Arc<rh_core::ratelimi
         Ok((r, w)) => {
             #[cfg(test)]
             note_lockless_split();
-            (Box::new(r), Box::new(w))
+            (r, w)
         }
         Err(io) => {
             let (r, w) = tokio::io::split(io);
@@ -571,7 +568,7 @@ pub async fn splice(a: BoxedIo, b: BoxedIo, bucket: Option<Arc<rh_core::ratelimi
         Ok((r, w)) => {
             #[cfg(test)]
             note_lockless_split();
-            (Box::new(r), Box::new(w))
+            (r, w)
         }
         Err(io) => {
             let (r, w) = tokio::io::split(io);

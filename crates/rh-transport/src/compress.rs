@@ -64,7 +64,7 @@ pub async fn compress_stream(inner: BoxedIo) -> BoxedIo {
         Box<dyn tokio::io::AsyncRead + Send + Unpin>,
         Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
     ) = match crate::split_boxed_io(inner) {
-        Ok((r, w)) => (Box::new(r), Box::new(w)),
+        Ok((r, w)) => (r, w),
         Err(io) => {
             note_split_fallback();
             let (r, w) = tokio::io::split(io);

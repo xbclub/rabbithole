@@ -2080,13 +2080,22 @@ async fn open_data_channel(sess: Arc<ClientSession>, m: CreateDataChannel) -> an
                 return Ok(());
             }
             // TCP 语义:等待 START_FORWARD(可能延迟到用户连接);
-            // 帧后可能紧随用户数据(read_frame 缓冲),必须前传
-            let (ty, payload) = frame::read_frame(&mut stream, &mut buf).await?;
-            let leftover: Vec<u8> = buf.to_vec();
-            if ty != FrameType::START_FORWARD {
-                anyhow::bail!("expected START_FORWARD, got {ty:?}");
-            }
-            let fwd: StartForward = serde_json::from_slice(&payload)?;
+            // 握手缓冲放进独立作用域,进入长连接中继前释放 buf/payload,消除 4096 流常驻堆滞留。
+            let (fwd, leftover) = {
+                let (ty, payload) = frame::read_frame(&mut stream, &mut buf).await?;
+                if ty != FrameType::START_FORWARD {
+                    anyhow::bail!("expected START_FORWARD, got {ty:?}");
+                }
+                let fwd: StartForward = serde_json::from_slice(&payload)?;
+                let leftover: Vec<u8> = if buf.is_empty() {
+                    Vec::new()
+                } else {
+                    buf.to_vec()
+                };
+                drop(payload);
+                drop(buf);
+                (fwd, leftover)
+            };
             crate::forward::handle_start_forward(sess.clone(), stream, &spec, fwd, leftover)
                 .await?;
         }
@@ -2108,12 +2117,21 @@ async fn open_data_channel(sess: Arc<ClientSession>, m: CreateDataChannel) -> an
                 }
                 return Ok(());
             }
-            let (ty, payload) = frame::read_frame(&mut stream, &mut buf).await?;
-            let leftover: Vec<u8> = buf.to_vec();
-            if ty != FrameType::START_VISITOR_RELAY {
-                anyhow::bail!("expected START_VISITOR_RELAY, got {ty:?}");
-            }
-            let relay: StartVisitorRelay = serde_json::from_slice(&payload)?;
+            let (relay, leftover) = {
+                let (ty, payload) = frame::read_frame(&mut stream, &mut buf).await?;
+                if ty != FrameType::START_VISITOR_RELAY {
+                    anyhow::bail!("expected START_VISITOR_RELAY, got {ty:?}");
+                }
+                let relay: StartVisitorRelay = serde_json::from_slice(&payload)?;
+                let leftover: Vec<u8> = if buf.is_empty() {
+                    Vec::new()
+                } else {
+                    buf.to_vec()
+                };
+                drop(payload);
+                drop(buf);
+                (relay, leftover)
+            };
             crate::visitor_run::deliver_relay(sess.clone(), relay, stream, leftover).await;
         }
     }

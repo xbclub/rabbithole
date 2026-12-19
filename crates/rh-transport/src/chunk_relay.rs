@@ -11,7 +11,7 @@ fn split_side(
     Box<dyn AsyncWrite + Send + Unpin>,
 ) {
     match split_boxed_io(io) {
-        Ok((r, w)) => (Box::new(r), Box::new(w)),
+        Ok((r, w)) => (r, w),
         Err(io) => {
             let (r, w) = tokio::io::split(io);
             (Box::new(r), Box::new(w))
