@@ -37,6 +37,95 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use compress::compress_stream;
 
+/// 周期空闲收缩传输层全局缓冲池(若自上次调用以来无活跃 `get`,释放空闲缓冲给分配器)。
+pub fn shrink_idle_pools() -> usize {
+    yamux::pool::shrink_idle()
+}
+
+/// 解析 `/proc/self/maps` 中需要补打 `MADV_NOHUGEPAGE` 的匿名大映射(`rw-p`、无路径、
+/// `inode == 0`、大小 `>= 2 MiB`,例如启动期 mimalloc 已映射的 1 GiB arena)。
+#[cfg(any(target_os = "linux", test))]
+fn parse_anon_large_vmas(maps: &str) -> Vec<(usize, usize)> {
+    const TWO_MIB: usize = 2 * 1024 * 1024;
+    let mut out = Vec::new();
+    for line in maps.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(range) = cols.next() else { continue };
+        let Some(perms) = cols.next() else { continue };
+        let Some(_offset) = cols.next() else { continue };
+        let Some(_dev) = cols.next() else { continue };
+        let Some(inode) = cols.next() else { continue };
+        // 仅保留纯匿名映射(无 pathname)与 Linux >=5.17 PR_SET_VMA_ANON_NAME
+        // 命名匿名映射(如 mimalloc v2 的 `[anon:mimalloc]`);跳过 [stack]/[heap]/文件映射
+        if let Some(name) = cols.next() {
+            if !name.starts_with("[anon:") {
+                continue;
+            }
+        }
+        if perms != "rw-p" || inode != "0" {
+            continue;
+        }
+        let Some((s_hex, e_hex)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (
+            usize::from_str_radix(s_hex, 16),
+            usize::from_str_radix(e_hex, 16),
+        ) else {
+            continue;
+        };
+        if end > start && end - start >= TWO_MIB {
+            out.push((start, end - start));
+        }
+    }
+    out
+}
+
+/// 进程级禁用 Linux 透明大页(THP),防止 `THP=[always]` 宿主机把零散 4KiB 堆页
+/// 合并为 2MiB 大页导致小内存 VPS 上 RSS 虚胖。
+///
+/// 必须在单线程阶段(创建 Tokio Runtime 与任何 worker 线程之前)调用:
+/// 1. 调 `prctl(PR_SET_THP_DISABLE, 1)` 禁止后续映射晋升 THP;
+/// 2. 扫描 `/proc/self/maps` 对已存在的匿名大 VMA(如首个 mimalloc arena)补调
+///    `madvise(MADV_NOHUGEPAGE)`。
+///
+/// 逃生开关:`RH_ALLOW_THP=1` 时跳过。全部为 best-effort,失败静默忽略且绝不输出
+/// 到 stdout/stderr(避免污染 `--print-hardware-cap` 等机器可读输出)。
+#[cfg(target_os = "linux")]
+pub fn disable_thp_if_needed() {
+    if std::env::var("RH_ALLOW_THP")
+        .ok()
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    // SAFETY: prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) 为标准进程级内核提示,不访问用户指针;
+    // arg2..5 显式按 C ABI `unsigned long`(libc::c_ulong)传入,兼容 musl va_arg。
+    unsafe {
+        let _ = libc::prctl(
+            libc::PR_SET_THP_DISABLE,
+            1 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        );
+    }
+    if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+        for (start, len) in parse_anon_large_vmas(&maps) {
+            // SAFETY: 单线程启动期对本进程自有匿名 rw-p VMA 设 MADV_NOHUGEPAGE,
+            // 仅修改内核 VMA 标志,不释放/清零内存,失败静默忽略。
+            unsafe {
+                let _ = libc::madvise(start as *mut libc::c_void, len, libc::MADV_NOHUGEPAGE);
+            }
+        }
+    }
+}
+
+/// 非 Linux 平台无操作(守住 Windows/macOS 编译门禁)。
+#[cfg(not(target_os = "linux"))]
+pub fn disable_thp_if_needed() {}
+
 /// 底层 IO 对象:实现 AsyncRead + AsyncWrite + Send + Unpin 即可。
 /// `as_any` 供数据面做具体类型反射(splice 资格判定:提取裸 TCP);
 /// `into_any_box` 供按具体类型取回所有权(mux 流零拷贝路径降级判定)。
@@ -2523,5 +2612,27 @@ mod p0_split_tests {
         let mut out_u = [0u8; 5];
         ur.read_exact(&mut out_u).await.unwrap();
         assert_eq!(&out_u, b"U_456");
+    }
+
+    #[test]
+    fn parse_anon_large_vmas_filters_only_anonymous_rw_large_mappings() {
+        let sample = "\
+34f63800000-34fa3800000 rw-p 00000000 00:00 0 \n\
+48445c00000-48485c00000 rw-p 00000000 00:00 0 [anon:mimalloc]\n\
+7fe50e800000-7fe50f8ac000 r-xp 00000000 08:01 69 /usr/local/bin/rh-server\n\
+7fe50faac000-7fe50fb45000 rw-p 010ac000 08:01 69 /usr/local/bin/rh-server\n\
+7fe50e3bf000-7fe50e5c0000 rw-p 00000000 00:00 0 \n\
+7fe50d9b0000-7fe50dbb0000 ---p 00000000 00:00 0 \n\
+7fff700e7000-7fff70108000 rw-p 00000000 00:00 0 [stack]\n\
+555594d0a000-555594d0e000 rw-p 00000000 00:00 0 [heap]\n";
+        let vmas = parse_anon_large_vmas(sample);
+        assert_eq!(
+            vmas,
+            vec![
+                (0x34f63800000, 0x40000000),
+                (0x48445c00000, 0x40000000),
+                (0x7fe50e3bf000, 0x201000),
+            ]
+        );
     }
 }

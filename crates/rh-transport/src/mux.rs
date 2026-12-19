@@ -393,16 +393,29 @@ enum TryChunk {
 #[derive(Default)]
 struct UpReader {
     upgraded: bool,
-    /// 非阻塞读未就绪(Empty)时暂存的缓冲,下次调用直接复用。
+    /// 非阻塞读未就绪(Empty)时暂存的缓冲,供紧接着的 write/prefetch 复用。
     ///
     /// 修前每批收集的第一次 `try_read_chunk` 几乎总是 Empty(数据尚未
     /// 抵达,round-55 注释自证),取出的池相 256KiB/初始相 12KiB 缓冲
     /// 未消费即整个丢弃 —— 每批白付一次分配,池相缓冲流失后永不归池。
-    /// 容量不足(升级导致 cap 变化)时丢弃重取。
+    /// 而在真正进入阻塞挂起(`read_chunk` 遇 `Poll::Pending`)时,池相缓冲会
+    /// 立刻归还全局池而非滞留在 `spare` 中,避免空闲长连接各自钉死 256KiB。
     spare: Option<bytes::BytesMut>,
     /// 本读取器经池相取缓冲的次数(cfg(test) 探针:C4 断言滴流阶段 == 0)。
     #[cfg(test)]
     pool_borrows: usize,
+}
+
+impl Drop for UpReader {
+    fn drop(&mut self) {
+        if self.upgraded {
+            if let Some(bm) = self.spare.take() {
+                if bm.capacity() >= yamux::pool::MIN_RECYCLE {
+                    yamux::pool::put(bm);
+                }
+            }
+        }
+    }
 }
 
 impl UpReader {
@@ -495,6 +508,51 @@ impl UpReader {
         &mut self,
         r: &mut R,
     ) -> io::Result<Option<Bytes>> {
+        let cap = if self.upgraded {
+            up_chunk_cap()
+        } else {
+            INIT_BUF_CAP
+        };
+        // 池相(且 cap >= MIN_RECYCLE):在 poll_fn 内按需借块,遇到 Poll::Pending /
+        // EOF / Err / panic 时立刻通过 PoolReturnGuard 归还全局池,确保空闲长连接
+        // 挂起期间不钉死 256KiB 缓冲(对齐 copy.rs::read_chunk)。
+        if self.upgraded && cap >= yamux::pool::MIN_RECYCLE {
+            struct PoolReturnGuard(Option<bytes::BytesMut>);
+            impl Drop for PoolReturnGuard {
+                fn drop(&mut self) {
+                    if let Some(bm) = self.0.take() {
+                        yamux::pool::put(bm);
+                    }
+                }
+            }
+
+            return std::future::poll_fn(|cx| {
+                let mut guard = PoolReturnGuard(Some(self.acquire(cap)));
+                let bm = guard.0.as_mut().expect("bm present while polling");
+                let spare = bm.spare_capacity_mut();
+                let limit = spare.len().min(cap);
+                let mut rb = ReadBuf::uninit(&mut spare[..limit]);
+                match Pin::new(&mut *r).poll_read(cx, &mut rb) {
+                    Poll::Ready(Ok(())) => {
+                        let n = rb.filled().len();
+                        if n == 0 {
+                            return Poll::Ready(Ok(None));
+                        }
+                        let mut bm = guard.0.take().expect("bm present");
+                        // SAFETY(advance_mut):上面 poll_read 只把读端已写入的 n 字节标为
+                        // filled 并仅暴露该前缀;声称已初始化的前 n 字节确已初始化。
+                        unsafe { bm.advance_mut(n) };
+                        Poll::Ready(Ok(Some(bm.freeze())))
+                    }
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await;
+        }
+
+        // 初始相(12KiB < MIN_RECYCLE)或用户自定义极小 RH_UP_CHUNK_CAP(< 16KiB):
+        // 不入全局池,沿用本地 spare 复用避免滴流重复分配。
         struct SpareGuard<'a> {
             slot: &'a mut Option<bytes::BytesMut>,
             bm: Option<bytes::BytesMut>,
@@ -509,11 +567,6 @@ impl UpReader {
             }
         }
 
-        let cap = if self.upgraded {
-            up_chunk_cap()
-        } else {
-            INIT_BUF_CAP
-        };
         let bm = self.acquire(cap);
         let mut guard = SpareGuard {
             slot: &mut self.spare,
@@ -5827,8 +5880,28 @@ mod tests {
             }
         }
 
+        // 初始相(12KiB)遇 Pending 取消:仍保留本地 spare 复用,不进全局池
+        {
+            let mut init_reader = UpReader::default();
+            let mut pending_r = AlwaysPendingReader;
+            {
+                let fut = init_reader.read_chunk(&mut pending_r);
+                futures::pin_mut!(fut);
+                let waker = futures::task::noop_waker();
+                let mut cx = Context::from_waker(&waker);
+                assert!(fut.as_mut().poll(&mut cx).is_pending());
+            }
+            assert!(
+                init_reader.spare.is_some(),
+                "初始相(12KiB)取消时应保留本地 spare 复用"
+            );
+            assert_eq!(init_reader.pool_borrows, 0);
+        }
+
+        // 池相(升级后)对永 Pending reader poll 一次 read_chunk 后挂起/取消:
+        // 缓冲必须在 Poll::Pending 时立刻归还全局池,不得留在 reader.spare 中钉死内存;
+        // 下一次 read_chunk 应从全局池命中归还的缓冲(并发 cargo test 共享全局池,多轮取至少一次零分配命中)。
         let mut reader = UpReader::default();
-        // 先读满升级到池相(且消耗一次池借用)
         let data = vec![7u8; INIT_BUF_CAP * 2];
         let mut mem = &data[..];
         let c1 = reader.read_chunk(&mut mem).await.unwrap().unwrap();
@@ -5837,30 +5910,34 @@ mod tests {
         let _c2 = reader.read_chunk(&mut mem).await.unwrap().unwrap();
         assert_eq!(reader.pool_borrows, 1);
 
-        // 对永 Pending reader poll 一次 read_chunk 后取消,缓冲必须归还 spare
-        {
-            let mut pending_r = AlwaysPendingReader;
-            let fut = reader.read_chunk(&mut pending_r);
-            futures::pin_mut!(fut);
-            let waker = futures::task::noop_waker();
-            let mut cx = Context::from_waker(&waker);
-            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        let mut reused_without_alloc = false;
+        for _ in 0..8 {
+            {
+                let mut pending_r = AlwaysPendingReader;
+                let fut = reader.read_chunk(&mut pending_r);
+                futures::pin_mut!(fut);
+                let waker = futures::task::noop_waker();
+                let mut cx = Context::from_waker(&waker);
+                assert!(fut.as_mut().poll(&mut cx).is_pending());
+            }
+            assert!(
+                reader.spare.is_none(),
+                "池相 read_chunk 遇 Pending/取消时必须立即归还全局池,不得滞留 spare"
+            );
+
+            let allocs_before = yamux::pool::global_allocations();
+            let more = [9u8; 64];
+            let mut mem2 = &more[..];
+            let c3 = reader.read_chunk(&mut mem2).await.unwrap().unwrap();
+            assert_eq!(c3.len(), 64);
+            if yamux::pool::global_allocations() == allocs_before {
+                reused_without_alloc = true;
+                break;
+            }
         }
         assert!(
-            reader.spare.is_some(),
-            "read_chunk 取消时必须通过 SpareGuard 将未消费缓冲归还 spare"
-        );
-        let borrows_after_cancel = reader.pool_borrows;
-        assert_eq!(borrows_after_cancel, 2);
-
-        // 下一次 read_chunk 应直接复用 spare,不再触发额外 pool_borrow
-        let more = [9u8; 64];
-        let mut mem2 = &more[..];
-        let c3 = reader.read_chunk(&mut mem2).await.unwrap().unwrap();
-        assert_eq!(c3.len(), 64);
-        assert_eq!(
-            reader.pool_borrows, borrows_after_cancel,
-            "取消归还后的 spare 必须被直接复用"
+            reused_without_alloc,
+            "池相 Pending 归还后 read_chunk 必须能从全局池零新分配命中归还的缓冲"
         );
     }
 

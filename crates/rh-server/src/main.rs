@@ -274,8 +274,16 @@ fn load_control_cfgs(cfg: &config::ServerConfig) -> anyhow::Result<Vec<ServerTra
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // 必须在单线程、创建 Tokio Runtime 之前禁用 THP(避免宿主机 THP=always 合并 2MiB 大页)。
+    rh_transport::disable_thp_if_needed();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let cfg_path = std::fs::canonicalize(&cli.config)
         .map_err(|e| anyhow::anyhow!("config {:?}: {e}", cli.config))?;
@@ -354,6 +362,26 @@ async fn main() -> anyhow::Result<()> {
                 tick.tick().await;
                 lim_ip.retain_recent();
                 lim_user.retain_recent();
+            }
+        });
+    }
+    // 传输层缓冲池周期空闲收缩:连续 60s 无 get 活动时释放空闲缓冲给分配器。
+    {
+        let sd = state.shutdown.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await; // 跳过启动即刻 tick
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        let freed = rh_transport::shrink_idle_pools();
+                        if freed > 0 {
+                            tracing::debug!(freed, "idle transport buffer pool shrunk");
+                        }
+                    }
+                    _ = sd.cancelled() => break,
+                }
             }
         });
     }

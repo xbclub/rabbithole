@@ -63,8 +63,16 @@ fn rand_u64() -> u64 {
     h.finish()
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // 必须在单线程、创建 Tokio Runtime 之前禁用 THP(避免宿主机 THP=always 合并 2MiB 大页)。
+    rh_transport::disable_thp_if_needed();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     // 测试/诊断专用出口:打印硬件上限后立即退出。
     //
@@ -150,6 +158,26 @@ async fn main() -> anyhow::Result<()> {
             }
             info!("shutting down");
             sd.cancel();
+        });
+    }
+    // 传输层缓冲池周期空闲收缩:连续 60s 无 get 活动时释放空闲缓冲给分配器。
+    {
+        let sd = shutdown.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await; // 跳过启动即刻 tick
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        let freed = rh_transport::shrink_idle_pools();
+                        if freed > 0 {
+                            tracing::debug!(freed, "idle transport buffer pool shrunk");
+                        }
+                    }
+                    _ = sd.cancelled() => break,
+                }
+            }
         });
     }
 

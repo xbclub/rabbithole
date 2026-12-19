@@ -24,17 +24,17 @@
 //! 断言语义,与全局池及并行测试完全隔离,默认并行 `cargo test` 可靠通过。
 
 use bytes::BytesMut;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// 池内小类目标容量(对齐 split_send_size 默认档)。
 const CLASS: usize = 64 * 1024;
 /// 小类接收纳管的最大容量(标准类上界 = CLASS + 分配器对齐余量)。
 const CLASS_MAX: usize = CLASS + 8 * 1024;
-/// 空闲缓冲条目上限(小类,全部分片合计)。
+/// 空闲缓冲条目上限(小类,全部分片合计;也是栈上 `skipped` 数组的静态上界)。
 const MAX_IDLE: usize = 256;
 /// 归还的最小容量(过小缓冲不值得复用)。
-const MIN_RECYCLE: usize = 16 * 1024;
+pub const MIN_RECYCLE: usize = 16 * 1024;
 
 // ---- C4:大缓冲类 ----
 //
@@ -50,11 +50,153 @@ const MAX_IDLE_LARGE: usize = 64;
 /// 分片数(2 的幂,轮转指针位与即可)。
 const SHARDS: usize = 8;
 
+const MAX_SMALL_PER_SHARD: usize = MAX_IDLE / SHARDS;
+const MAX_LARGE_PER_SHARD: usize = MAX_IDLE_LARGE / SHARDS;
+
 // B3 字节上界静态锁:小类条目 capacity ≤ CLASS_MAX、条目数 ≤ MAX_IDLE,
 // 总驻留 ≤ 256 × 72KiB = 18MiB(与模块文档口径一致)。
 const _: () = assert!(MAX_IDLE * CLASS_MAX <= 20 * 1024 * 1024);
 // C4 大类的静态上界同样锁死。
 const _: () = assert!(MAX_IDLE_LARGE * LARGE_MAX <= 72 * 1024 * 1024);
+
+/// 池运行时水位上限(严格不超过静态 `MAX_SMALL_PER_SHARD` / `MAX_LARGE_PER_SHARD` / `LARGE_BUDGET`)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PoolLimits {
+    small_per_shard: usize,
+    large_per_shard: usize,
+    large_budget: usize,
+}
+
+impl PoolLimits {
+    const fn default_full() -> Self {
+        Self {
+            small_per_shard: MAX_SMALL_PER_SHARD,
+            large_per_shard: MAX_LARGE_PER_SHARD,
+            large_budget: LARGE_BUDGET,
+        }
+    }
+}
+
+/// 根据可用物理/容器内存与环境变量计算全局池水位。
+///
+/// - `>= 4 GiB` 或未知内存:保持满档(large=32MiB/64槽, small=16MiB/256槽),10GbE 压测行为零变化;
+/// - `2..4 GiB`:居中档(large=12MiB/48槽, small=8MiB/128槽);
+/// - `< 2 GiB`(如 1GB VPS / 低配容器):紧凑档(large=4MiB/16槽, small=4MiB/64槽)。
+/// - `RH_POOL_LARGE_MB` / `RH_POOL_SMALL_MB` 显式覆盖优先,严格钳制在静态上界内。
+fn resolve_limits(
+    mem_bytes: Option<u64>,
+    large_mb_env: Option<&str>,
+    small_mb_env: Option<&str>,
+) -> PoolLimits {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let mut lim = match mem_bytes {
+        Some(m) if m < 2 * GIB => PoolLimits {
+            small_per_shard: 8, // 64 × 64KiB = 4 MiB
+            large_per_shard: 2, // 16 × 256KiB = 4 MiB
+            large_budget: 4 * 1024 * 1024,
+        },
+        Some(m) if m < 4 * GIB => PoolLimits {
+            small_per_shard: 16, // 128 × 64KiB = 8 MiB
+            large_per_shard: 6,  // 48 × 256KiB = 12 MiB
+            large_budget: 12 * 1024 * 1024,
+        },
+        _ => PoolLimits::default_full(),
+    };
+
+    if let Some(mb) = large_mb_env.and_then(|s| s.trim().parse::<usize>().ok()) {
+        let mb = mb.min(LARGE_BUDGET / (1024 * 1024));
+        lim.large_budget = mb * 1024 * 1024;
+        lim.large_per_shard = if mb == 0 {
+            0
+        } else {
+            // 按主力 256KiB 块折算每片槽数,且不超过栈数组上界 MAX_LARGE_PER_SHARD
+            (mb * 4).div_ceil(SHARDS).clamp(1, MAX_LARGE_PER_SHARD)
+        };
+    }
+
+    if let Some(mb) = small_mb_env.and_then(|s| s.trim().parse::<usize>().ok()) {
+        let mb = mb.min((MAX_IDLE * CLASS) / (1024 * 1024));
+        lim.small_per_shard = if mb == 0 {
+            0
+        } else {
+            (mb * 16).div_ceil(SHARDS).clamp(1, MAX_SMALL_PER_SHARD)
+        };
+    }
+
+    lim
+}
+
+#[cfg(target_os = "linux")]
+fn detect_available_memory_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
+        s.lines().find_map(|line| {
+            let rest = line.strip_prefix("MemTotal:")?;
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            kb.checked_mul(1024)
+        })
+    });
+    // 容器环境取 min(MemTotal, cgroup 内存上限),避免 512MB 容器误按宿主机内存定档。
+    let cgroup_v2 = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let cgroup_v1 = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        // cgroup v1 无限制时常为 ~9EiB,过滤掉 >= 1PiB 的哨兵值
+        .filter(|&v| v < (1u64 << 50));
+    let cgroup = match (cgroup_v2, cgroup_v1) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    match (meminfo, cgroup) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_available_memory_bytes() -> Option<u64> {
+    None
+}
+
+fn global_limits() -> PoolLimits {
+    static LIMITS: OnceLock<PoolLimits> = OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        resolve_limits(
+            detect_available_memory_bytes(),
+            std::env::var("RH_POOL_LARGE_MB").ok().as_deref(),
+            std::env::var("RH_POOL_SMALL_MB").ok().as_deref(),
+        )
+    })
+}
+
+/// 归还前零拷贝回收 `BytesMut` 的前缀偏移并校验底层容量已完整复位。
+///
+/// **调用方契约**：调用方必须仅归还**唯一拥有**的 `BytesMut`（例如新分配/池借出
+/// 且未切分的缓冲，或经 `Bytes::try_into_mut()` 校验唯一性后得到的缓冲）。切勿直接
+/// 归还仍有存活兄弟切片的 `KIND_ARC` `BytesMut`（其 `try_reclaim` 亦返回 `false`）。
+///
+/// 根因：`Staging::split_to` 切出的末尾切片经 `try_into_mut()` 归还时，
+/// `BytesMut::clear()` 仅把 `len` 置 0、不复位 `ptr` 前缀偏移，`capacity()`
+/// 仅报告剩余尾巴长度（如 56 KiB），导致底层实占 256 KiB 的缓冲伪装成
+/// `<= CLASS_MAX` 塞满 `shards` 小类池（256 × 256 KiB = 64 MiB 永久死占）。
+///
+/// 原理（bytes 1.x）：
+/// - 唯一引用且无偏移时，首次 `try_reclaim(cap + 1)` 直接返回 `false`（快速路径）；
+/// - 经 `try_into_mut()` / `KIND_VEC::advance()` 产生的唯一引用切片恒满足
+///   `self.cap == v_capacity - offset`，首次 `try_reclaim(cap + 1)` 一步将
+///   `ptr` 归零并将 `cap` 还原为完整 `v_capacity`，随后第二次 `try_reclaim(cap + 1)`
+///   必返回 `false`；
+/// - 若第二次仍返回 `true`（如 `split_off` 中间切片 `cap < v_capacity - offset`），
+///   返回 `false` 拒收入池并直接释放，杜绝伪装容量污染池子。
+#[inline]
+fn reclaim_full(b: &mut BytesMut) -> bool {
+    b.clear();
+    if !b.try_reclaim(b.capacity().saturating_add(1)) {
+        return true;
+    }
+    !b.try_reclaim(b.capacity().saturating_add(1))
+}
 
 /// 分片聚合缓冲池实例(小类 + 大类)。
 pub(crate) struct Pool {
@@ -63,6 +205,10 @@ pub(crate) struct Pool {
     /// 大类驻留字节(粗粒度,仅用于预算判定;Relaxed 足够)。
     large_bytes: AtomicUsize,
     rotor: AtomicUsize,
+    /// 是否启用全局自适应上限(仅 `static POOL` 为 true;私有测试实例用满档)。
+    use_global_limits: bool,
+    /// 本收缩周期内是否有过 `get` 活动(热路径仅只读 load,零缓存行脏化)。
+    active: AtomicBool,
     /// 新分配计数(诊断缝:命中率回归断言用)。
     /// L-C c:cfg(any(test, feature = "test-probes")) 门控 —— 生产热路径零开销。
     #[cfg(any(test, feature = "test-probes"))]
@@ -70,7 +216,16 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
+    #[cfg(test)]
     pub(crate) const fn new() -> Self {
+        Self::new_inner(false)
+    }
+
+    const fn new_global() -> Self {
+        Self::new_inner(true)
+    }
+
+    const fn new_inner(use_global_limits: bool) -> Self {
         Pool {
             shards: [
                 Mutex::new(Vec::new()),
@@ -94,8 +249,19 @@ impl Pool {
             ],
             large_bytes: AtomicUsize::new(0),
             rotor: AtomicUsize::new(0),
+            use_global_limits,
+            active: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-probes"))]
             allocations: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn limits(&self) -> PoolLimits {
+        if self.use_global_limits {
+            global_limits()
+        } else {
+            PoolLimits::default_full()
         }
     }
 
@@ -121,6 +287,9 @@ impl Pool {
             #[cfg(any(test, feature = "test-probes"))]
             self.allocations.fetch_add(1, Ordering::Relaxed);
             return BytesMut::with_capacity(min);
+        }
+        if !self.active.load(Ordering::Relaxed) {
+            self.active.store(true, Ordering::Relaxed);
         }
         if min > CLASS_MAX && min <= LARGE_MAX {
             // C4:大缓冲类 —— 上行 256KiB 读块走这里命中,不再每块新分配。
@@ -219,18 +388,23 @@ impl Pool {
         BytesMut::with_capacity(min.max(CLASS))
     }
 
-    /// 归还缓冲;容量过小或超限(B3:字节口径上界)、或池满则丢弃(正常释放)。
-    pub(crate) fn put(&self, b: BytesMut) {
+    /// 归还缓冲;先回收切片前缀偏移拿到真实底层容量,容量过小/超限(B3)/未完整复位、
+    /// 或池满则丢弃(正常释放)。
+    pub(crate) fn put(&self, mut b: BytesMut) {
+        if !reclaim_full(&mut b) {
+            return;
+        }
+        let lim = self.limits();
         let cap = b.capacity();
         if cap > CLASS_MAX {
-            if cap > LARGE_MAX {
+            if cap > LARGE_MAX || lim.large_per_shard == 0 || lim.large_budget == 0 {
                 return;
             }
             // C4:大类归还,按总字节预算封顶。L-C b:修前 CAS 失败(并发
             // 归还竞争)无条件丢缓冲 —— 预算可能本有空间,败者被无辜
             // 丢弃;改乐观 fetch_add,超预算才回退,条目按真实余量收纳。
             let prev = self.large_bytes.fetch_add(cap, Ordering::Relaxed);
-            if prev + cap > LARGE_BUDGET {
+            if prev + cap > lim.large_budget {
                 self.large_bytes.fetch_sub(cap, Ordering::Relaxed);
                 return;
             }
@@ -241,7 +415,7 @@ impl Pool {
                     Ok(g) => g,
                     Err(e) => e.into_inner(),
                 };
-                if g.len() < MAX_IDLE_LARGE / SHARDS {
+                if g.len() < lim.large_per_shard {
                     g.push(b);
                     return;
                 }
@@ -249,18 +423,47 @@ impl Pool {
             self.large_bytes.fetch_sub(cap, Ordering::Relaxed);
             return;
         }
-        if !(MIN_RECYCLE..=CLASS_MAX).contains(&cap) {
+        if !(MIN_RECYCLE..=CLASS_MAX).contains(&cap) || lim.small_per_shard == 0 {
             return;
         }
         let start = self.rotor.fetch_add(1, Ordering::Relaxed) & (SHARDS - 1);
         for i in 0..SHARDS {
             let idx = (start + i) & (SHARDS - 1);
             let mut g = self.lock_shard(idx);
-            if g.len() < MAX_IDLE / SHARDS {
+            if g.len() < lim.small_per_shard {
                 g.push(b);
                 return;
             }
         }
+    }
+
+    /// 周期空闲收缩:仅在上次调用以来**完全无 `get` 活动**时排空所有空闲条目,
+    /// 将缓冲移到锁外释放,并严格对称扣减 `large_bytes` 避免预算泄漏。
+    /// 返回本次释放的条目数。
+    pub(crate) fn shrink_idle(&self) -> usize {
+        if self.active.swap(false, Ordering::Relaxed) {
+            return 0;
+        }
+        let mut dropped = Vec::new();
+        for idx in 0..SHARDS {
+            {
+                let mut g = self.lock_shard(idx);
+                dropped.append(&mut *g);
+            }
+            {
+                let mut g = match self.large[idx].lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                while let Some(b) = g.pop() {
+                    self.large_bytes.fetch_sub(b.capacity(), Ordering::Relaxed);
+                    dropped.push(b);
+                }
+            }
+        }
+        let n = dropped.len();
+        drop(dropped);
+        n
     }
 
     /// 新分配计数(测试诊断缝)。
@@ -270,7 +473,7 @@ impl Pool {
     }
 }
 
-static POOL: Pool = Pool::new();
+static POOL: Pool = Pool::new_global();
 
 /// 取一个容量 ≥ min 的缓冲(空内容)。见 [`Pool::get`]。
 pub fn get(min: usize) -> BytesMut {
@@ -278,8 +481,16 @@ pub fn get(min: usize) -> BytesMut {
 }
 
 /// 归还缓冲;容量过小或超限、或池满则丢弃(正常释放)。见 [`Pool::put`]。
+///
+/// 调用方必须仅传入**唯一拥有**的 `BytesMut`(如新分配/池借出且未切分,或经
+/// `Bytes::try_into_mut()` 获得),勿传入仍有存活兄弟切片的 `BytesMut`。
 pub fn put(b: BytesMut) {
     POOL.put(b)
+}
+
+/// 周期空闲收缩全局缓冲池(若自上次调用以来无活跃 `get`,释放空闲缓冲给分配器)。
+pub fn shrink_idle() -> usize {
+    POOL.shrink_idle()
 }
 
 /// 全局池新分配次数(仅 `test` / `test-probes` 探针用)。
@@ -464,5 +675,135 @@ mod tests {
             delta * 20 < total,
             "steady-state allocations {delta} for {total} ops — pool reuse broken (B2)"
         );
+    }
+
+    /// P0-1 回归:Staging 256KiB 经 split_to 切出 56KiB 末尾切片、经 try_into_mut()
+    /// 归还时,必须零拷贝回收前缀偏移还原为完整 256KiB 并进入 large 池,绝不得
+    /// 伪装成 <= CLASS_MAX 混入 shards 小类池(线上 256×256KiB=64MiB 死占根因)。
+    #[test]
+    fn put_reclaims_split_staging_buffer_to_large_class() {
+        let pool = Pool::new();
+        let mut bm = BytesMut::with_capacity(256 * 1024);
+        bm.resize(256 * 1024, 0xAB);
+        // 模拟 Staging 连续 split_to:前 200KiB 先释放,最后 56KiB 经 try_into_mut 归还
+        let head = bm.split_to(200 * 1024).freeze();
+        let tail = bm.freeze();
+        drop(head);
+        let tail_mut = tail.try_into_mut().expect("tail is now unique");
+        // 修复前此处 tail_mut.capacity() == 56KiB,直接误入 shards 小类
+        assert_eq!(tail_mut.capacity(), 56 * 1024);
+        pool.put(tail_mut);
+
+        let small_count: usize = pool.shards.iter().map(|s| s.lock().unwrap().len()).sum();
+        assert_eq!(small_count, 0, "256KiB 切片尾巴绝不得进入 shards 小类池");
+        let large_count: usize = pool.large.iter().map(|s| s.lock().unwrap().len()).sum();
+        assert_eq!(large_count, 1, "回收复位后必须进入 large 大类池");
+
+        // 大类 get(256KiB) 必须零新分配直接命中刚还原的缓冲
+        let before = pool.allocations();
+        let reused = pool.get(256 * 1024);
+        assert_eq!(pool.allocations(), before);
+        assert!(reused.capacity() >= 256 * 1024);
+    }
+
+    /// P0-1 回归:超大缓冲(> LARGE_MAX)切出的小尾巴归还时,复位后识别为超限直接丢弃,
+    /// 既不得进入 shards 也不得进入 large。
+    #[test]
+    fn put_drops_oversized_split_tail() {
+        let pool = Pool::new();
+        let mut bm = BytesMut::with_capacity(2 * 1024 * 1024);
+        bm.resize(2 * 1024 * 1024, 1);
+        let head = bm.split_to(2 * 1024 * 1024 - 48 * 1024).freeze();
+        let tail = bm.freeze();
+        drop(head);
+        let tail_mut = tail.try_into_mut().expect("tail is unique");
+        assert_eq!(tail_mut.capacity(), 48 * 1024);
+        pool.put(tail_mut);
+
+        let small_count: usize = pool.shards.iter().map(|s| s.lock().unwrap().len()).sum();
+        let large_count: usize = pool.large.iter().map(|s| s.lock().unwrap().len()).sum();
+        assert_eq!(small_count, 0, "超限缓冲切片尾巴不得入 shards");
+        assert_eq!(large_count, 0, "超限缓冲切片尾巴不得入 large");
+        assert_eq!(pool.large_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// P0-1 回归:split_off 产生的中间切片(cap < v_cap - offset)无法一步复位时直接丢弃,
+    /// 绝不以伪装容量入池。
+    #[test]
+    fn put_drops_unreclaimable_middle_split_slice() {
+        let pool = Pool::new();
+        let mut bm = BytesMut::with_capacity(256 * 1024);
+        bm.resize(256 * 1024, 2);
+        let _tail = bm.split_off(128 * 1024);
+        let _head = bm.split_to(64 * 1024);
+        drop(_tail);
+        drop(_head);
+        // 此时 bm 唯一引用,offset=64KiB, cap=64KiB < 256KiB-64KiB
+        assert_eq!(bm.capacity(), 64 * 1024);
+        pool.put(bm);
+
+        let small_count: usize = pool.shards.iter().map(|s| s.lock().unwrap().len()).sum();
+        assert_eq!(small_count, 0, "中间切片不得伪装进 shards 小类池");
+    }
+
+    /// P2 回归:自适应档位与环境变量覆盖严格钳制在静态 SLOTS 上界内。
+    #[test]
+    fn resolve_limits_tiers_and_env_clamping() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let small_vps = resolve_limits(Some(GIB), None, None);
+        assert_eq!(small_vps.large_budget, 4 * 1024 * 1024);
+        assert_eq!(small_vps.large_per_shard, 2);
+        assert_eq!(small_vps.small_per_shard, 8);
+
+        let mid = resolve_limits(Some(3 * GIB), None, None);
+        assert_eq!(mid.large_budget, 12 * 1024 * 1024);
+        assert_eq!(mid.large_per_shard, 6);
+        assert_eq!(mid.small_per_shard, 16);
+
+        let big = resolve_limits(Some(16 * GIB), None, None);
+        assert_eq!(big, PoolLimits::default_full());
+
+        let unknown = resolve_limits(None, None, None);
+        assert_eq!(unknown, PoolLimits::default_full());
+
+        // 环境变量过大时必须钳制在静态上界(绝不溢出栈数组 SLOTS)
+        let clamped = resolve_limits(Some(GIB), Some("999"), Some("999"));
+        assert_eq!(clamped, PoolLimits::default_full());
+
+        // 环境变量设 0 表示禁用对应池
+        let zero = resolve_limits(Some(16 * GIB), Some("0"), Some("0"));
+        assert_eq!(zero.large_budget, 0);
+        assert_eq!(zero.large_per_shard, 0);
+        assert_eq!(zero.small_per_shard, 0);
+    }
+
+    /// P2 回归:shrink_idle 在活跃周期不打扰池子,在空闲周期清空并把 large_bytes 精确归零。
+    #[test]
+    fn shrink_idle_clears_when_inactive_and_preserves_budget() {
+        let pool = Pool::new();
+        for _ in 0..8 {
+            pool.put(BytesMut::with_capacity(CLASS));
+            pool.put(BytesMut::with_capacity(256 * 1024));
+        }
+        // 触发一次 get 表示周期内活跃
+        let b = pool.get(256 * 1024);
+        pool.put(b);
+        assert_eq!(pool.shrink_idle(), 0, "活跃周期不得误清热池");
+
+        // 下一周期无任何 get:真空闲,应全部清空且 large_bytes 精确归零
+        let freed = pool.shrink_idle();
+        assert_eq!(freed, 16);
+        assert_eq!(
+            pool.large_bytes.load(Ordering::Relaxed),
+            0,
+            "shrink_idle 必须对称扣减 large_bytes(防 C4 预算泄漏)"
+        );
+
+        // 清空后重新 put/get 必须正常收纳复用
+        pool.put(BytesMut::with_capacity(256 * 1024));
+        let before = pool.allocations();
+        let hit = pool.get(256 * 1024);
+        assert_eq!(pool.allocations(), before);
+        assert!(hit.capacity() >= 256 * 1024);
     }
 }
