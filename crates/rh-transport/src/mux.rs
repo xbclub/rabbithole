@@ -2320,8 +2320,11 @@ fn mux_config_with_shards(max_streams: usize, shard_workers: usize) -> yamux::Co
         })
     }
 
-    /// `RH_MUX_RECV_WINDOW=<bytes>`(钳制 [256KiB, 16MiB],默认 6MiB),
-    /// 供压测与低内存部署按需收紧单流接收窗。
+    /// `RH_MUX_RECV_WINDOW=<bytes>`(钳制 [256KiB, 16MiB],默认 2MiB)。
+    ///
+    /// 10GbE 实测(6M/2M/1M/512K 消融):从 6MiB 收紧至 2MiB 后单流 1u/1d 吞吐无损
+    /// (20ms 广域网仍可跑满 800Mbps 单流),同时 16 流在途接收窗敞口从 96MiB 降至
+    /// 32MiB,大幅压低 TCP/TLS/WS 峰值 RSS 并改善 4 流下行排队。
     fn recv_window_override() -> usize {
         static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *V.get_or_init(|| {
@@ -2329,7 +2332,7 @@ fn mux_config_with_shards(max_streams: usize, shard_workers: usize) -> yamux::Co
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .map(|n| n.clamp(256 * 1024, 16 * 1024 * 1024))
-                .unwrap_or(6 * 1024 * 1024)
+                .unwrap_or(2 * 1024 * 1024)
         })
     }
 

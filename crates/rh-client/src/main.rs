@@ -128,13 +128,17 @@ fn rand_u64() -> u64 {
 fn main() -> anyhow::Result<()> {
     // 必须在单线程、创建 Tokio Runtime 之前禁用 THP(避免宿主机 THP=always 合并 2MiB 大页)。
     rh_transport::disable_thp_if_needed();
-    tokio::runtime::Builder::new_multi_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .on_thread_park(|| {
             mi_collect_if_stale();
         })
-        .build()?
-        .block_on(async_main())
+        .build()?;
+    // 将 async_main 托管到 Tokio worker 池而非在 block_on 主线程上直跑:
+    // 控制面 run_loop 会高频 tokio::spawn(open_data_channel),若跑在主线程上,
+    // 所有任务对象会落在主线程 mimalloc 堆并在 worker 线程释放(xthread_free),
+    // 而主线程不经过 on_thread_park 也不接 handle.spawn,4096 并发后会导致 ~85 MiB 永久滞留。
+    rt.block_on(async { tokio::spawn(async_main()).await? })
 }
 
 async fn async_main() -> anyhow::Result<()> {

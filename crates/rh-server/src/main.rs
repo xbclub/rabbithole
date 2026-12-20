@@ -350,13 +350,14 @@ fn trigger_all_worker_mi_collect() {
 fn main() -> anyhow::Result<()> {
     // 必须在单线程、创建 Tokio Runtime 之前禁用 THP(避免宿主机 THP=always 合并 2MiB 大页)。
     rh_transport::disable_thp_if_needed();
-    tokio::runtime::Builder::new_multi_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .on_thread_park(|| {
             mi_collect_if_stale();
         })
-        .build()?
-        .block_on(async_main())
+        .build()?;
+    // 托管到 worker 池(理由同 rh-client:避免 block_on 主线程堆残留 xthread_free)。
+    rt.block_on(async { tokio::spawn(async_main()).await? })
 }
 
 async fn async_main() -> anyhow::Result<()> {
