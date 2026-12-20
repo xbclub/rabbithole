@@ -868,12 +868,12 @@ async fn mux_initial_window_pregrant_unlocks_single_stream() {
             written > 0,
             "初窗 256KiB 至少应容纳 3×64KiB(实际 {written},载体/实现异常)"
         );
-        eprintln!("pregrant: written={written} (唯一 WU 应授 2MiB-256KiB+1)");
+        eprintln!("pregrant: written={written} (唯一 WU 应授 6MiB-256KiB+1)");
 
         // 断言后回收 reader(abort 挂起任务,读半随任务 drop)
         reader.abort();
         assert!(
-            written >= CHUNK * 28, // ≥ 1.75MiB:钉住 2MiB 接线(修前无预授信恒 196608)
+            written >= CHUNK * 88, // ≥ 5.5MiB:钉住 6MiB 接线(回退 2MiB 接线恒 2MiB+1 必须 FAIL;修前无预授信恒 196608)
             "单流初信用必须包含预授信差额(修前 3×64KiB=196608;实际 {written})"
         );
     })
@@ -1179,7 +1179,7 @@ async fn mux_single_stream_credit_stall_under_synthetic_rtt() {
         );
         reader.abort();
         assert!(
-            written >= CHUNK * 28, // ≥ 1.75MiB:预授信生效且接线为 2MiB(修前恒 196608)
+            written >= CHUNK * 88, // ≥ 5.5MiB:预授信生效且接线为 6MiB(修前恒 196608;2MiB 接线恒 2MiB+1)
             "合成 RTT 载体上单流初信用必须跟随预授信窗口(修前 3×64KiB=196608;实际 {written})"
         );
     })
