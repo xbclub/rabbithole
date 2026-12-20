@@ -1646,6 +1646,12 @@ pub async fn dispatch_frame(
             }));
         }
         FrameType::PONG => {}
+        FrameType::SERVER_CERT => {
+            // 服务端对所有加密协议在 HELLO_ACK 后无条件发送 SERVER_CERT,
+            // 但客户端只在 secret_verified 模式下在握手阶段消费它;
+            // pin / trusted_ca / insecure 模式下该帧会落进主循环,属预期冗余帧。
+            tracing::debug!("ignored SERVER_CERT frame (not in secret_verified mode)");
+        }
         other => {
             warn!(frame = ?other, "ignored frame");
         }
@@ -4606,6 +4612,63 @@ mod dispatch_frame_try_send_tests {
             .unwrap();
 
         assert!(rx.try_recv().is_ok(), "有空位时 PING 应答必须入队");
+    }
+
+    /// 非 `secret_verified` 模式(pin / trusted_ca / insecure)下服务端仍会在
+    /// 加密协议上发送 `SERVER_CERT`,该帧落入主循环 `dispatch_frame` 时应仅记
+    /// `DEBUG`,不得打 `WARN`;未知帧仍保持 `WARN`。
+    #[test]
+    fn server_cert_in_dispatch_logs_debug_not_warn() {
+        use std::sync::Mutex as StdMutex;
+        use tracing::Level;
+        use tracing_subscriber::layer::{Context, SubscriberExt};
+        use tracing_subscriber::Layer;
+
+        struct RecordLevels(Arc<StdMutex<Vec<Level>>>);
+        impl<S: tracing::Subscriber> Layer<S> for RecordLevels {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+                self.0.lock().unwrap().push(*event.metadata().level());
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let levels = Arc::new(StdMutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(RecordLevels(levels.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let (sess, _rx) = session_with_capacity(8);
+                let sd = CancellationToken::new();
+
+                dispatch_frame(&sess, FrameType::SERVER_CERT, b"{}", &sd)
+                    .await
+                    .unwrap();
+                {
+                    let got = levels.lock().unwrap();
+                    assert!(
+                        got.contains(&Level::DEBUG),
+                        "SERVER_CERT 应记录 DEBUG, 实际: {got:?}"
+                    );
+                    assert!(
+                        !got.contains(&Level::WARN),
+                        "SERVER_CERT 不应记录 WARN, 实际: {got:?}"
+                    );
+                }
+
+                levels.lock().unwrap().clear();
+                dispatch_frame(&sess, FrameType(0xFFFF), b"", &sd)
+                    .await
+                    .unwrap();
+                let got = levels.lock().unwrap();
+                assert!(
+                    got.contains(&Level::WARN),
+                    "未知帧仍应记录 WARN, 实际: {got:?}"
+                );
+            });
+        });
     }
 }
 
