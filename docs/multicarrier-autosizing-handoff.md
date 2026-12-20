@@ -12,7 +12,7 @@
 > | RTT 自适应 | 无 | **有**:<5ms→1、5~15ms→2、>=15ms→4 |
 > | 自动路径能否到 4 | 不能 | **能**(RTT≥15ms 时) |
 >
-> **现役口径以 `README.md`「多载体池自动定容」一节与源码
+> **现役口径以 [`multicarrier-autosizing.md`](multicarrier-autosizing.md) 与源码
 > `default_carriers()` / `carriers_for_rtt()` 为准。**
 > 本文保留为设计推演与测量过程记录——其中"为什么用 BDP 而不是并发数"
 > 的论证、以及各轮被证伪的假设仍有参考价值。
