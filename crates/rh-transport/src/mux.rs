@@ -86,6 +86,7 @@ pub struct RhMuxStream {
 
 impl RhMuxStream {
     fn new(inner: yamux::Stream) -> Self {
+        crate::note_stream_activity();
         Self {
             inner: Some(inner),
             pending: None,
@@ -2319,7 +2320,20 @@ fn mux_config_with_shards(max_streams: usize, shard_workers: usize) -> yamux::Co
         })
     }
 
-    cfg.set_initial_stream_receive_window(6 * 1024 * 1024);
+    /// `RH_MUX_RECV_WINDOW=<bytes>`(钳制 [256KiB, 16MiB],默认 6MiB),
+    /// 供压测与低内存部署按需收紧单流接收窗。
+    fn recv_window_override() -> usize {
+        static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            std::env::var("RH_MUX_RECV_WINDOW")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .map(|n| n.clamp(256 * 1024, 16 * 1024 * 1024))
+                .unwrap_or(6 * 1024 * 1024)
+        })
+    }
+
+    cfg.set_initial_stream_receive_window(recv_window_override());
     // round-59:发送窗初值也设为 6MiB(修前 vendor 两处构造点都写死
     // DEFAULT_CREDIT=256KiB,与上面的接收窗配置无关)。
     //

@@ -584,6 +584,9 @@ impl ShardWorker {
                 if let Some(frame) = finalize_dropped_stream(&self.shared, sid, &s) {
                     self.shared.push_to_send(frame);
                 }
+                if self.streams.is_empty() && self.streams.capacity() > 64 {
+                    self.streams.shrink_to(64);
+                }
             }
         }
         progressed

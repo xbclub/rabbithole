@@ -1575,20 +1575,44 @@ pub async fn tcp_serve_loop_group(
 }
 
 /// 两个入口共用的实现:`cancel` 是唯一的退出条件。
+/// 单次唤醒后非阻塞批量抽干最多 `ACCEPT_BURST_CAP` 条已就绪连接再回到 `select!`,
+/// 避免 4096 并发建连洪峰下 `accept` 任务每接 1 条就排在数千个子任务后面造成建连 p99 尖刺。
 async fn tcp_serve_loop_inner(
     state: Arc<AppState>,
     rt: Arc<ProxyRuntime>,
     listener: TcpListener,
     cancel: tokio_util::sync::CancellationToken,
 ) {
+    const ACCEPT_BURST_CAP: usize = 32;
     loop {
         tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
             acc = listener.accept() => {
                 match acc {
                     Ok((sock, peer)) => {
-                        let st = state.clone();
-                        let rt2 = rt.clone();
-                        tokio::spawn(serve_tcp_user(st, rt2, sock, peer));
+                        tokio::spawn(serve_tcp_user(state.clone(), rt.clone(), sock, peer));
+                        for _ in 1..ACCEPT_BURST_CAP {
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            let next = std::future::poll_fn(|cx| match listener.poll_accept(cx) {
+                                std::task::Poll::Ready(r) => std::task::Poll::Ready(Some(r)),
+                                std::task::Poll::Pending => std::task::Poll::Ready(None),
+                            })
+                            .await;
+                            match next {
+                                Some(Ok((s2, p2))) => {
+                                    tokio::spawn(serve_tcp_user(state.clone(), rt.clone(), s2, p2));
+                                }
+                                Some(Err(e)) => {
+                                    warn!(error = %e, "tcp accept error");
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
                     }
                     Err(e) => {
                         warn!(error = %e, "tcp accept error");
@@ -1596,7 +1620,6 @@ async fn tcp_serve_loop_inner(
                     }
                 }
             }
-            _ = cancel.cancelled() => return,
         }
     }
 }

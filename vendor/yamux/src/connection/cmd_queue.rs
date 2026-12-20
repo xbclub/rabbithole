@@ -512,6 +512,9 @@ impl<T> Stream for CmdGroup<T> {
                 }
                 Step::Closed => {
                     self.slots.remove(&slot.id);
+                    if self.slots.is_empty() && self.slots.capacity() > 64 {
+                        self.slots.shrink_to(64);
+                    }
                     return Poll::Ready(Some((slot.id, None)));
                 }
                 Step::Empty => continue,

@@ -14,9 +14,11 @@ use tokio_tungstenite::tungstenite::protocol::{Message, Role};
 /// 1MiB,这里给 2MiB 留出控制帧与压缩余量。
 const WS_MAX_MESSAGE: usize = 2 * 1024 * 1024;
 const WS_MAX_FRAME: usize = 2 * 1024 * 1024;
-/// 写聚合 scratch 超过此容量且后续写为常规小包时收缩回 64KiB slab,
-/// 既防止偶发 2MiB 突发长期滞留,又保持小包连续 `split().freeze()` 零堆分配。
-const WS_SCRATCH_SHRINK_CAP: usize = 512 * 1024;
+/// 写聚合单条 WS Binary 帧上限(128 KiB):防止 yamux 1MiB writev 批直接拼成巨型 WS 帧,
+/// 避免 scratch + tungstenite 双端收发缓冲同步膨胀至 200+ MiB 峰值 RSS。
+const WS_MAX_WRITE_CHUNK: usize = 128 * 1024;
+/// 写聚合 scratch 超过此容量且后续写为常规小包时收缩回 64KiB slab。
+const WS_SCRATCH_SHRINK_CAP: usize = 128 * 1024;
 const WS_SCRATCH_BASE_CAP: usize = 64 * 1024;
 
 fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
@@ -25,8 +27,8 @@ fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
     c.max_frame_size = Some(WS_MAX_FRAME);
     // 保留 tungstenite 默认 128KiB write_buffer_size 使 WS 帧头与载荷合并为单次 TCP write
     // (实测 write_buffer_size=0 会拆成帧头/载荷双 syscall,令 RTT p99 +51%、CPU +7.6%);
-    // 仅给 max_write_buffer_size 设有界上界。
-    c.max_write_buffer_size = WS_MAX_MESSAGE * 2;
+    // 收紧 max_write_buffer_size 至 512KiB,与 WS_MAX_WRITE_CHUNK(128KiB) 配合控制峰值 RSS。
+    c.max_write_buffer_size = 512 * 1024;
     c
 }
 
@@ -215,13 +217,13 @@ struct WsIo {
     rd_buf: bytes::Bytes,
     rd_pos: usize,
     eof: bool,
-    // start_send 已接受一条消息、尚未 flush 完毕。
+    // start_send 已接受但尚未 flush 完毕的消息字节数(0 = 无在途)。
     // Sink 契约:start_send 成功即"已入队",即使后续 flush 返回 Pending;
     // 若此时向上层报 Pending,上层重试同一缓冲时不得再次 start_send,
     // 否则消息重复入队 → 对端字节流错位 → 协议错误断连。
-    send_queued: bool,
+    send_queued_len: usize,
     // B-6:写路径复用 scratch。消息载荷经 `split().freeze()` 以共享视图
-    // 移交 tungstenite(send_queued 保证至多一条在途),scratch 前移追加;
+    // 移交 tungstenite(send_queued_len 保证至多一条在途),scratch 前移追加;
     // 余量不足时 reserve 触发 bytes 1.12 的前缀回收(在途消息已 flush 即
     // 唯一持有),稳态不随写次数线性分配(修前每 ≤64KiB 块/每批一次
     // with_capacity + 整载荷拷贝)。
@@ -236,7 +238,7 @@ impl WsIo {
             rd_buf: bytes::Bytes::new(),
             rd_pos: 0,
             eof: false,
-            send_queued: false,
+            send_queued_len: 0,
             scratch: bytes::BytesMut::new(),
         }
     }
@@ -294,82 +296,97 @@ impl AsyncWrite for WsIo {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut this = self.project();
-        if !*this.send_queued {
+        if *this.send_queued_len == 0 {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
             // 先确认 sink 就绪、再拷载荷:poll_ready Pending 的窗口内零拷贝
             // 零分配。修前顺序先 split().freeze() 再 poll_ready,Pending 时
-            // 该 Bytes 直接作废,下次唤醒重试重拷整批。契约不变:send_queued
+            // 该 Bytes 直接作废,下次唤醒重试重拷整批。契约不变:send_queued_len
             // 仍只在 start_send Ok 后置位;就绪后再 start_send 同样满足
             // Sink 契约(poll_ready Ready 与 start_send 之间无其他 poll)。
             match futures::ready!(this.ws.as_mut().poll_ready(cx)) {
                 Ok(()) => {}
                 Err(e) => return Poll::Ready(Err(io::Error::other(format!("ws: {e}")))),
             }
+            let take = buf.len().min(WS_MAX_WRITE_CHUNK);
             this.scratch.clear();
             let _ = this.scratch.try_reclaim(WS_SCRATCH_SHRINK_CAP + 1);
-            if this.scratch.capacity() > WS_SCRATCH_SHRINK_CAP && buf.len() <= WS_SCRATCH_BASE_CAP {
+            if this.scratch.capacity() > WS_SCRATCH_SHRINK_CAP && take <= WS_SCRATCH_BASE_CAP {
                 *this.scratch = bytes::BytesMut::with_capacity(WS_SCRATCH_BASE_CAP);
             } else {
-                this.scratch.reserve(buf.len());
+                this.scratch.reserve(take);
             }
-            this.scratch.extend_from_slice(buf);
+            this.scratch.extend_from_slice(&buf[..take]);
             let msg = Message::Binary(this.scratch.split().freeze());
             match this.ws.as_mut().start_send(msg) {
                 // start_send 返回 Ok 即消息已被 tungstenite 接受并入队
                 //(WouldBlock 内部已被映射为 Ok),绝不重发
-                Ok(()) => *this.send_queued = true,
+                Ok(()) => *this.send_queued_len = take,
                 Err(e) => return Poll::Ready(Err(io::Error::other(format!("ws: {e}")))),
             }
         }
         // 冲刷直到完成;Pending 时上层重试会跳过 start_send 直接续冲
         match futures::ready!(this.ws.as_mut().poll_flush(cx)) {
             Ok(()) => {
-                *this.send_queued = false;
-                Poll::Ready(Ok(buf.len()))
+                let n = *this.send_queued_len;
+                *this.send_queued_len = 0;
+                Poll::Ready(Ok(n))
             }
             Err(e) => Poll::Ready(Err(io::Error::other(format!("ws flush: {e}")))),
         }
     }
-    /// B2:向量写透传。修前未覆盖,落到 tokio 默认实现——只取第一个
-    /// 非空 slice;YamuxCarrier 的批量写(poll_writev,≤33 段)在
-    /// ws/wss 载体上整批失效,每个 yamux 帧退化成 ≥2 条 WS 消息
-    /// (12B 头一条、帧体一条,各带 WS 帧头与一次 flush)。与
-    /// PrependedIo 的同型缺陷修复(lib.rs 回归测试)对齐。
+    /// B2:向量写透传(单条 WS 帧封顶 [`WS_MAX_WRITE_CHUNK`],防止 yamux 1MiB 批
+    /// 拼出巨型 WS 帧导致双端 tungstenite 缓冲峰值暴涨)。
     fn poll_write_vectored(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let mut this = self.project();
-        let total: usize = bufs.iter().map(|b| b.len()).sum();
-        if !*this.send_queued {
+        if *this.send_queued_len == 0 {
+            let total: usize = bufs.iter().map(|b| b.len()).sum();
+            if total == 0 {
+                return Poll::Ready(Ok(0));
+            }
             // 与标量写同序(见 poll_write):先 poll_ready、后拷贝拼接,
-            // Pending 窗口内不做整批拷贝与 Bytes 分配;send_queued 语义不变。
+            // Pending 窗口内不做整批拷贝与 Bytes 分配;send_queued_len 语义不变。
             match futures::ready!(this.ws.as_mut().poll_ready(cx)) {
                 Ok(()) => {}
                 Err(e) => return Poll::Ready(Err(io::Error::other(format!("ws: {e}")))),
             }
+            let take = total.min(WS_MAX_WRITE_CHUNK);
             this.scratch.clear();
             let _ = this.scratch.try_reclaim(WS_SCRATCH_SHRINK_CAP + 1);
-            if this.scratch.capacity() > WS_SCRATCH_SHRINK_CAP && total <= WS_SCRATCH_BASE_CAP {
+            if this.scratch.capacity() > WS_SCRATCH_SHRINK_CAP && take <= WS_SCRATCH_BASE_CAP {
                 *this.scratch = bytes::BytesMut::with_capacity(WS_SCRATCH_BASE_CAP);
             } else {
-                this.scratch.reserve(total);
+                this.scratch.reserve(take);
             }
+            let mut rem = take;
             for b in bufs {
-                this.scratch.extend_from_slice(b);
+                if rem == 0 {
+                    break;
+                }
+                let n = b.len().min(rem);
+                if n > 0 {
+                    this.scratch.extend_from_slice(&b[..n]);
+                    rem -= n;
+                }
             }
             let msg = Message::Binary(this.scratch.split().freeze());
             match this.ws.as_mut().start_send(msg) {
                 // start_send 返回 Ok 即消息已被 tungstenite 接受并入队,
                 // 绝不重发(与标量写同契约)
-                Ok(()) => *this.send_queued = true,
+                Ok(()) => *this.send_queued_len = take,
                 Err(e) => return Poll::Ready(Err(io::Error::other(format!("ws: {e}")))),
             }
         }
         match futures::ready!(this.ws.as_mut().poll_flush(cx)) {
             Ok(()) => {
-                *this.send_queued = false;
-                Poll::Ready(Ok(total))
+                let n = *this.send_queued_len;
+                *this.send_queued_len = 0;
+                Poll::Ready(Ok(n))
             }
             Err(e) => Poll::Ready(Err(io::Error::other(format!("ws flush: {e}")))),
         }
@@ -389,7 +406,7 @@ impl AsyncWrite for WsIo {
                 // 下一写会误以为仍有消息在途而跳过 start_send,新载荷被
                 // 静默丢弃(poll_write 被 Pending 取消 + 上层改走 flush 的
                 // 合法序列即可触发)。
-                *this.send_queued = false;
+                *this.send_queued_len = 0;
             })
             .map_err(|e| io::Error::other(format!("ws flush: {e}"))),
         )
@@ -943,5 +960,44 @@ mod tests {
         resp.extend_from_slice(&ch[..n]);
         let text = String::from_utf8_lossy(&resp);
         assert!(text.contains("404"));
+    }
+
+    #[tokio::test]
+    async fn ws_write_vectored_caps_frame_chunk_and_preserves_bytes() {
+        let (a, b) = tokio::io::duplex(512 * 1024);
+        let server =
+            tokio::spawn(async move { upgrade_server(Box::new(b), WS_PATH).await.unwrap() });
+        let mut c = client_handshake(Box::new(a), "127.0.0.1", WS_PATH)
+            .await
+            .unwrap();
+        let mut s = server.await.unwrap();
+
+        let p1 = vec![0xABu8; 100 * 1024];
+        let p2 = vec![0xCDu8; 100 * 1024];
+        let p3 = vec![0xEFu8; 100 * 1024];
+        let expected: Vec<u8> = [p1.as_slice(), p2.as_slice(), p3.as_slice()].concat();
+
+        let reader = tokio::spawn(async move {
+            let mut got = vec![0u8; 300 * 1024];
+            s.read_exact(&mut got).await.unwrap();
+            got
+        });
+
+        // 首次向量写传入 300KiB,单帧应封顶在 WS_MAX_WRITE_CHUNK(128KiB)
+        let first_n = c
+            .write_vectored(&[
+                std::io::IoSlice::new(&p1),
+                std::io::IoSlice::new(&p2),
+                std::io::IoSlice::new(&p3),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(first_n, WS_MAX_WRITE_CHUNK);
+        // 继续写完剩余字节
+        c.write_all(&expected[first_n..]).await.unwrap();
+        c.flush().await.unwrap();
+
+        let got = reader.await.unwrap();
+        assert_eq!(got, expected);
     }
 }

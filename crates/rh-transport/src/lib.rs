@@ -37,17 +37,29 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use compress::compress_stream;
 
+static STREAM_ACTIVITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 记录一次新建/接入复用流活动(热路径仅 1 次 Relaxed 读/写),
+/// 保证 4096 并发短连接(小包不经过 16KiB+ 缓冲池)也能触发空闲全线程 mimalloc 回收。
+#[inline]
+pub(crate) fn note_stream_activity() {
+    if !STREAM_ACTIVITY.load(std::sync::atomic::Ordering::Relaxed) {
+        STREAM_ACTIVITY.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// 周期空闲收缩传输层全局缓冲池(若自上次调用以来无活跃 `get`,释放空闲缓冲给分配器)。
 pub fn shrink_idle_pools() -> usize {
     shrink_idle_pools_with_activity().0
 }
 
-/// 同 [`shrink_idle_pools`],同时回报本周期 yamux 缓冲池是否仍处于活跃态。
-/// 用于上层在 `active → idle` 跃迁时即使池条目为 0(如大块溢出/池禁用)也能触发分配器回收。
+/// 同 [`shrink_idle_pools`],同时回报本周期传输层缓冲池或流创建是否仍处于活跃态。
+/// 用于上层在 `active → idle` 跃迁时即使池条目为 0(如大块溢出/小包高并发)也能触发分配器回收。
 pub fn shrink_idle_pools_with_activity() -> (usize, bool) {
     let (yamux_freed, yamux_active) = yamux::pool::shrink_idle_with_activity();
+    let stream_active = STREAM_ACTIVITY.swap(false, std::sync::atomic::Ordering::AcqRel);
     let total = yamux_freed + copy::shrink_idle() + kcp::shrink_idle_pkt_pool();
-    (total, yamux_active)
+    (total, yamux_active || stream_active)
 }
 
 /// 解析 `/proc/self/maps` 中需要补打 `MADV_NOHUGEPAGE` 的匿名大映射(`rw-p`、无路径、

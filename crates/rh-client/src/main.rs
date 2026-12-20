@@ -74,26 +74,37 @@ fn mi_collect_if_stale() -> bool {
     })
 }
 
+/// 递增回收纪元并确保全部 Tokio worker 线程真正被唤醒执行 `mi_collect(true)`(说明见 rh-server)。
 fn trigger_all_worker_mi_collect() {
-    MI_COLLECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
-    mi_collect_if_stale();
     let handle = tokio::runtime::Handle::current();
     let workers = handle.metrics().num_workers().max(1);
-    let collected = Arc::new(std::sync::atomic::AtomicUsize::new(1));
     tokio::task::spawn_blocking(move || {
-        for _wave in 0..5 {
-            if collected.load(std::sync::atomic::Ordering::Acquire) >= workers {
-                break;
-            }
-            for _ in 0..(workers * 2) {
-                let c = collected.clone();
-                handle.spawn(async move {
+        for _pass in 0..2 {
+            MI_COLLECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+            let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(workers));
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut joins = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let rem = remaining.clone();
+                let dn = done.clone();
+                joins.push(handle.spawn(async move {
                     if mi_collect_if_stale() {
-                        c.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        if rem.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                            dn.store(true, std::sync::atomic::Ordering::Release);
+                            return;
+                        }
+                        let start = std::time::Instant::now();
+                        while !dn.load(std::sync::atomic::Ordering::Acquire)
+                            && start.elapsed() < std::time::Duration::from_millis(5)
+                        {
+                            std::thread::yield_now();
+                        }
                     }
-                });
+                }));
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            done.store(true, std::sync::atomic::Ordering::Release);
+            drop(joins);
         }
     });
 }
