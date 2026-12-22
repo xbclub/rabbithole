@@ -119,7 +119,12 @@ pub async fn tcp_on_channel(
     let Some(pool) = rt.pool.get().cloned() else {
         return;
     };
-    if !pool.deliver_or_push(sess.epoch, request_id, carrier_id, stream) {
+    let (accepted, dead_filtered) =
+        pool.deliver_or_push_counted(sess.epoch, request_id, carrier_id, stream);
+    if dead_filtered > 0 {
+        state.metrics.count_tcp_pool_dead_filtered(dead_filtered);
+    }
+    if !accepted {
         return; // 旧会话晚到的通道:已在锁内拒绝并锁外关闭
     }
     // 取一补一(仅水位不足且抢到预占名额时才签发)
@@ -133,10 +138,43 @@ pub async fn tcp_on_channel(
 
 /// 获取一条到客户端的数据通道(≤ pool_wait_timeout)。
 pub async fn get_channel(state: &Arc<AppState>, rt: &Arc<ProxyRuntime>) -> Option<BoxedIo> {
+    let wait_ms = state.pool_wait_timeout_ms.load(Ordering::Relaxed);
+    get_channel_with_timeout(state, rt, wait_ms).await
+}
+
+/// 取消安全的 `TcpPool` 等待者 RAII 守卫:
+/// 防止外层 future 被取消时遗漏 `remove_waiter(waiter_id)` 或未签发前的 `release_inflight(1)`。
+struct PoolWaiterGuard {
+    pool: Arc<crate::state::TcpPool>,
+    waiter_id: u64,
+    release_inflight: bool,
+    armed: bool,
+}
+
+impl Drop for PoolWaiterGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if self.release_inflight {
+                self.pool.release_inflight(1);
+            }
+            self.pool.remove_waiter(self.waiter_id);
+        }
+    }
+}
+
+async fn get_channel_with_timeout(
+    state: &Arc<AppState>,
+    rt: &Arc<ProxyRuntime>,
+    wait_ms: u64,
+) -> Option<BoxedIo> {
     let sess = state.sessions.get(&rt.client_id)?;
     let pool = rt.pool.get()?.clone();
     // 同一同步临界区内完成 epoch 认领 + 「取就绪通道 或 原子登记 waiter 并 inflight += 1」。
-    let (waiter_id, rx) = match pool.pop_ready_or_wait(sess.epoch) {
+    let (pop_res, dead_filtered) = pool.pop_ready_or_wait_counted(sess.epoch);
+    if dead_filtered > 0 {
+        state.metrics.count_tcp_pool_dead_filtered(dead_filtered);
+    }
+    let (waiter_id, rx) = match pop_res {
         Ok(s) => {
             // 命中就绪通道立即返回给用户转发;先原子预占补池名额并同步 try_send
             // 零 spawn 入队(99.9% 无阻塞无调度延迟),仅在控制队列满时才 spawn 异步补发。
@@ -177,6 +215,12 @@ pub async fn get_channel(state: &Arc<AppState>, rt: &Arc<ProxyRuntime>) -> Optio
         }
         Err(w) => w,
     };
+    let mut guard = PoolWaiterGuard {
+        pool: pool.clone(),
+        waiter_id,
+        release_inflight: true,
+        armed: true,
+    };
     // 签发。R5:等待路径必须带过期回收钩子(inflight 已在 pop_ready_or_wait 锁内预增)。
     let pool_for_expire = pool.clone();
     let wid_for_expire = waiter_id;
@@ -194,17 +238,72 @@ pub async fn get_channel(state: &Arc<AppState>, rt: &Arc<ProxyRuntime>) -> Optio
         .await
         .is_some();
     if !issued {
-        pool.release_inflight(1);
-        pool.remove_waiter(waiter_id);
+        // Drop(guard) 统一回收 inflight 与 waiter_id
         return None;
     }
-    let wait_ms = state.pool_wait_timeout_ms.load(Ordering::Relaxed);
-    match tokio::time::timeout(Duration::from_millis(wait_ms), rx).await {
-        Ok(Ok(s)) => Some(s),
-        _ => {
-            pool.remove_waiter(waiter_id);
-            None
+    // 签发成功后 inflight 所有权移交给 pending_requests 过期钩子;守卫仍负责在取消/超时时清理 waiter_id
+    guard.release_inflight = false;
+    // 若刚才过滤掉了全部死预热流导致池空,并行异步补齐剩余 `pool.size - 1` 槽位,
+    // 避免轮换后预热池退化为逐条串行回填(R1.2)。
+    if pool.size > 1 && pool.needs_refill() {
+        let extra = pool.reserve_refill(sess.epoch);
+        if extra > 0 {
+            let st = state.clone();
+            let se = sess.clone();
+            let pid = rt.id;
+            let pl = pool.clone();
+            tokio::spawn(async move {
+                issue_refill_batch(&st, &se, pid, &pl, extra).await;
+            });
         }
+    }
+    match tokio::time::timeout(Duration::from_millis(wait_ms), rx).await {
+        Ok(Ok(s)) => {
+            guard.armed = false;
+            Some(s)
+        }
+        _ => None,
+    }
+}
+
+/// R1.2:共享的数据通道获取 + `START_FORWARD` 指派(含首次写失败时 ≤2s 限时单次重试)。
+/// 统一覆盖 `assign_forward` 与 `vhost.rs` 全部 4 处转发入口,闭合载体轮换/掉线瞬间
+/// 弹出死流的微秒级竞态窗口,同时防止离线时把等待超时翻倍到 20s。
+pub async fn acquire_assigned_channel(
+    state: &Arc<AppState>,
+    rt: &Arc<ProxyRuntime>,
+    initial_channel: Option<BoxedIo>,
+    payload: &[u8],
+) -> Option<BoxedIo> {
+    let mut channel = match initial_channel {
+        Some(ch) => ch,
+        None => get_channel(state, rt).await?,
+    };
+    if rh_protocol::write_frame(&mut channel, FrameType::START_FORWARD, payload)
+        .await
+        .is_ok()
+    {
+        return Some(channel);
+    }
+    // 立即释放死通道(归还 QuotaIo 占用)再重试一次,超时上限钳至 min(2s, pool_wait_timeout_ms)
+    drop(channel);
+    let retry_ms = state
+        .pool_wait_timeout_ms
+        .load(Ordering::Relaxed)
+        .clamp(1, 2_000);
+    let Some(mut retry_ch) = get_channel_with_timeout(state, rt, retry_ms).await else {
+        state.metrics.count_start_forward_retry(false);
+        return None;
+    };
+    if rh_protocol::write_frame(&mut retry_ch, FrameType::START_FORWARD, payload)
+        .await
+        .is_ok()
+    {
+        state.metrics.count_start_forward_retry(true);
+        Some(retry_ch)
+    } else {
+        state.metrics.count_start_forward_retry(false);
+        None
     }
 }
 
@@ -213,7 +312,7 @@ pub async fn get_channel(state: &Arc<AppState>, rt: &Arc<ProxyRuntime>) -> Optio
 pub async fn assign_forward(
     state: &Arc<AppState>,
     rt: &Arc<ProxyRuntime>,
-    mut channel: BoxedIo,
+    channel: BoxedIo,
     user: BoxedIo,
     user_src: &str,
 ) {
@@ -243,15 +342,12 @@ pub async fn assign_forward(
             return;
         }
     };
-    if rh_protocol::write_frame(&mut channel, FrameType::START_FORWARD, &payload)
-        .await
-        .is_err()
-    {
-        // G5 1/N 归因:死通道指派失败此前零留痕(单连接丢弃不落日志)
+    let Some(channel) = acquire_assigned_channel(state, rt, Some(channel), &payload).await else {
+        // G5 1/N 归因:死通道指派及单次重试均失败
         state.metrics.count_session_failure("start_forward_write");
-        debug!(proxy = rt.id, user_src = %user_src, "session failed: START_FORWARD write (dead channel)");
-        return; // 死连接:上层取下一条/重试
-    }
+        debug!(proxy = rt.id, user_src = %user_src, "session failed: START_FORWARD write (dead channel after retry)");
+        return;
+    };
     // B1:剥 QuotaIo 壳(route_data_stream 包装;仅 TcpPool→assign_forward
     // 路径)。零拷贝资格判定需要具体类型;限额占用随 quota_guard 存活至
     // 转发结束,与 QuotaIo::Drop 等价,不得提前释放。
@@ -2964,6 +3060,580 @@ mod tests {
             tags,
             vec![11, 21, 12, 22],
             "乱序扎堆入池的 [c1,c1,c2,c2] 必须按载体交错弹出为 [c1,c2,c1,c2]"
+        );
+    }
+
+    /// R1.2:`TcpPool` 弹出与入池双过滤死载体流及单流对端已 FIN 关闭的流(覆盖 `QuotaIo` 包装),
+    /// 不交付给存活 waiter、不入 ready,并正确回收 `QuotaIo` 与 `inflight` 计数。
+    #[tokio::test]
+    async fn r1_2_tcp_pool_filters_dead_carrier_and_closed_stream_on_pop_and_deliver() {
+        use crate::control::QuotaIo;
+        use crate::session::Session;
+        use crate::state::TcpPool;
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (qtx, _qrx) = tokio::sync::mpsc::channel(8);
+        let sess = Session::new(
+            "c1".into(),
+            "sid1".into(),
+            1,
+            tokio_util::sync::CancellationToken::new(),
+            qtx,
+        );
+
+        // 1) 载体 A:开 1 条流后将载体 A 关停置死
+        let (ca, sa) = tokio::io::duplex(64 * 1024);
+        let cli_a = rh_transport::wrap_stream_as_client(Box::new(ca), true, 16);
+        let srv_a = rh_transport::wrap_stream_as_server(Box::new(sa), true, 16);
+        let mut cli_sa = cli_a.open_stream().await.unwrap();
+        cli_sa.write_all(b"A").await.unwrap();
+        let srv_sa = srv_a.accept().await.unwrap();
+
+        // 2) 载体 B(保持存活):开 2 条流,其中流 B1 客户端发 FIN 关闭,流 B2 保持健康打开
+        let (cb, sb) = tokio::io::duplex(64 * 1024);
+        let cli_b = rh_transport::wrap_stream_as_client(Box::new(cb), true, 16);
+        let srv_b = rh_transport::wrap_stream_as_server(Box::new(sb), true, 16);
+        let mut cli_sb1 = cli_b.open_stream().await.unwrap();
+        cli_sb1.write_all(b"1").await.unwrap();
+        let srv_sb1 = srv_b.accept().await.unwrap();
+        let mut cli_sb2 = cli_b.open_stream().await.unwrap();
+        cli_sb2.write_all(b"2").await.unwrap();
+        let srv_sb2 = srv_b.accept().await.unwrap();
+
+        // 预先对载体 10 弹出一次,使 recent_carriers 包含 10,验证稍后过滤死载体 10 时会将其清理。
+        let (ca0, sa0) = tokio::io::duplex(64 * 1024);
+        let cli_a0 = rh_transport::wrap_stream_as_client(Box::new(ca0), true, 16);
+        let srv_a0 = rh_transport::wrap_stream_as_server(Box::new(sa0), true, 16);
+        let mut cli_sa0 = cli_a0.open_stream().await.unwrap();
+        cli_sa0.write_all(b"0").await.unwrap();
+        let srv_sa0 = srv_a0.accept().await.unwrap();
+        // 同时验证 PrependedIo 包装穿透
+        let prepended_dead_probe = rh_transport::PrependedIo::wrap(srv_sa0, b"p".to_vec());
+        assert!(!rh_transport::is_mux_stream_dead_or_closed(
+            &prepended_dead_probe
+        ));
+        let pool = TcpPool::new(4);
+        assert_eq!(pool.reserve_refill(1), 4);
+        assert_eq!(
+            pool.deliver_or_push_counted(1, 100, 10, prepended_dead_probe),
+            (true, 0)
+        );
+        let (first_pop, first_dead) = pool.pop_ready_or_wait_counted(1);
+        assert_eq!(first_dead, 0);
+        let popped_prepended = first_pop.ok().unwrap();
+        srv_a0.shutdown_all();
+        assert!(
+            rh_transport::is_mux_stream_dead_or_closed(&popped_prepended),
+            "is_mux_stream_dead_or_closed 必须穿透 PrependedIo 识别已死载体"
+        );
+        drop(popped_prepended);
+
+        assert_eq!(pool.reserve_refill(1), 1);
+        sess.data_conn_count.fetch_add(3, Ordering::Relaxed);
+        assert_eq!(
+            pool.deliver_or_push_counted(1, 1, 10, QuotaIo::new(srv_sa, sess.clone())),
+            (true, 0)
+        );
+        assert_eq!(
+            pool.deliver_or_push_counted(1, 2, 20, QuotaIo::new(srv_sb1, sess.clone())),
+            (true, 0)
+        );
+        assert_eq!(
+            pool.deliver_or_push_counted(1, 3, 20, QuotaIo::new(srv_sb2, sess.clone())),
+            (true, 0)
+        );
+
+        // 现在杀死载体 A,并仅关闭流 B1(载体 B 仍存活)
+        srv_a.shutdown_all();
+        cli_sb1.shutdown().await.unwrap();
+        // 借助同载体 B 的探针流做顺序栅栏(最多 2s,避免固定 sleep 抖动):
+        // yamux RecvWorker 顺序处理线缆帧,在 B1 的 FIN 之后发出的新流 SYN 被服务端 accept,
+        // 即证明 B1 的 FIN 已被 RecvWorker 消费并把流状态置为 RecvClosed。
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut fence = cli_b.open_stream().await.unwrap();
+            fence.write_all(b"F").await.unwrap();
+            let _srv_fence = srv_b.accept().await.unwrap();
+        })
+        .await
+        .expect("B1 FIN 应在 2s 内经 yamux RecvWorker 落地");
+
+        let (pop_res, dead_filtered) = pool.pop_ready_or_wait_counted(1);
+        assert_eq!(
+            dead_filtered, 2,
+            "应过滤掉死载体 A 与单流 FIN 的 B1 共 2 条"
+        );
+        let mut healthy = pop_res.ok().expect("必须跳过死流并返回健康流 B2");
+        let mut tag = [0u8; 1];
+        healthy.read_exact(&mut tag).await.unwrap();
+        assert_eq!(&tag, b"2", "必须命中健康流 B2");
+        assert_eq!(pool.ready_len(), 0);
+        // 死载体 10 应已从 recent_carriers 清理(仅留刚弹出的健康载体 20):
+        // 若先入 20 再入 10,由于 10 已不在 recent_carriers(rank=0)而 20 在其中(rank>=1),
+        // 下次弹出必须优先弹出 10("X")而非 FIFO 队首的 20("Y")。
+        {
+            let (mut c10, s10) = tokio::io::duplex(1024);
+            let (mut c20, s20) = tokio::io::duplex(1024);
+            c10.write_all(b"X").await.unwrap();
+            c20.write_all(b"Y").await.unwrap();
+            assert_eq!(pool.reserve_refill(1), 3);
+            assert!(pool.deliver_or_push(1, 201, 20, Box::new(s20)));
+            assert!(pool.deliver_or_push(1, 202, 10, Box::new(s10)));
+            let (p_next, _) = pool.pop_ready_or_wait_counted(1);
+            let mut first = p_next.ok().unwrap();
+            let mut b = [0u8; 1];
+            first.read_exact(&mut b).await.unwrap();
+            assert_eq!(
+                &b, b"X",
+                "死载体 10 从 recent_carriers 清理后应以 rank=0 优先于载体 20 弹出"
+            );
+            let (p_rest, _) = pool.pop_ready_or_wait_counted(1);
+            let _ = p_rest.ok().unwrap();
+        }
+        assert_eq!(
+            sess.data_conn_count.load(Ordering::Relaxed),
+            1,
+            "被过滤的 2 条 QuotaIo 必须在锁外 drop 并归还配额"
+        );
+        drop(healthy);
+        assert_eq!(sess.data_conn_count.load(Ordering::Relaxed), 0);
+
+        // 3) deliver_or_push 入池拦截已死流:不交付给存活 waiter,不入 ready,inflight 正常减 1
+        let (cc, sc) = tokio::io::duplex(64 * 1024);
+        let cli_c = rh_transport::wrap_stream_as_client(Box::new(cc), true, 16);
+        let srv_c = rh_transport::wrap_stream_as_server(Box::new(sc), true, 16);
+        let mut cli_sc = cli_c.open_stream().await.unwrap();
+        cli_sc.write_all(b"C").await.unwrap();
+        let srv_sc = srv_c.accept().await.unwrap();
+        srv_c.shutdown_all();
+
+        let (_wid, mut rx) = pool.pop_ready_or_wait(1).err().unwrap();
+        let inflight_before = pool.inflight.load(Ordering::Acquire);
+        sess.data_conn_count.fetch_add(1, Ordering::Relaxed);
+        let (acc, dead_on_deliver) =
+            pool.deliver_or_push_counted(1, 9, 30, QuotaIo::new(srv_sc, sess.clone()));
+        assert!(acc);
+        assert_eq!(dead_on_deliver, 1, "deliver_or_push 必须锁内拦截死流");
+        assert_eq!(pool.ready_len(), 0);
+        assert_eq!(pool.inflight.load(Ordering::Acquire), inflight_before - 1);
+        assert_eq!(sess.data_conn_count.load(Ordering::Relaxed), 0);
+        assert!(
+            rx.try_recv().is_err(),
+            "死流绝不得交付给正在等待的存活 waiter"
+        );
+    }
+
+    /// R1.2:`acquire_assigned_channel` 首次写 `START_FORWARD` 失败时重试 1 次成功并计数;
+    /// 客户端离线时重试等待受 ≤2s 上限截断(即便 `pool_wait_timeout_ms = 10_000`)。
+    #[tokio::test]
+    async fn r1_2_acquire_assigned_channel_retries_once_and_bounds_offline_timeout() {
+        use crate::session::Session;
+        use crate::state::TcpPool;
+
+        let db = crate::db::Db::open("sqlite::memory:").await.unwrap();
+        let state = Arc::new(AppState::new(crate::config::ServerConfig::default(), db));
+        let (qtx, _qrx) = tokio::sync::mpsc::channel(8);
+        let sess = Session::new(
+            "c-retry".into(),
+            "sid-retry".into(),
+            1,
+            tokio_util::sync::CancellationToken::new(),
+            qtx,
+        );
+        state.sessions.register(sess.clone());
+
+        let spec: rh_protocol::ProxySpec = serde_json::from_value(serde_json::json!({
+            "id": 901,
+            "name": "retry-tcp",
+            "kind": "tcp",
+            "client_id": "c-retry",
+            "target_host": "127.0.0.1",
+            "target_port": 80,
+            "bind_port": 0
+        }))
+        .unwrap();
+        let rt = Arc::new(ProxyRuntime::new(spec.id, "c-retry".into(), spec));
+        let pool = Arc::new(TcpPool::new(2));
+        let _ = rt.pool.set(pool.clone());
+
+        // 1) 首次通道已关闭,池中有 1 条健康通道 → 重试 1 次成功并记 start_forward_retry{result="ok"}
+        let (dead_ch, dead_peer) = tokio::io::duplex(64);
+        drop(dead_peer);
+        let (good_ch, mut good_peer) = tokio::io::duplex(1024);
+        assert_eq!(pool.reserve_refill(1), 2);
+        assert!(pool.deliver_or_push(1, 1, 1, Box::new(good_ch)));
+
+        let payload = b"{\"proxy_id\":901}";
+        let assigned = acquire_assigned_channel(&state, &rt, Some(Box::new(dead_ch)), payload)
+            .await
+            .expect("重试 1 次应命中健康通道并写帧成功");
+        let mut rbuf = bytes::BytesMut::with_capacity(256);
+        let (ty, got) = rh_protocol::read_frame(&mut good_peer, &mut rbuf)
+            .await
+            .unwrap();
+        assert_eq!(ty, FrameType::START_FORWARD);
+        assert_eq!(got.as_ref(), payload);
+        assert_eq!(
+            state
+                .metrics
+                .start_forward_retry_total
+                .with_label_values(&["ok"])
+                .get(),
+            1
+        );
+        drop(assigned);
+
+        // 2a) 池空且控制队列无人响应(模拟离线):`pool_wait_timeout_ms = 10_000`,
+        //     重试等待必须受 ≤2s 上限截断(而非等满 10s)
+        state.pool_wait_timeout_ms.store(10_000, Ordering::Relaxed);
+        let (dead_ch2, dead_peer2) = tokio::io::duplex(64);
+        drop(dead_peer2);
+        let t0 = Instant::now();
+        let res = acquire_assigned_channel(&state, &rt, Some(Box::new(dead_ch2)), payload).await;
+        let elapsed = t0.elapsed();
+        assert!(res.is_none());
+        assert!(
+            elapsed >= Duration::from_millis(1800) && elapsed < Duration::from_millis(2600),
+            "离线重试等待必须精确落在 2s 截断窗口内(而非立即返回或等满 10s),实际 {elapsed:?}"
+        );
+        assert_eq!(
+            state
+                .metrics
+                .start_forward_retry_total
+                .with_label_values(&["failed"])
+                .get(),
+            1
+        );
+
+        // 2b) 当 `pool_wait_timeout_ms = 150` 小于 2s 时,按较小值 150ms 截断
+        state.pool_wait_timeout_ms.store(150, Ordering::Relaxed);
+        let (dead_ch3, dead_peer3) = tokio::io::duplex(64);
+        drop(dead_peer3);
+        let t1 = Instant::now();
+        let res2 = acquire_assigned_channel(&state, &rt, Some(Box::new(dead_ch3)), payload).await;
+        let elapsed2 = t1.elapsed();
+        assert!(res2.is_none());
+        assert!(
+            elapsed2 >= Duration::from_millis(100) && elapsed2 < Duration::from_millis(600),
+            "pool_wait_timeout_ms=150 时重试等待必须按较小值截断,实际 {elapsed2:?}"
+        );
+        assert_eq!(
+            state
+                .metrics
+                .start_forward_retry_total
+                .with_label_values(&["failed"])
+                .get(),
+            2
+        );
+
+        // 3) 取消安全回归(`PoolWaiterGuard`):在等待 `rx` 期间中止 `get_channel_with_timeout`,
+        //    守卫必须摘除已取消的 waiter,后续 `deliver_or_push` 直接入 ready 而非落入死 waiter。
+        state.pool_wait_timeout_ms.store(5_000, Ordering::Relaxed);
+        {
+            let cancel_fut = get_channel_with_timeout(&state, &rt, 5_000);
+            let _ = tokio::time::timeout(Duration::from_millis(30), cancel_fut).await;
+        }
+        let (fresh_ch, _fresh_peer) = tokio::io::duplex(256);
+        assert!(pool.deliver_or_push(1, 777, 1, Box::new(fresh_ch)));
+        assert_eq!(
+            pool.ready_len(),
+            1,
+            "取消后的 waiter 必须已被 PoolWaiterGuard 摘除,新通道应进入 ready 队列"
+        );
+    }
+
+    /// R3.4(服务端真路径闭环):真实 `rh-server` 的 `AppState` + `TcpPool`(预热空闲流池) +
+    /// `QuotaIo` + `acquire_assigned_channel` + `Metrics::tcp_pool_dead_filtered` 对接多载体
+    /// 客户端池(50ms tick / 200ms TTL,真实 `drain_idle_cancel` FIN 冲刷),在持续并发流量下完成
+    /// >= 2 次 Make-Before-Break 载体轮换,验证:
+    /// 1) 全部并发请求 0 失败;
+    /// 2) 真实 `TcpPool` 死流过滤指标 `tcp_pool_dead_filtered > 0`;
+    /// 3) 静置后客户端与服务端存活载体均回归 2 且 `QuotaIo` 归零(0 泄漏)。
+    #[tokio::test]
+    async fn r3_4_real_server_tcp_pool_survives_make_before_break_rotations() {
+        use crate::control::QuotaIo;
+        use crate::session::Session;
+        use crate::state::TcpPool;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let db = crate::db::Db::open("sqlite::memory:").await.unwrap();
+        let state = Arc::new(AppState::new(crate::config::ServerConfig::default(), db));
+        let (qtx, mut qrx) = tokio::sync::mpsc::channel::<rh_protocol::ServerMessage>(128);
+        let sess = Session::new(
+            "c-r3-4-srv".into(),
+            "sid-r3-4-srv".into(),
+            1,
+            tokio_util::sync::CancellationToken::new(),
+            qtx,
+        );
+        state.sessions.register(sess.clone());
+
+        let spec: rh_protocol::ProxySpec = serde_json::from_value(serde_json::json!({
+            "id": 950,
+            "name": "r3-4-srv-tcp",
+            "kind": "tcp",
+            "client_id": "c-r3-4-srv",
+            "target_host": "127.0.0.1",
+            "target_port": 80,
+            "bind_port": 0
+        }))
+        .unwrap();
+        let rt = Arc::new(ProxyRuntime::new(spec.id, "c-r3-4-srv".into(), spec));
+        let tcp_pool = Arc::new(TcpPool::new(4));
+        let _ = rt.pool.set(tcp_pool.clone());
+
+        // 建立真实 loopback 双载体池(服务端 YamuxMultiplexerPool::new_server + 客户端 YamuxMultiplexerPool::new_client)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tcfg = rh_transport::ClientTransportConfig {
+            protocol: rh_transport::Protocol::Tcp,
+            server_addr: addr,
+            multiplex: true,
+            tls: rh_transport::TlsClientOptions::default(),
+            proxy_url: None,
+            alpn: Vec::new(),
+            connect_timeout: Duration::from_secs(5),
+            peer_cert_sink: None,
+            peer_cert_sink_all: None,
+        };
+
+        let srv_acc_init = tokio::spawn(async move {
+            let (s0, _) = listener.accept().await.unwrap();
+            let (s1, _) = listener.accept().await.unwrap();
+            let m0 = rh_transport::YamuxMultiplexer::new_server_for_test(Box::new(s0), 128);
+            let m1 = rh_transport::YamuxMultiplexer::new_server_for_test(Box::new(s1), 128);
+            (
+                listener,
+                Arc::new(rh_transport::YamuxMultiplexerPool::new_server(vec![m0, m1])),
+            )
+        });
+        let cm0 = rh_transport::dial_client_mux(&tcfg, 1).await.unwrap();
+        let cm1 = rh_transport::dial_client_mux(&tcfg, 1).await.unwrap();
+        let (listener, srv_pool) = srv_acc_init.await.unwrap();
+
+        let cli_pool = Arc::new(rh_transport::YamuxMultiplexerPool::new_client(
+            vec![cm0, cm1],
+            None,
+        ));
+        cli_pool.isolate_control_carrier(1);
+
+        let rotations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rotations_c = rotations.clone();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+
+        // 服务端后台接受轮换新载体并经 attach_carrier_with_cap 聚合进 srv_pool
+        let srv_pool_acc = srv_pool.clone();
+        let sd_acc = shutdown.clone();
+        let acc_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sd_acc.cancelled() => break,
+                    res = listener.accept() => {
+                        let Ok((sock, _)) = res else { break };
+                        let smux = rh_transport::YamuxMultiplexer::new_server_for_test(Box::new(sock), 128);
+                        let _ = srv_pool_acc.attach_carrier_with_cap(smux, 8).await;
+                        rotations_c.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+            }
+        });
+
+        let dial_tcfg = tcfg.clone();
+        let dialer: rh_transport::PoolRedial = Arc::new(move || {
+            let tc = dial_tcfg.clone();
+            Box::pin(async move { rh_transport::dial_client_mux(&tc, 1).await })
+        });
+        let mut rcfg = rh_transport::RuntimePoolConfig::new(2, 8);
+        rcfg.is_wan = true;
+        rcfg.rotate_enabled = true;
+        rcfg.elastic = false;
+        rcfg.rotate_min_lifetime = Duration::from_millis(180);
+        rcfg.rotate_max_lifetime = Duration::from_millis(180);
+        rcfg.rotate_min_streams = 0;
+        rcfg.rotate_max_streams = 0;
+        rcfg.timing.watch_tick = Duration::from_millis(50);
+        rcfg.timing.drain_settle_grace = Duration::from_millis(60);
+        rcfg.timing.idle_fin_flush_grace = Duration::from_millis(50);
+        rcfg.timing.rotate_cooldown = Duration::from_millis(40);
+        cli_pool.activate_runtime_pool(1, Some(dialer), rcfg).await;
+
+        // 模拟真实客户端响应服务端 CreateDataChannel 帧:经 cli_pool.open_stream_for_pooled 开预热流,
+        // 写 DATA_CHANNEL_HELLO,然后像真实 open_data_channel 一样 select! 等待 START_FORWARD 或 drain_tok.cancelled()!
+        let cli_pool_c = cli_pool.clone();
+        let sd_cli = shutdown.clone();
+        let cli_worker = tokio::spawn(async move {
+            while let Some(msg) = tokio::select! {
+                _ = sd_cli.cancelled() => None,
+                v = qrx.recv() => v,
+            } {
+                let rh_protocol::ServerMessage::CreateDataChannel(req) = msg else {
+                    continue;
+                };
+                let pool_k = cli_pool_c.clone();
+                tokio::spawn(async move {
+                    let Ok(mut st) = pool_k.open_stream_for_pooled(950).await else {
+                        return;
+                    };
+                    let hello = rh_protocol::message::DataChannelHello {
+                        session_id: "sid-r3-4-srv".into(),
+                        request_id: req.request_id,
+                    };
+                    if rh_protocol::write_frame(
+                        &mut st,
+                        FrameType::DATA_CHANNEL_HELLO,
+                        &serde_json::to_vec(&hello).unwrap(),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
+                    let drain_tok = rh_transport::mux_stream_drain_token(&st);
+                    let mut rbuf = bytes::BytesMut::with_capacity(256);
+                    let got = match drain_tok {
+                        Some(tok) => tokio::select! {
+                            biased;
+                            r = rh_protocol::read_frame(&mut st, &mut rbuf) => r,
+                            _ = tok.cancelled() => {
+                                let _ = st.shutdown().await;
+                                return;
+                            }
+                        },
+                        None => rh_protocol::read_frame(&mut st, &mut rbuf).await,
+                    };
+                    let Ok((FrameType::START_FORWARD, _)) = got else {
+                        return;
+                    };
+                    rh_transport::activate_mux_stream(&st);
+                    let mut echo = [0u8; 8];
+                    if st.read_exact(&mut echo).await.is_ok() {
+                        let _ = st.write_all(&echo).await;
+                        let _ = st.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        // 模拟真实服务端接受数据通道并经 `tcp_pool.deliver_or_push_counted` + `QuotaIo` 交付给 `get_channel`
+        let srv_pool_d = srv_pool.clone();
+        let state_d = state.clone();
+        let sess_d = sess.clone();
+        let tcp_pool_d = tcp_pool.clone();
+        let sd_srv = shutdown.clone();
+        let srv_data_worker = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sd_srv.cancelled() => break,
+                    res = srv_pool_d.accept_stream() => {
+                        let Ok(mut st) = res else { break };
+                        let st_ref = state_d.clone();
+                        let se_ref = sess_d.clone();
+                        let tp_ref = tcp_pool_d.clone();
+                        tokio::spawn(async move {
+                            let mut rbuf = bytes::BytesMut::with_capacity(256);
+                            let Ok((FrameType::DATA_CHANNEL_HELLO, raw)) =
+                                rh_protocol::read_frame(&mut st, &mut rbuf).await
+                            else {
+                                return;
+                            };
+                            let Ok(hello) = serde_json::from_slice::<rh_protocol::message::DataChannelHello>(&raw) else {
+                                return;
+                            };
+                            let cid = rh_transport::mux_stream_carrier_id(&st);
+                            let _ = se_ref.take_pending_request(hello.request_id).await;
+                            se_ref.data_conn_count.fetch_add(1, Ordering::Relaxed);
+                            let wrapped = QuotaIo::new(st, se_ref);
+                            let (_, dead) = tp_ref.deliver_or_push_counted(1, hello.request_id, cid, wrapped);
+                            if dead > 0 {
+                                st_ref.metrics.count_tcp_pool_dead_filtered(dead);
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        // 持续通过真实 `acquire_assigned_channel` 发起并发请求直至完成 >= 2 次 Make-Before-Break 轮换
+        let payload = br#"{"proxy_id":950,"target_host":"127.0.0.1","target_port":80}"#;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut total_ok = 0usize;
+        while Instant::now() < deadline {
+            let mut batch = Vec::new();
+            for _ in 0..4 {
+                let st = state.clone();
+                let r = rt.clone();
+                batch.push(tokio::spawn(async move {
+                    let mut ch = acquire_assigned_channel(&st, &r, None, payload)
+                        .await
+                        .ok_or("acquire_assigned_channel returned None")?;
+                    ch.write_all(b"pingpong")
+                        .await
+                        .map_err(|_| "write pingpong failed")?;
+                    let mut resp = [0u8; 8];
+                    ch.read_exact(&mut resp)
+                        .await
+                        .map_err(|_| "read pingpong failed")?;
+                    if &resp != b"pingpong" {
+                        return Err("echo mismatch");
+                    }
+                    let _ = ch.shutdown().await;
+                    Ok::<(), &'static str>(())
+                }));
+            }
+            for h in batch {
+                h.await
+                    .unwrap()
+                    .expect("真实服务端 TcpPool 在轮换期间必须 0 失败");
+                total_ok += 1;
+            }
+            if rotations.load(Ordering::Acquire) >= 2 {
+                if state.metrics.tcp_pool_dead_filtered.get() > 0 {
+                    break;
+                }
+                // 静置足够时间(超过 TTL 180ms + settle 60ms + flush 50ms),让当前 ready 池中的
+                // 4 条预热空闲流必然跨越一次完整 Make-Before-Break 轮换并触发 drain_idle_cancel FIN,
+                // 随后下一批 `acquire_assigned_channel` 弹出时真实命中 `TcpPool` 死流过滤!
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }
+
+        assert!(
+            rotations.load(Ordering::Acquire) >= 2,
+            "应完成至少 2 次真实 Make-Before-Break 轮换,实际 {}",
+            rotations.load(Ordering::Acquire)
+        );
+        assert!(total_ok >= 8);
+        assert!(
+            state.metrics.tcp_pool_dead_filtered.get() > 0,
+            "真实服务端 TcpPool 必须在轮换期间触发死流/FIN 流过滤计数"
+        );
+
+        // 静置后客户端与服务端存活载体必须均收敛回 2(0 泄漏)
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if cli_pool.live_carriers().await == 2 && srv_pool.live_carriers().await == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("旧载体排空后客户端与服务端存活载体必须均收敛回 2");
+
+        shutdown.cancel();
+        cli_pool.shutdown();
+        srv_pool.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), acc_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), cli_worker).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_data_worker).await;
+        // 清理 ready 池中剩余预热流并断言 QuotaIo 配额归零
+        let _ = tcp_pool.pop_ready_or_wait_counted(2);
+        assert_eq!(
+            sess.data_conn_count.load(Ordering::Relaxed),
+            0,
+            "全部数据通道关闭/清理后 QuotaIo 配额必须归零"
         );
     }
 

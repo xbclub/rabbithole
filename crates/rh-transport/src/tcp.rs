@@ -628,7 +628,7 @@ async fn listen_stream_impl(
 /// 裸模式下连接本体即一条流(AcceptSingle),后续流由 DialPerStream 拨号。
 pub async fn connect_stream(cfg: &ClientTransportConfig) -> io::Result<Arc<Multiplexer>> {
     if cfg.multiplex || cfg.protocol.always_muxed() {
-        let (io, write_dup) = dial_io(cfg).await?;
+        let (io, write_dup, _probe) = dial_io(cfg, false).await?;
         // 客户端为开流方,取"不限制"即可 —— 但**理由不是"超限只影响单流"**。
         //
         // 修前这里写「超限是单流报错(不杀会话)」,那是错的:yamux 的
@@ -663,7 +663,7 @@ pub async fn connect_stream(cfg: &ClientTransportConfig) -> io::Result<Arc<Multi
 /// 裸模式(AcceptSingle/DialPerStream)不涉及双载体:每连接一流,
 /// write_dup 不消费,随返回丢弃。
 pub async fn dial_stream(cfg: &ClientTransportConfig) -> io::Result<crate::BoxedIo> {
-    let (io, _write_dup) = dial_io(cfg).await?;
+    let (io, _write_dup, _probe) = dial_io(cfg, false).await?;
     Ok(io)
 }
 
@@ -754,57 +754,72 @@ pub async fn connect_stream_pool(
         carriers,
     )
     .await?;
-    let redial_cfg = cfg.clone();
-    let redial: crate::mux::PoolRedial = Arc::new(move || {
-        let cfg = redial_cfg.clone();
-        Box::pin(async move { dial_client_mux(&cfg, shards).await })
-    });
-    Ok(Multiplexer::yamux_pool_client(members, Some(redial)))
+    // 握手收敛完成前禁止未认证裸重拨(R1.4):客户端完成证书全量校验与
+    // 附加载体收敛后,经 `activate_runtime_pool` 统一安装带 `attach_auth` 与
+    // 证书复核的池级认证拨号器 `SessionCarrierDialer`。
+    Ok(Multiplexer::yamux_pool_client(members, None))
 }
 
 /// 拨一条物理连接并包装为客户端 yamux(双载体优先,与 [`connect_stream`]
 /// 同构:裸 TCP 持写侧 fd 副本 → duplex 零锁;否则锁路径)。shards 为
-/// 该载体的收发分片 Worker 数(round-10 由池规模推导)。
-async fn dial_client_mux(
+/// 该载体的收发分片 Worker 数;Linux 直连路径同步捕获只读 `TcpProbeSlot`。
+pub async fn dial_client_mux(
     cfg: &ClientTransportConfig,
     shards: usize,
 ) -> io::Result<crate::mux::YamuxMultiplexer> {
-    let (io, write_dup) = dial_io(cfg).await?;
+    let (io, write_dup, probe) = dial_io(cfg, true).await?;
     // 同样取"不限制":yamux 硬顶在客户端一旦触发是**连接级**失败
     // (杀掉该载体上所有已有流),不能当限流用。理由详见
     // `connect_stream` 内同名字段处的长注释。
     Ok(match write_dup {
-        Some(dup) => crate::mux::YamuxMultiplexer::new_duplex(
+        Some(dup) => crate::mux::YamuxMultiplexer::new_duplex_with_probe(
             io,
             dup,
             yamux::Mode::Client,
             MUX_STREAMS_UNLIMITED,
             shards,
+            probe,
         ),
-        None => crate::mux::YamuxMultiplexer::new(
+        None => crate::mux::YamuxMultiplexer::new_with_probe(
             io,
             yamux::Mode::Client,
             MUX_STREAMS_UNLIMITED,
             shards,
+            probe,
         ),
     })
 }
 
-/// 客户端拨号:返回 (主 IO, 写侧 fd 副本)。副本仅 Protocol::Tcp 裸分支
-/// 产生(round-E2,`try_dup_tcp`;失败 → None → 调用方锁路径),
-/// TLS/WS 会话层载体不可 fd 复制,恒 None。
+/// 客户端拨号:返回 `(主 IO, 写侧 fd 副本, 可选 Linux TCP 健康探针)`。
+/// 写侧副本仅 `Protocol::Tcp` 裸分支产生(round-E2,`try_dup_tcp`;失败 → None → 锁路径);
+/// `capture_probe` 为 true 且未配置 `proxy_url` 时在 `dial_tcp` 后、TLS/WS 包装前统一捕获
+/// 只读探针(覆盖 tcp/tls/ws/wss 全部直连多载体路径;单载体/裸流调用点传 `false` 避免多余 dup+close)。
 async fn dial_io(
     cfg: &ClientTransportConfig,
-) -> io::Result<(crate::BoxedIo, Option<crate::BoxedIo>)> {
+    capture_probe: bool,
+) -> io::Result<(
+    crate::BoxedIo,
+    Option<crate::BoxedIo>,
+    Option<Arc<dyn crate::tcp_probe::TcpHealthSource>>,
+)> {
     let fut = async {
         let tcp = dial_tcp(cfg).await?;
+        let probe = if !capture_probe || cfg.proxy_url.is_some() {
+            None
+        } else {
+            crate::tcp_probe::try_capture_tcp_probe(&tcp)
+        };
         match cfg.protocol {
             crate::Protocol::Tcp => {
                 let write_dup = try_dup_tcp(&tcp);
-                Ok::<(crate::BoxedIo, Option<crate::BoxedIo>), io::Error>((
-                    Box::new(tcp) as crate::BoxedIo,
-                    write_dup,
-                ))
+                Ok::<
+                    (
+                        crate::BoxedIo,
+                        Option<crate::BoxedIo>,
+                        Option<Arc<dyn crate::tcp_probe::TcpHealthSource>>,
+                    ),
+                    io::Error,
+                >((Box::new(tcp) as crate::BoxedIo, write_dup, probe))
             }
             crate::Protocol::Tls | crate::Protocol::Wss => {
                 // 同服务端:必须传入 cfg.alpn,否则配置项被静默忽略。
@@ -865,7 +880,7 @@ async fn dial_io(
                 } else {
                     io
                 };
-                Ok((io, None))
+                Ok((io, None, probe))
             }
             crate::Protocol::Ws => {
                 // Host 头与 Wss 分支同口径:`tls.server_name` 优先,未设才回落到
@@ -877,7 +892,7 @@ async fn dial_io(
                     .clone()
                     .unwrap_or_else(|| cfg.server_addr.to_string());
                 let io = ws::client_handshake(Box::new(tcp), &host, ws::WS_PATH).await?;
-                Ok((io, None))
+                Ok((io, None, probe))
             }
             crate::Protocol::Quic | crate::Protocol::Kcp => Err(other_err("use quic/kcp connect")),
         }

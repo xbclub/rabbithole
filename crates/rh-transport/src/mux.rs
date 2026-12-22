@@ -13,9 +13,10 @@ use crate::{BoxedIo, MultiplexerInner};
 use bytes::{BufMut as _, Bytes};
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::{Duration, Instant};
 use tokio::io::ReadBuf;
 use tokio::io::{AsyncRead as _, AsyncWrite as _};
 use tokio::sync::{mpsc, oneshot};
@@ -35,18 +36,33 @@ impl ScopeCounters {
 }
 
 struct CarrierLeaseInner {
-    global: Arc<AtomicUsize>,
+    active_forwarding: Arc<AtomicUsize>,
+    idle_pooled: Arc<AtomicUsize>,
+    streams_served: Arc<AtomicU64>,
     scope: Option<Arc<ScopeCounters>>,
     activated: AtomicBool,
+    /// 仅真实业务流(`scope.is_some()`)计入 `streams_served`,
+    /// 控制流与附加载体报到流(`scope == None`)不污染空闲轮换克制门控。
+    counts_as_business: bool,
 }
 
 impl CarrierLeaseInner {
     /// 将预热池中的空闲流租约转为活跃转发流租约(幂等)。
+    ///
+    /// 严格**先加后减**:先递增 `active_forwarding` / `s.active`,再递减
+    /// `idle_pooled` / `s.idle`,消除 `active_forwarding` 瞬态假零窗口。
     fn activate(&self) {
         if !self.activated.swap(true, Ordering::AcqRel) {
+            self.active_forwarding.fetch_add(1, Ordering::AcqRel);
+            if let Some(s) = &self.scope {
+                s.active.fetch_add(1, Ordering::AcqRel);
+            }
+            self.idle_pooled.fetch_sub(1, Ordering::AcqRel);
             if let Some(s) = &self.scope {
                 s.idle.fetch_sub(1, Ordering::AcqRel);
-                s.active.fetch_add(1, Ordering::AcqRel);
+            }
+            if self.counts_as_business {
+                self.streams_served.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -54,11 +70,14 @@ impl CarrierLeaseInner {
 
 impl Drop for CarrierLeaseInner {
     fn drop(&mut self) {
-        self.global.fetch_sub(1, Ordering::AcqRel);
-        if let Some(s) = &self.scope {
-            if self.activated.load(Ordering::Acquire) {
+        if self.activated.load(Ordering::Acquire) {
+            self.active_forwarding.fetch_sub(1, Ordering::AcqRel);
+            if let Some(s) = &self.scope {
                 s.active.fetch_sub(1, Ordering::AcqRel);
-            } else {
+            }
+        } else {
+            self.idle_pooled.fetch_sub(1, Ordering::AcqRel);
+            if let Some(s) = &self.scope {
                 s.idle.fetch_sub(1, Ordering::AcqRel);
             }
         }
@@ -82,22 +101,39 @@ pub struct RhMuxStream {
     lease: Option<CarrierLease>,
     /// 所属多载体池成员身份(0 = 非池或单载体)。
     carrier_id: u64,
+    /// 所属物理载体的死亡标志镜像(服务端 `TcpPool` O(1) 无锁死流过滤)。
+    carrier_dead: Option<Arc<AtomicBool>>,
+    /// 所属池载体的空闲预热流排空取消令牌(R2.4:仅启用轮换或弹性时为 `Some`)。
+    drain_cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl RhMuxStream {
-    fn new(inner: yamux::Stream) -> Self {
+    fn new_with_dead(inner: yamux::Stream, carrier_dead: Option<Arc<AtomicBool>>) -> Self {
         crate::note_stream_activity();
         Self {
             inner: Some(inner),
             pending: None,
             lease: None,
             carrier_id: 0,
+            carrier_dead,
+            drain_cancel: None,
         }
     }
 
-    fn attach_lease(&mut self, lease: CarrierLease, carrier_id: u64) {
+    fn attach_pool_meta(
+        &mut self,
+        lease: CarrierLease,
+        carrier_id: u64,
+        drain_cancel: Option<tokio_util::sync::CancellationToken>,
+    ) {
         self.lease = Some(lease);
         self.carrier_id = carrier_id;
+        self.drain_cancel = drain_cancel;
+    }
+
+    /// 克隆所属载体的空闲预热流排空取消令牌(LAN 关闭轮换/弹性时恒 `None`)。
+    pub fn drain_cancel_token(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.drain_cancel.clone()
     }
 
     fn set_carrier_id(&mut self, carrier_id: u64) {
@@ -107,6 +143,19 @@ impl RhMuxStream {
     /// 所属多载体池成员身份(0 = 非池)。
     pub fn carrier_id(&self) -> u64 {
         self.carrier_id
+    }
+
+    /// 检查所属载体是否已死或本条 yamux 流已非双向打开态(`SendClosed`/`RecvClosed`/`Closed`)。
+    /// 零 syscall,供服务端 `TcpPool` 弹出与入池双过滤使用。
+    pub fn is_dead_or_closed(&self) -> bool {
+        if self
+            .carrier_dead
+            .as_ref()
+            .is_some_and(|d| d.load(Ordering::Relaxed))
+        {
+            return true;
+        }
+        self.inner.as_ref().is_none_or(|s| !s.is_open())
     }
 
     /// 将该流的池租约从预热空闲态转为活跃转发态(幂等;非池/已激活为空操作)。
@@ -119,6 +168,12 @@ impl RhMuxStream {
     /// 经 &mut 引用拆出读/写半(独占所有权场景;调用方随后丢弃壳)。
     /// 非 mux 流(返回 None)或已被偷取时由调用方回落。
     pub fn steal_halves(&mut self) -> Option<(RhMuxStreamRead, RhMuxStreamWrite)> {
+        if let Some(lease) = &self.lease {
+            debug_assert!(
+                lease.activated.load(Ordering::Acquire),
+                "pooled stream must be activated before steal_halves"
+            );
+        }
         let inner = self.inner.take()?;
         let (r, w) = inner.into_halves();
         let mut pending = std::collections::VecDeque::new();
@@ -2377,6 +2432,18 @@ fn mux_config_with_shards(max_streams: usize, shard_workers: usize) -> yamux::Co
     cfg
 }
 
+/// RAII 探针释放守卫:收发 driver 正常退出、出错或被 abort 丢弃 future 时
+/// 均立即关闭底层 TCP 探针 fd,绝不拖延内核 TCP FIN。
+struct ProbeCloseOnDrop(Option<Arc<dyn crate::tcp_probe::TcpHealthSource>>);
+
+impl Drop for ProbeCloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            p.close();
+        }
+    }
+}
+
 pub struct YamuxMultiplexer {
     open_tx: mpsc::Sender<oneshot::Sender<io::Result<yamux::Stream>>>,
     accept_rx: tokio::sync::Mutex<mpsc::Receiver<yamux::Stream>>,
@@ -2393,6 +2460,8 @@ pub struct YamuxMultiplexer {
     /// 消费——Drop 仍保持"句柄丢弃即分离、driver 继续服务存量流"的既有
     /// 语义,不在此 abort(红线:正常路径零漂移)。
     drivers: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// 可选底层 TCP 健康探针(Linux 上为 `TcpProbeSlot`,关停及 driver 退出必立即关闭)。
+    health_probe: Option<Arc<dyn crate::tcp_probe::TcpHealthSource>>,
 }
 
 impl YamuxMultiplexer {
@@ -2403,6 +2472,17 @@ impl YamuxMultiplexer {
     /// 行为)。
     /// 注:yamux 0.14 无内建 keepalive,会话存活依赖协议层心跳(< 会话空闲超时)。
     pub fn new(io: BoxedIo, mode: yamux::Mode, max_streams: usize, shard_workers: usize) -> Self {
+        Self::new_with_probe(io, mode, max_streams, shard_workers, None)
+    }
+
+    /// 同 [`Self::new`],额外绑定底层 TCP 健康探针(R1.3)。
+    pub fn new_with_probe(
+        io: BoxedIo,
+        mode: yamux::Mode,
+        max_streams: usize,
+        shard_workers: usize,
+        health_probe: Option<Arc<dyn crate::tcp_probe::TcpHealthSource>>,
+    ) -> Self {
         let conn: MuxConn = yamux::Connection::new(
             YamuxCarrier::new(io),
             mux_config_with_shards(max_streams, shard_workers),
@@ -2415,7 +2495,7 @@ impl YamuxMultiplexer {
         // 发送侧分片 Worker(命令消费/帧转换/on_drop 分摊,数量由
         // Config.shard_workers 决定,见 [`mux_config`]),与两半一同 spawn。
         let (recv_half, send_half, workers, send_workers) = conn.into_halves();
-        Self::spawn_drivers(recv_half, send_half, workers, send_workers)
+        Self::spawn_drivers(recv_half, send_half, workers, send_workers, health_probe)
     }
 
     /// 双载体入口(round-E2,裸 TCP fd-dup):read_io 归接收任务、write_io
@@ -2433,6 +2513,18 @@ impl YamuxMultiplexer {
         max_streams: usize,
         shard_workers: usize,
     ) -> Self {
+        Self::new_duplex_with_probe(read_io, write_io, mode, max_streams, shard_workers, None)
+    }
+
+    /// 同 [`Self::new_duplex`],额外绑定底层 TCP 健康探针(R1.3)。
+    pub fn new_duplex_with_probe(
+        read_io: BoxedIo,
+        write_io: BoxedIo,
+        mode: yamux::Mode,
+        max_streams: usize,
+        shard_workers: usize,
+        health_probe: Option<Arc<dyn crate::tcp_probe::TcpHealthSource>>,
+    ) -> Self {
         let conn: MuxConn = yamux::Connection::new(
             YamuxCarrier::new(read_io),
             mux_config_with_shards(max_streams, shard_workers),
@@ -2440,7 +2532,13 @@ impl YamuxMultiplexer {
         );
         let (recv_half, send_half, workers, send_workers) =
             conn.into_halves_duplex(YamuxCarrier::new(write_io));
-        Self::spawn_drivers(recv_half, send_half, workers, send_workers)
+        Self::spawn_drivers(recv_half, send_half, workers, send_workers, health_probe)
+    }
+
+    /// 跨 crate 集成测试辅助构造服务端 `YamuxMultiplexer`(仅 `test-probes` feature 启用,生产不存在)。
+    #[cfg(feature = "test-probes")]
+    pub fn new_server_for_test(io: BoxedIo, max_streams: usize) -> Self {
+        Self::new(io, yamux::Mode::Server, max_streams, 1)
     }
 
     /// 收/发双任务 + N 个接收侧分片 Worker + N 个发送侧分片 Worker 任务
@@ -2468,6 +2566,7 @@ impl YamuxMultiplexer {
         send_half: yamux::SendHalf<S>,
         workers: Vec<yamux::ShardWorker>,
         send_workers: Vec<yamux::SendWorker>,
+        health_probe: Option<Arc<dyn crate::tcp_probe::TcpHealthSource>>,
     ) -> Self
     where
         S: futures::AsyncRead + futures::AsyncWrite + Unpin + yamux::Writev2 + Send + 'static,
@@ -2488,15 +2587,31 @@ impl YamuxMultiplexer {
         for w in send_workers {
             tokio::spawn(w);
         }
-        let send = tokio::spawn(send_driver(send_half, open_rx, dead.clone()));
-        let recv = tokio::spawn(recv_driver(recv_half, accept_tx, dead.clone()));
+        let send = tokio::spawn(send_driver(
+            send_half,
+            open_rx,
+            dead.clone(),
+            ProbeCloseOnDrop(health_probe.clone()),
+        ));
+        let recv = tokio::spawn(recv_driver(
+            recv_half,
+            accept_tx,
+            dead.clone(),
+            ProbeCloseOnDrop(health_probe.clone()),
+        ));
         Self {
             open_tx,
             accept_rx: tokio::sync::Mutex::new(accept_rx),
             dead,
             shard_workers,
             drivers: std::sync::Mutex::new(vec![send, recv]),
+            health_probe,
         }
+    }
+
+    /// 底层 TCP 健康探针句柄(供多载体池后台健康监视采样)。
+    pub fn health_probe(&self) -> Option<Arc<dyn crate::tcp_probe::TcpHealthSource>> {
+        self.health_probe.clone()
     }
 
     pub async fn open_stream(&self) -> io::Result<BoxedIo> {
@@ -2512,13 +2627,16 @@ impl YamuxMultiplexer {
         let stream = rx
             .await
             .map_err(|_| other("mux driver dropped request"))??;
-        Ok(RhMuxStream::new(stream))
+        Ok(RhMuxStream::new_with_dead(stream, Some(self.dead.clone())))
     }
 
     pub async fn accept_stream(&self) -> io::Result<BoxedIo> {
         let mut guard = self.accept_rx.lock().await;
         match guard.recv().await {
-            Some(s) => Ok(Box::new(RhMuxStream::new(s))),
+            Some(s) => Ok(Box::new(RhMuxStream::new_with_dead(
+                s,
+                Some(self.dead.clone()),
+            ))),
             None => Err(other("mux connection closed")),
         }
     }
@@ -2546,6 +2664,9 @@ impl YamuxMultiplexer {
     /// 丢弃后 driver 继续服务存量流",见 `drivers` 字段注释)。
     pub fn shutdown(&self) {
         self.dead.store(true, Ordering::Release);
+        if let Some(p) = &self.health_probe {
+            p.close();
+        }
         let handles: Vec<_> = std::mem::take(&mut *self.drivers.lock().unwrap());
         for h in handles {
             h.abort();
@@ -2557,6 +2678,9 @@ impl YamuxMultiplexer {
     /// [`YamuxMultiplexer::shutdown`] 共享"take 后为空"的幂等性。
     fn take_drivers(&self) -> Vec<tokio::task::JoinHandle<()>> {
         self.dead.store(true, Ordering::Release);
+        if let Some(p) = &self.health_probe {
+            p.close();
+        }
         std::mem::take(&mut *self.drivers.lock().unwrap())
     }
 
@@ -2591,6 +2715,9 @@ impl YamuxMultiplexer {
     /// (open 路径检查),已排入命令通道的帧仍会走完.
     pub async fn shutdown_after_flush(&self, grace: std::time::Duration) {
         self.dead.store(true, Ordering::Release);
+        if let Some(p) = &self.health_probe {
+            p.close();
+        }
         let handles: Vec<_> = std::mem::take(&mut *self.drivers.lock().unwrap());
         if handles.is_empty() {
             return;
@@ -2647,6 +2774,164 @@ enum DetachBy {
     Id(u64),
 }
 
+/// 池化后台调度时序参数(R2.1–R2.4 / R3.4):
+/// 生产使用 `Default::default()`,测试可缩放到毫秒级实现零抖动高速闭环验证。
+#[derive(Clone, Copy, Debug)]
+pub struct PoolTimingConfig {
+    /// 底层扫描节拍(生产 500ms;每 2 拍执行一次 1s 健康采样与拓扑决策)。
+    pub watch_tick: Duration,
+    /// Draining 最小静默宽限(生产 2s)。
+    pub drain_settle_grace: Duration,
+    /// 触发 `drain_idle_cancel` 后等待 yamux FIN/RST 抵达服务端的完整冲刷宽限(生产 500ms)。
+    pub idle_fin_flush_grace: Duration,
+    /// Emergency 排空强杀复查上限(生产 60s)。
+    pub emergency_drain_cap: Duration,
+    /// Case B 满额 Emergency 强摘等待上限(生产 30s)。
+    pub case_b_emergency_wait: Duration,
+    /// 常规/劣化轮换成功后冷却期(生产 15s)。
+    pub rotate_cooldown: Duration,
+    /// Emergency 轮换成功后冷却期(生产 5s)。
+    pub emergency_cooldown: Duration,
+    /// 拨号失败后轮换/扩容退避期(生产 30s)。
+    pub dial_fail_backoff: Duration,
+    /// `redial_loop` 连续 16 次耗尽后的欠额自愈巡检冷却期(生产 60s)。
+    pub deficit_exhaust_cooldown: Duration,
+    /// 弹性扩容成功后冷却期(生产 10s,R3.2)。
+    pub scale_up_cooldown: Duration,
+    /// 弹性扩/缩容后缩容冷却期(生产 60s,R3.2)。
+    pub scale_down_cooldown: Duration,
+    /// 弹性缩容全健康低负载持续观察窗口(生产 300s = 5 分钟,R3.2)。
+    pub scale_down_idle_window: Duration,
+}
+
+impl Default for PoolTimingConfig {
+    fn default() -> Self {
+        Self {
+            watch_tick: Duration::from_millis(500),
+            drain_settle_grace: Duration::from_secs(2),
+            idle_fin_flush_grace: Duration::from_millis(500),
+            emergency_drain_cap: Duration::from_secs(60),
+            case_b_emergency_wait: Duration::from_secs(30),
+            rotate_cooldown: Duration::from_secs(15),
+            emergency_cooldown: Duration::from_secs(5),
+            dial_fail_backoff: Duration::from_secs(30),
+            deficit_exhaust_cooldown: Duration::from_secs(60),
+            scale_up_cooldown: Duration::from_secs(10),
+            scale_down_cooldown: Duration::from_secs(60),
+            scale_down_idle_window: Duration::from_secs(300),
+        }
+    }
+}
+
+/// 运行期多载体池激活与策略参数(R1.4 / R2.1–R2.4 / R3.1–R3.3)。
+#[derive(Clone, Debug)]
+pub struct RuntimePoolConfig {
+    /// 经服务端收敛后的初始目标活跃载体数(`desired_active_k`)。
+    pub final_k: usize,
+    /// 服务端下发的总载体数上限(含首载体)。
+    pub server_cap: usize,
+    /// 是否广域网模式(驱动定时轮换与弹性策略)。
+    pub is_wan: bool,
+    /// 是否启用 `TCP_INFO` 1s 健康探测与劣化/紧急轮换/控制黑洞快重连。
+    pub health_probe: bool,
+    /// 是否启用定时/流数防老化轮换(Routine rotation)。
+    pub rotate_enabled: bool,
+    /// 是否启用弹性扩缩容(R3.2;与 `rotate_enabled` 共同门控 `drain_idle_cancel`)。
+    pub elastic: bool,
+    /// 弹性最小活跃载体数(默认 `final_k`)。
+    pub min_k: usize,
+    /// 弹性最大活跃载体数(默认 `final_k`)。
+    pub max_k: usize,
+    /// 定时轮换随机 TTL 下界(与上界同为 `Duration::ZERO` 时关闭定时轮换,`max_lifetime = None`)。
+    pub rotate_min_lifetime: Duration,
+    /// 定时轮换随机 TTL 上界。
+    pub rotate_max_lifetime: Duration,
+    /// 累计业务流数轮换随机下界(与上界同为 0 表示关闭流数轮换)。
+    pub rotate_min_streams: u64,
+    /// 累计业务流数轮换随机上界。
+    pub rotate_max_streams: u64,
+    /// 同时允许处于 Draining 状态的旧载体上限(默认 2)。
+    pub max_draining: usize,
+    /// 后台调度与排空时序参数。
+    pub timing: PoolTimingConfig,
+}
+
+impl RuntimePoolConfig {
+    /// 构造默认运行期配置(LAN 零漂移默认值:关闭 Routine 轮换与弹性,开启健康探测)。
+    pub fn new(final_k: usize, server_cap: usize) -> Self {
+        let final_k = final_k.max(1);
+        let server_cap = server_cap.max(1);
+        Self {
+            final_k,
+            server_cap,
+            is_wan: false,
+            health_probe: true,
+            rotate_enabled: false,
+            elastic: false,
+            min_k: final_k,
+            max_k: final_k,
+            rotate_min_lifetime: Duration::from_secs(1800),
+            rotate_max_lifetime: Duration::from_secs(3600),
+            rotate_min_streams: 8_000,
+            rotate_max_streams: 12_000,
+            max_draining: 2,
+            timing: PoolTimingConfig::default(),
+        }
+    }
+
+    #[inline]
+    fn needs_drain_cancel(&self) -> bool {
+        self.rotate_enabled || self.elastic
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainReason {
+    Routine,
+    Degraded,
+    Emergency,
+    ScaleDown,
+}
+
+/// 单个载体成员的冷路径生命周期与健康状态(仅后台 500ms/1s 任务访问,热路径永不加锁)。
+#[derive(Default)]
+struct MemberLifecycle {
+    health: crate::tcp_probe::CarrierHealthState,
+    max_lifetime: Option<Duration>,
+    max_reuse_streams: u64,
+    draining_since: Option<Instant>,
+    drain_reason: Option<DrainReason>,
+    idle_fin_sent_at: Option<Instant>,
+    case_b_emergency_since: Option<Instant>,
+}
+
+fn sample_lifetime(min: Duration, max: Duration) -> Option<Duration> {
+    if min.is_zero() && max.is_zero() {
+        return None;
+    }
+    let lo = min.min(max).as_millis().min(u64::MAX as u128) as u64;
+    let hi = min.max(max).as_millis().min(u64::MAX as u128) as u64;
+    if hi <= lo {
+        return Some(Duration::from_millis(lo));
+    }
+    use rand::Rng as _;
+    let picked = rand::rng().random_range(lo..=hi);
+    Some(Duration::from_millis(picked))
+}
+
+fn sample_reuse_streams(min: u64, max: u64) -> u64 {
+    if min == 0 && max == 0 {
+        return 0;
+    }
+    let lo = min.min(max).max(1);
+    let hi = min.max(max).max(lo);
+    if hi <= lo {
+        return lo;
+    }
+    use rand::Rng as _;
+    rand::rng().random_range(lo..=hi)
+}
+
 /// 单个物理载体成员。
 struct PoolMember {
     /// 池内稳定身份(round-10.1):成员创建时分配,单调递增;重拨补位的
@@ -2654,14 +2939,26 @@ struct PoolMember {
     /// 漂移)。
     id: u64,
     mux: YamuxMultiplexer,
-    /// 重拨配方(None = 服务端成员/已 detach:不可重拨,死亡即永久剔除)。
-    ///
-    /// round-10 起为 `Mutex`:detach 必须在成员表写锁内先清配方再
-    /// shutdown——`reap_member` 在另一个任务里读同一字段,顺序颠倒会被
-    /// 视为载体死亡并触发重拨(5s 重拨环)。锁内只做 Option 读写,无 await。
-    redial: std::sync::Mutex<Option<PoolRedial>>,
-    /// 当前载体上的总活跃流数(含在途未归还的开流请求)。
-    active_streams: Arc<AtomicUsize>,
+    /// 该成员是否永久禁用重拨(服务端成员 / 已 detach / 控制宿主 / 已进入 Draining)。
+    /// 重拨配方本身升格为池级单槽 `PoolInner.redial + redial_epoch`(R1.4),
+    /// 杜绝旧裸配方随慢拨晚落地永久回潮。
+    redial_disabled: AtomicBool,
+    /// 是否处于排空态(R1.4/R2.3:排空成员不计入 `redial_loop` 活跃数上限)。
+    draining: AtomicBool,
+    /// 1s 后台健康评分镜像(0..=3,热路径零锁 Relaxed 读取)。
+    health_penalty: AtomicU8,
+    /// 成员创建时间(定时轮换基准)。
+    created_at: Instant,
+    /// 空闲预热流排空取消令牌(R2.4:仅启用轮换或弹性时一次性初始化,LAN 恒未初始化零开销)。
+    drain_idle_cancel: std::sync::OnceLock<tokio_util::sync::CancellationToken>,
+    /// 冷路径健康状态与排空元信息(热路径 `open_stream_inner` 永不访问)。
+    lifecycle: std::sync::Mutex<MemberLifecycle>,
+    /// 当前载体上的真实活跃转发流数(非 pooled 流 + 已激活的 pooled 流)。
+    active_forwarding: Arc<AtomicUsize>,
+    /// 当前载体上尚未收到 START_FORWARD 的预热空闲流数。
+    idle_pooled: Arc<AtomicUsize>,
+    /// 历史累计承载的真实业务流数(仅 `scope.is_some()`,控制流与报到流不计数)。
+    streams_served: Arc<AtomicU64>,
     /// 按作用域(`scope`,如 `proxy_id`)统计的预热空闲流与活跃转发流数,
     /// 确保预热池通道与活跃转发流分别均衡铺满各物理载体,避免单流/突发补池
     /// 混计导致的 `3+1`/`4+0` 载体倾斜。
@@ -2669,14 +2966,75 @@ struct PoolMember {
 }
 
 impl PoolMember {
-    fn new(id: u64, mux: YamuxMultiplexer, redial: Option<PoolRedial>) -> Self {
+    fn new(id: u64, mux: YamuxMultiplexer, redial_disabled: bool) -> Self {
         Self {
             id,
             mux,
-            redial: std::sync::Mutex::new(redial),
-            active_streams: Arc::new(AtomicUsize::new(0)),
+            redial_disabled: AtomicBool::new(redial_disabled),
+            draining: AtomicBool::new(false),
+            health_penalty: AtomicU8::new(0),
+            created_at: Instant::now(),
+            drain_idle_cancel: std::sync::OnceLock::new(),
+            lifecycle: std::sync::Mutex::new(MemberLifecycle::default()),
+            active_forwarding: Arc::new(AtomicUsize::new(0)),
+            idle_pooled: Arc::new(AtomicUsize::new(0)),
+            streams_served: Arc::new(AtomicU64::new(0)),
             scope_active: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// 按运行期策略为成员初始化随机 TTL、流数上限及按需 `drain_idle_cancel`。
+    fn init_runtime_policy(&self, policy: &RuntimePoolConfig) {
+        if policy.needs_drain_cancel() {
+            let _ = self
+                .drain_idle_cancel
+                .set(tokio_util::sync::CancellationToken::new());
+        }
+        let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        lc.max_lifetime = sample_lifetime(policy.rotate_min_lifetime, policy.rotate_max_lifetime);
+        lc.max_reuse_streams =
+            sample_reuse_streams(policy.rotate_min_streams, policy.rotate_max_streams);
+    }
+
+    #[inline]
+    fn active_forwarding(&self) -> usize {
+        self.active_forwarding.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn idle_pooled(&self) -> usize {
+        self.idle_pooled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn total_active(&self) -> usize {
+        self.active_forwarding() + self.idle_pooled()
+    }
+
+    #[inline]
+    fn streams_served(&self) -> u64 {
+        self.streams_served.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn health_penalty(&self) -> u8 {
+        self.health_penalty.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn is_redial_disabled(&self) -> bool {
+        self.redial_disabled.load(Ordering::Acquire)
+    }
+
+    /// 永久关闭该成员的重拨(幂等);返回此前是否处于允许重拨态。
+    #[inline]
+    fn disable_redial(&self) -> bool {
+        !self.redial_disabled.swap(true, Ordering::AcqRel)
     }
 
     fn scope_counts(&self, scope: u64) -> (usize, usize) {
@@ -2692,8 +3050,16 @@ impl PoolMember {
     }
 
     fn acquire_lease(&self, scope: Option<u64>, pooled: bool) -> CarrierLease {
-        self.active_streams.fetch_add(1, Ordering::AcqRel);
         let activated = !pooled;
+        let counts_as_business = scope.is_some();
+        if activated {
+            self.active_forwarding.fetch_add(1, Ordering::AcqRel);
+            if counts_as_business {
+                self.streams_served.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            self.idle_pooled.fetch_add(1, Ordering::AcqRel);
+        }
         let scope_counter = scope.map(|sc| {
             let mut map = self.scope_active.lock().unwrap();
             if map.len() > 256 {
@@ -2716,20 +3082,13 @@ impl PoolMember {
             counter
         });
         Arc::new(CarrierLeaseInner {
-            global: self.active_streams.clone(),
+            active_forwarding: self.active_forwarding.clone(),
+            idle_pooled: self.idle_pooled.clone(),
+            streams_served: self.streams_served.clone(),
             scope: scope_counter,
             activated: AtomicBool::new(activated),
+            counts_as_business,
         })
-    }
-
-    /// 取重拨配方的克隆(shutdown 后仍可能被已在途的 redial_loop 观察)。
-    fn redial(&self) -> Option<PoolRedial> {
-        self.redial.lock().unwrap().clone()
-    }
-
-    /// 永久关闭该成员的重拨(幂等);返回是否此前存在配方。
-    fn clear_redial(&self) -> bool {
-        self.redial.lock().unwrap().take().is_some()
     }
 }
 
@@ -2737,6 +3096,15 @@ struct PoolInner {
     /// 活跃成员表(死亡即剔除、重拨成功即追加)。open_stream 只取读锁
     /// 快照;剔除/追加走写锁。
     members: tokio::sync::RwLock<Vec<Arc<PoolMember>>>,
+    /// 池级单槽重拨配方(R1.4:仅客户端池安装;服务端池恒 None)。
+    /// `activate_runtime_pool` 替换配方时递增 `redial_epoch`,任何旧 epoch 的
+    /// 在途重拨落地时必被写锁拦截并关停,杜绝未认证裸拨回潮。
+    redial: std::sync::Mutex<Option<PoolRedial>>,
+    /// 重拨代次号(初始 1,每次替换池级重拨配方单调递增)。
+    redial_epoch: AtomicU64,
+    /// 运行期策略是否已由 `activate_runtime_pool` 激活(门控欠额自愈/拓扑调度,
+    /// 保证直接调 `new_client` 的既有单测不受影响)。
+    runtime_activated: AtomicBool,
     /// 全局流分派轮转计数(open_stream 热路径原子自增,无锁)。
     rr: AtomicUsize,
     /// 按作用域隔离的轮转基 cursor(等价负载下的决胜序),避免不同规则交替建流打乱轮转锁定。
@@ -2759,23 +3127,44 @@ struct PoolInner {
     /// `active_prefix` 个成员中分派;`usize::MAX` = 不限(默认,零漂移)。
     /// 只影响客户端 open_stream;服务端 accept 合流不受影响。
     active_prefix: AtomicUsize,
+    /// 控制流宿主成员 id(`u64::MAX` = 未登记)。无论是否启用控制隔离(含 LAN K=2),
+    /// 运行期激活后均无条件登记:轮换/排空/缩容/重拨一律绝对豁免该载体。
+    control_host_id: AtomicU64,
     /// 控制流专职载体成员 id(`u64::MAX` = 不隔离,默认)。
     ///
-    /// 当客户端多载体池收敛到 `final_k >= 3`(例如广域网 `K=4`)时登记控制流
-    /// 所在的载体 id:业务数据流(`open_stream_for` / `open_stream_for_pooled`,
-    /// `scope.is_some()`)优先只在其余存活载体间轮转分派,避免数据面丢包/RTO
-    /// 或拥塞堵塞心跳、`USER_CONNECT` 与 `CreateDataChannel`;当其余数据载体
-    /// 全部死亡时自动回落到控制载体,绝不中断转发。
+    /// 当启用控制隔离时登记控制流所在的载体 id:业务数据流(`open_stream_for` /
+    /// `open_stream_for_pooled`, `scope.is_some()`)优先只在其余存活载体间轮转分派,
+    /// 避免数据面丢包/RTO 或拥塞堵塞心跳、`USER_CONNECT` 与 `CreateDataChannel`;
+    /// 当其余数据载体全部死亡时自动回落到控制载体,绝不中断转发。
     control_carrier_id: AtomicU64,
-    /// 重拨补位目标数(round-10.1):成员表长度已达到该值时,`redial_loop`
-    /// 在入表前丢弃本次拨号。`set_active_prefix` 同步设置(取未按当前表长
-    /// 钳制的请求值);`usize::MAX` = 不限(默认,既有语义零漂移)。
-    ///
-    /// 存在理由:收敛前的 `reap_member` 可能已经 spawn 了重拨,而拨号受
-    /// `connect_timeout`(默认 10s)约束。仅在 detach 时清配方无法失效这条
-    /// 已克隆的重拨;在入表处按目标数拦截,才能在任意慢拨下都不把物理
-    /// 载体数补回 `final_k + 1`。
-    redial_target: AtomicUsize,
+    /// 目标活跃载体数(R1.4 统一原 `redial_target` 与运行期目标数):
+    /// `redial_loop` 写锁入表前按非排空成员数 `active_len >= desired_active_k`
+    /// 丢弃多余补位。初始 `usize::MAX`(= 不限),收敛与扩缩容统一读写本字段。
+    desired_active_k: AtomicUsize,
+    /// 服务端下发的总载体数上限(含首载体;初始 `usize::MAX`)。
+    server_cap: AtomicUsize,
+    /// 池创建时间基准(用于原子冷却时间戳计算)。
+    started_at: Instant,
+    /// 运行期健康/轮换/弹性策略(由 `activate_runtime_pool` 写入,仅冷路径后台读取)。
+    policy: std::sync::Mutex<RuntimePoolConfig>,
+    /// 控制宿主载体黑洞快重连取消令牌(R2.1 电平触发,绝不丢唤醒)。
+    control_blackhole_cancel: tokio_util::sync::CancellationToken,
+    /// 单一异步拓扑并发锁(R2.3/R3.2:轮换与扩容严格互斥,配合 `TopologyInflightGuard` RAII 复位)。
+    topology_inflight: AtomicBool,
+    /// 轮换冷却截止时间(相对 `started_at` 毫秒偏移)。
+    rotation_cooldown_until_ms: AtomicU64,
+    /// 欠额自愈巡检冷却截止时间(`redial_loop` 16 次耗尽后冷却 60s)。
+    deficit_cooldown_until_ms: AtomicU64,
+    /// 弹性扩容冷却截止时间(相对 `started_at` 毫秒偏移,R3.2)。
+    scale_up_cooldown_until_ms: AtomicU64,
+    /// 弹性缩容冷却截止时间(相对 `started_at` 毫秒偏移,R3.2)。
+    scale_down_cooldown_until_ms: AtomicU64,
+    /// 信号 A 高并发连续拍数(`total_active_forwarding >= d * 8`,R3.2)。
+    high_load_streak: AtomicU32,
+    /// 缩容全健康低负载持续窗口起点(相对 `started_at` 毫秒偏移;0 = 未在窗口内,R3.2)。
+    scale_down_idle_since_ms: AtomicU64,
+    /// 唤醒 `health_watch` 立即感知 `activate_runtime_pool` 或 `shutdown`(不干等上一拍 sleep)。
+    watch_wake: tokio::sync::Notify,
     /// 服务端合流通道的生产端(round-9 attach_carrier:新成员的 accept
     /// 转发任务复用同一合流通道;None = 客户端池,无 accept 语义,
     /// attach_carrier 不适用)。原本是 new_server 的局部 tx,提升到
@@ -2795,9 +3184,78 @@ struct PoolInner {
 }
 
 impl PoolInner {
-    /// 成员表(快照 ms)空且无在途重拨 → 置死。
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    #[inline]
+    fn set_rotation_cooldown(&self, dur: Duration) {
+        let until = self
+            .now_ms()
+            .saturating_add(dur.as_millis().min(u64::MAX as u128) as u64);
+        self.rotation_cooldown_until_ms
+            .fetch_max(until, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn set_deficit_cooldown(&self, dur: Duration) {
+        let until = self
+            .now_ms()
+            .saturating_add(dur.as_millis().min(u64::MAX as u128) as u64);
+        self.deficit_cooldown_until_ms
+            .fetch_max(until, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn set_scale_up_cooldown(&self, dur: Duration) {
+        let until = self
+            .now_ms()
+            .saturating_add(dur.as_millis().min(u64::MAX as u128) as u64);
+        self.scale_up_cooldown_until_ms
+            .fetch_max(until, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn set_scale_down_cooldown(&self, dur: Duration) {
+        let until = self
+            .now_ms()
+            .saturating_add(dur.as_millis().min(u64::MAX as u128) as u64);
+        self.scale_down_cooldown_until_ms
+            .fetch_max(until, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn policy_snapshot(&self) -> RuntimePoolConfig {
+        self.policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 读取池级单槽重拨配方与当前代次号(供欠额巡检与轮换使用)。
+    fn pool_redial(&self) -> Option<(PoolRedial, u64)> {
+        let guard = self.redial.lock().unwrap_or_else(|e| e.into_inner());
+        let r = guard.clone()?;
+        let epoch = self.redial_epoch.load(Ordering::Acquire);
+        Some((r, epoch))
+    }
+
+    /// 读取指定成员是否允许触发重拨:仅当成员未禁用重拨且池级槽位存在配方时
+    /// 返回 `(redial, redial_epoch)`。
+    fn redial_for(&self, member: &PoolMember) -> Option<(PoolRedial, u64)> {
+        if member.is_redial_disabled() {
+            return None;
+        }
+        self.pool_redial()
+    }
+
+    /// 成员表(快照 ms)空且无在途重拨/拓扑拨号 → 置死。
     fn mark_dead_if_exhausted(&self, ms: &[Arc<PoolMember>]) {
-        if ms.is_empty() && self.redialing.load(Ordering::Acquire) == 0 {
+        if ms.is_empty()
+            && self.redialing.load(Ordering::Acquire) == 0
+            && !self.topology_inflight.load(Ordering::Acquire)
+        {
             self.dead.store(true, Ordering::Release);
         }
     }
@@ -2836,6 +3294,34 @@ impl PoolInner {
         for t in tasks {
             t.abort();
         }
+    }
+}
+
+/// 单一拓扑并发锁的 RAII 守卫(R2.3/R3.2):无论后台任务正常返回、出错还是 panic,
+/// Drop 必复位 `topology_inflight = false`,杜绝锁永久卡死。
+struct TopologyInflightGuard {
+    inner: Arc<PoolInner>,
+}
+
+impl TopologyInflightGuard {
+    fn try_acquire(inner: &Arc<PoolInner>) -> Option<Self> {
+        inner
+            .topology_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                inner: inner.clone(),
+            })
+    }
+}
+
+impl Drop for TopologyInflightGuard {
+    fn drop(&mut self) {
+        self.inner.topology_inflight.store(false, Ordering::Release);
+        if let Ok(ms) = self.inner.members.try_read() {
+            self.inner.mark_dead_if_exhausted(&ms);
+        }
+        self.inner.changed.notify_waiters();
     }
 }
 
@@ -2903,11 +3389,14 @@ impl YamuxMultiplexerPool {
             .into_iter()
             .map(|mux| {
                 let id = next_member_id.fetch_add(1, Ordering::Relaxed);
-                Arc::new(PoolMember::new(id, mux, redial.clone()))
+                Arc::new(PoolMember::new(id, mux, false))
             })
             .collect();
         let inner = Arc::new(PoolInner {
             members: tokio::sync::RwLock::new(members),
+            redial: std::sync::Mutex::new(redial),
+            redial_epoch: AtomicU64::new(1),
+            runtime_activated: AtomicBool::new(false),
             rr: AtomicUsize::new(0),
             scope_rr: std::sync::Mutex::new(std::collections::HashMap::new()),
             pick_lock: std::sync::Mutex::new(()),
@@ -2917,8 +3406,21 @@ impl YamuxMultiplexerPool {
             redialing: AtomicUsize::new(0),
             next_member_id,
             active_prefix: AtomicUsize::new(usize::MAX),
+            control_host_id: AtomicU64::new(u64::MAX),
             control_carrier_id: AtomicU64::new(u64::MAX),
-            redial_target: AtomicUsize::new(usize::MAX),
+            desired_active_k: AtomicUsize::new(usize::MAX),
+            server_cap: AtomicUsize::new(usize::MAX),
+            started_at: Instant::now(),
+            policy: std::sync::Mutex::new(RuntimePoolConfig::new(1, usize::MAX)),
+            control_blackhole_cancel: tokio_util::sync::CancellationToken::new(),
+            topology_inflight: AtomicBool::new(false),
+            rotation_cooldown_until_ms: AtomicU64::new(0),
+            deficit_cooldown_until_ms: AtomicU64::new(0),
+            scale_up_cooldown_until_ms: AtomicU64::new(0),
+            scale_down_cooldown_until_ms: AtomicU64::new(0),
+            high_load_streak: AtomicU32::new(0),
+            scale_down_idle_since_ms: AtomicU64::new(0),
+            watch_wake: tokio::sync::Notify::new(),
             accept_tx: None,
             forward_tasks: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -2942,11 +3444,14 @@ impl YamuxMultiplexerPool {
             .into_iter()
             .map(|mux| {
                 let id = next_member_id.fetch_add(1, Ordering::Relaxed);
-                Arc::new(PoolMember::new(id, mux, None))
+                Arc::new(PoolMember::new(id, mux, true))
             })
             .collect();
         let inner = Arc::new(PoolInner {
             members: tokio::sync::RwLock::new(members.clone()),
+            redial: std::sync::Mutex::new(None),
+            redial_epoch: AtomicU64::new(1),
+            runtime_activated: AtomicBool::new(false),
             rr: AtomicUsize::new(0),
             scope_rr: std::sync::Mutex::new(std::collections::HashMap::new()),
             pick_lock: std::sync::Mutex::new(()),
@@ -2956,8 +3461,21 @@ impl YamuxMultiplexerPool {
             redialing: AtomicUsize::new(0),
             next_member_id,
             active_prefix: AtomicUsize::new(usize::MAX),
+            control_host_id: AtomicU64::new(u64::MAX),
             control_carrier_id: AtomicU64::new(u64::MAX),
-            redial_target: AtomicUsize::new(usize::MAX),
+            desired_active_k: AtomicUsize::new(usize::MAX),
+            server_cap: AtomicUsize::new(usize::MAX),
+            started_at: Instant::now(),
+            policy: std::sync::Mutex::new(RuntimePoolConfig::new(1, usize::MAX)),
+            control_blackhole_cancel: tokio_util::sync::CancellationToken::new(),
+            topology_inflight: AtomicBool::new(false),
+            rotation_cooldown_until_ms: AtomicU64::new(0),
+            deficit_cooldown_until_ms: AtomicU64::new(0),
+            scale_up_cooldown_until_ms: AtomicU64::new(0),
+            scale_down_cooldown_until_ms: AtomicU64::new(0),
+            high_load_streak: AtomicU32::new(0),
+            scale_down_idle_since_ms: AtomicU64::new(0),
+            watch_wake: tokio::sync::Notify::new(),
             // round-9:tx 提升入 inner(attach_carrier 复用同一合流通道)
             accept_tx: Some(tx.clone()),
             forward_tasks: std::sync::Mutex::new(Vec::new()),
@@ -2988,7 +3506,7 @@ impl YamuxMultiplexerPool {
             return;
         };
         let id = self.inner.next_member_id.fetch_add(1, Ordering::Relaxed);
-        let member = Arc::new(PoolMember::new(id, mux, None));
+        let member = Arc::new(PoolMember::new(id, mux, true));
         let mut ms = self.inner.members.write().await;
         if self.inner.shutdown.load(Ordering::Acquire) {
             // 池已关停:新载体直接关停(不能只靠 drop——mux 的 Drop 保持
@@ -3006,7 +3524,11 @@ impl YamuxMultiplexerPool {
         // spawn 与登记同处成员表写锁临界区内(临界区无 await),消除
         // "已 spawn 未登记"窗口;关停路径必然能看到该句柄。
         let h = Self::spawn_accept_forward(&self.inner, member, tx);
-        self.inner.forward_tasks.lock().unwrap().push(h);
+        {
+            let mut tasks = self.inner.forward_tasks.lock().unwrap();
+            tasks.retain(|t| !t.is_finished());
+            tasks.push(h);
+        }
         self.inner.changed.notify_waiters();
         drop(ms);
         // 关停竞态复查(round-9.1 复核):上面的标志检查与池 shutdown 的
@@ -3038,6 +3560,7 @@ impl YamuxMultiplexerPool {
         self.inner.shutdown.store(true, Ordering::Release);
         self.inner.dead.store(true, Ordering::Release);
         self.inner.changed.notify_waiters();
+        self.inner.watch_wake.notify_one();
         let members: Vec<_> = match self.inner.members.try_read() {
             Ok(ms) => ms.clone(),
             Err(_) => Vec::new(),
@@ -3153,6 +3676,128 @@ impl YamuxMultiplexerPool {
             .store(member_id, Ordering::Release);
     }
 
+    /// 客户端:获取控制宿主载体黑洞快重连取消令牌(R2.1,电平触发、永不丢唤醒)。
+    pub fn control_blackhole_token(&self) -> tokio_util::sync::CancellationToken {
+        self.inner.control_blackhole_cancel.clone()
+    }
+
+    /// 握手收敛完成后激活运行期多载体池(R1.4):
+    /// 1. 无条件锁定 `control_host_id` 并永久禁用其重拨(控制载体绝不参与重拨/轮换/排空/缩容);
+    /// 2. 仅当 `cfg.final_k >= 2` 时将认证拨号器安装到池级单槽 `PoolInner.redial` 并递增
+    ///    `redial_epoch`(淘汰任何旧 epoch 慢拨),同时放开 `active_prefix = usize::MAX`;
+    /// 3. `cfg.final_k == 1` 时保持 `redial = None` 且禁用全部成员重拨(守住单载体不变量);
+    /// 4. 若握手窗口内已有初始数据载体死亡造成欠额,立刻经认证拨号器补位。
+    pub async fn activate_runtime_pool(
+        &self,
+        control_member_id: u64,
+        dialer: Option<PoolRedial>,
+        cfg: RuntimePoolConfig,
+    ) {
+        let final_k = cfg.final_k.max(1);
+        let server_cap = cfg.server_cap.max(1);
+        let mut normalized_cfg = cfg;
+        normalized_cfg.final_k = final_k;
+        normalized_cfg.server_cap = server_cap;
+        normalized_cfg.max_draining = normalized_cfg.max_draining.max(1);
+        let (dead_to_shutdown, refill_plan) = {
+            let mut ms = self.inner.members.write().await;
+            if self.inner.shutdown.load(Ordering::Acquire) {
+                drop(ms);
+                self.inner.shutdown_sweep();
+                return;
+            }
+            // 先清扫握手窗口内已死亡但尚未被 health_watch 回收的成员,避免僵死句柄滞留表内。
+            let mut dead_members = Vec::new();
+            let mut i = 0;
+            while i < ms.len() {
+                if ms[i].mux.is_dead() {
+                    let removed = ms.remove(i);
+                    removed.disable_redial();
+                    dead_members.push(removed);
+                } else {
+                    i += 1;
+                }
+            }
+            {
+                let mut pol = self.inner.policy.lock().unwrap_or_else(|e| e.into_inner());
+                *pol = normalized_cfg.clone();
+            }
+            self.inner
+                .control_host_id
+                .store(control_member_id, Ordering::Release);
+            for m in ms.iter() {
+                m.init_runtime_policy(&normalized_cfg);
+                if m.id == control_member_id {
+                    m.disable_redial();
+                }
+            }
+            self.inner
+                .desired_active_k
+                .store(final_k, Ordering::Release);
+            self.inner.server_cap.store(server_cap, Ordering::Release);
+
+            let (installed_dialer, epoch) = {
+                let mut slot = self.inner.redial.lock().unwrap_or_else(|e| e.into_inner());
+                let next_epoch = self
+                    .inner
+                    .redial_epoch
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1);
+                if final_k >= 2 {
+                    *slot = dialer.clone();
+                    (dialer, next_epoch)
+                } else {
+                    *slot = None;
+                    for m in ms.iter() {
+                        m.disable_redial();
+                    }
+                    (None, next_epoch)
+                }
+            };
+            if final_k >= 2 {
+                // 收敛完成后释放分派前缀,防止轮换/扩容追加在尾部的健康成员被旧前缀截断。
+                self.inner
+                    .active_prefix
+                    .store(usize::MAX, Ordering::Release);
+            }
+            self.inner.runtime_activated.store(true, Ordering::Release);
+
+            // 注意:上面刚刚在写锁内把 `redial_epoch` 从 E 递增至 E+1,当前所有在途的
+            // `self.inner.redialing` 均属于旧 epoch E(落地必被丢弃),且尚无任何 E+1 重拨在途。
+            // 因此欠额必须按 `final_k - live_active` 精确计算,绝不可减去旧 epoch 的 `in_flight`!
+            let live_active = ms
+                .iter()
+                .filter(|m| !m.mux.is_dead() && !m.is_draining())
+                .count();
+            let deficit = final_k.saturating_sub(live_active);
+            let plan = match (installed_dialer, deficit) {
+                (Some(r), n) if n > 0 => {
+                    self.inner.redialing.fetch_add(n, Ordering::AcqRel);
+                    Some((r, epoch, n))
+                }
+                _ => None,
+            };
+            self.inner.mark_dead_if_exhausted(&ms);
+            (dead_members, plan)
+        };
+        for m in dead_to_shutdown {
+            m.mux.shutdown();
+        }
+        self.inner.changed.notify_waiters();
+        self.inner.watch_wake.notify_one();
+        self.inner.shutdown_sweep();
+
+        if let Some((r, epoch, deficit)) = refill_plan {
+            if self.inner.shutdown.load(Ordering::Acquire) {
+                self.inner.redialing.fetch_sub(deficit, Ordering::AcqRel);
+            } else {
+                for _ in 0..deficit {
+                    tokio::spawn(redial_loop(self.inner.clone(), r.clone(), epoch));
+                }
+            }
+        }
+    }
+
     /// 打开一个流并返回其落点成员身份(round-10.1):报到循环据此精确摘除
     /// 失败的载体,不依赖易漂移的下标。语义与 open_stream 完全一致(同轮转/
     /// 同死亡重试),仅在成功返回时附带成员 id(非池/无成员时不可能出现)。
@@ -3183,21 +3828,37 @@ impl YamuxMultiplexerPool {
                 } else {
                     u64::MAX
                 };
-                let mut alive_total = 0usize;
-                let mut alive_data = 0usize;
+                // R2.2 三级优先级过滤(零分配、零 syscall):
+                // - Tier 1(首选):存活 && 非 Draining && 避开隔离控制载体
+                // - Tier 2(退路 A,极端瞬态全数据载体均 Draining):存活 && 避开隔离控制载体
+                // - Tier 3(退路 B,全部数据载体均死):存活(含控制载体兜底)
+                let mut tier1_count = 0usize;
+                let mut tier2_count = 0usize;
+                let mut tier3_count = 0usize;
                 let mut any_dead = false;
                 for m in prefix {
                     if m.mux.is_dead() {
                         any_dead = true;
-                    } else {
-                        alive_total += 1;
-                        if ctrl_id != u64::MAX && m.id != ctrl_id {
-                            alive_data += 1;
+                        continue;
+                    }
+                    tier3_count += 1;
+                    let is_ctrl = ctrl_id != u64::MAX && m.id == ctrl_id;
+                    if !is_ctrl {
+                        tier2_count += 1;
+                        if !m.is_draining() {
+                            tier1_count += 1;
                         }
                     }
                 }
-                let skip_ctrl = ctrl_id != u64::MAX && alive_data > 0;
-                let alive_count = if skip_ctrl { alive_data } else { alive_total };
+                let (tier, alive_count) = if tier1_count > 0 {
+                    (1u8, tier1_count)
+                } else if tier2_count > 0 {
+                    (2u8, tier2_count)
+                } else if tier3_count > 0 {
+                    (3u8, tier3_count)
+                } else {
+                    (0u8, 0usize)
+                };
                 let picked = if alive_count == 0 {
                     None
                 } else {
@@ -3205,26 +3866,37 @@ impl YamuxMultiplexerPool {
                         Some(sc) => self.inner.next_scope_rr(sc),
                         None => self.inner.rr.fetch_add(1, Ordering::Relaxed),
                     } % alive_count;
-                    let load_of = |m: &PoolMember| -> (usize, usize) {
+                    let in_tier = |m: &PoolMember| -> bool {
+                        if m.mux.is_dead() {
+                            return false;
+                        }
+                        match tier {
+                            1 => !m.is_draining() && (ctrl_id == u64::MAX || m.id != ctrl_id),
+                            2 => ctrl_id == u64::MAX || m.id != ctrl_id,
+                            _ => true,
+                        }
+                    };
+                    let load_of = |m: &PoolMember| -> (usize, usize, usize, usize) {
+                        let p = m.health_penalty() as usize;
                         match scope {
                             Some(sc) => {
                                 let (idle, active) = m.scope_counts(sc);
                                 if pooled {
-                                    (idle, active)
+                                    (p, idle, active, m.total_active())
                                 } else {
-                                    (active, idle)
+                                    (p, active, idle, m.total_active())
                                 }
                             }
-                            None => (m.active_streams.load(Ordering::Acquire), 0),
+                            None => (p, m.total_active(), 0, 0),
                         }
                     };
-                    // 单遍按轮转起点顺序扫描存活成员(等价于 alive[start..]+alive[..start])。
-                    let mut best_load = (usize::MAX, usize::MAX);
+                    // 单遍按轮转起点顺序扫描选定 Tier 的存活成员(等价于 tier[start..]+tier[..start])。
+                    let mut best_load = (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
                     let mut best_member: Option<&Arc<PoolMember>> = None;
                     let mut seen_alive = 0usize;
                     // 第一段:alive_idx ∈ [start, alive_count)
                     for m in prefix {
-                        if m.mux.is_dead() || (skip_ctrl && m.id == ctrl_id) {
+                        if !in_tier(m) {
                             continue;
                         }
                         if seen_alive >= start {
@@ -3232,7 +3904,7 @@ impl YamuxMultiplexerPool {
                             if load < best_load {
                                 best_load = load;
                                 best_member = Some(m);
-                                if load == (0, 0) {
+                                if load == (0, 0, 0, 0) {
                                     break;
                                 }
                             }
@@ -3240,10 +3912,10 @@ impl YamuxMultiplexerPool {
                         seen_alive += 1;
                     }
                     // 第二段:alive_idx ∈ [0, start)
-                    if best_load > (0, 0) && start > 0 {
+                    if best_load > (0, 0, 0, 0) && start > 0 {
                         let mut seen2 = 0usize;
                         for m in prefix {
-                            if m.mux.is_dead() || (skip_ctrl && m.id == ctrl_id) {
+                            if !in_tier(m) {
                                 continue;
                             }
                             if seen2 >= start {
@@ -3253,7 +3925,7 @@ impl YamuxMultiplexerPool {
                             if load < best_load {
                                 best_load = load;
                                 best_member = Some(m);
-                                if load == (0, 0) {
+                                if load == (0, 0, 0, 0) {
                                     break;
                                 }
                             }
@@ -3332,7 +4004,8 @@ impl YamuxMultiplexerPool {
                     let member_id = m.id;
                     match m.mux.open_mux_stream().await {
                         Ok(mut s) => {
-                            s.attach_lease(lease, member_id);
+                            let drain_tok = m.drain_idle_cancel.get().cloned();
+                            s.attach_pool_meta(lease, member_id, drain_tok);
                             if m.mux.is_dead() {
                                 // 成功即死(连接在开流瞬间终结):顺手收敛,
                                 // 流本身随错误语义由上层处理
@@ -3365,7 +4038,7 @@ impl YamuxMultiplexerPool {
                         let (idle, active) = m.scope_counts(sc);
                         idle + active
                     }
-                    None => m.active_streams.load(Ordering::Acquire),
+                    None => m.total_active(),
                 };
                 (m.id, c)
             })
@@ -3395,7 +4068,7 @@ impl YamuxMultiplexerPool {
         // 冻结(读取侧已统一 min(表长),无需在此收缩)。
         let ms = self.inner.members.read().await;
         let want = n.max(1);
-        self.inner.redial_target.store(want, Ordering::Release);
+        self.inner.desired_active_k.store(want, Ordering::Release);
         self.inner.active_prefix.store(want, Ordering::Release);
         drop(ms);
     }
@@ -3433,17 +4106,18 @@ impl YamuxMultiplexerPool {
             return AttachOutcome::PoolShutdown;
         };
         let id = self.inner.next_member_id.fetch_add(1, Ordering::Relaxed);
-        let member = Arc::new(PoolMember::new(id, mux, None));
+        let member = Arc::new(PoolMember::new(id, mux, true));
         let mut ms = self.inner.members.write().await;
         // ★ 裁决点:与 push 同处一把写锁之内,窗口为零。
         //
         // 口径:`cap` 含**池外的首载体**,故 `len + 1(首载体) + 1(本次) <= cap`。
-        // 另一个成员上限裁决点在客户端池的 `redial_loop`(用 `redial_target`,
-        // 首载体在**池内**,判定式是 `len >= target`)——两者不是同一把尺子,
+        // 另一个成员上限裁决点在客户端池的 `redial_loop`(用 `desired_active_k`,
+        // 首载体在**池内**,判定式是 `active_len >= target`)——两者不是同一把尺子,
         // 不可互换,换算推导与"为什么两条路径结构上互斥"见该处注释
         // (round-53)。
         if ms.len() + 2 > cap {
             drop(ms);
+            self.inner.shutdown_sweep();
             return AttachOutcome::RejectedFull;
         }
         if self.inner.shutdown.load(Ordering::Acquire) {
@@ -3455,9 +4129,14 @@ impl YamuxMultiplexerPool {
         ms.push(member.clone());
         self.inner.dead.store(false, Ordering::Release);
         let h = Self::spawn_accept_forward(&self.inner, member, tx);
-        self.inner.forward_tasks.lock().unwrap().push(h);
+        {
+            let mut tasks = self.inner.forward_tasks.lock().unwrap();
+            tasks.retain(|t| !t.is_finished());
+            tasks.push(h);
+        }
         self.inner.changed.notify_waiters();
         drop(ms);
+        self.inner.shutdown_sweep();
         AttachOutcome::Attached
     }
 
@@ -3482,6 +4161,7 @@ impl YamuxMultiplexerPool {
     /// 调用方契约:拿到 `Err(mux)` 后**必须**在合适时机调用
     /// [`YamuxMultiplexer::shutdown_after_flush`] 或 [`YamuxMultiplexer::shutdown`],
     /// 不得再次 drop 了事(那会退回本方法要修的泄漏)。
+    #[allow(clippy::result_large_err)]
     pub async fn attach_carrier_with_cap_gated(
         &self,
         mux: YamuxMultiplexer,
@@ -3492,12 +4172,13 @@ impl YamuxMultiplexerPool {
             return Err(mux);
         };
         let id = self.inner.next_member_id.fetch_add(1, Ordering::Relaxed);
-        let member = Arc::new(PoolMember::new(id, mux, None));
+        let member = Arc::new(PoolMember::new(id, mux, true));
         let mut ms = self.inner.members.write().await;
         // ★ 裁决点:与 push 同处一把写锁之内,窗口为零(同 round-48)。
         // 口径换算见 `attach_carrier_with_cap` 与 `redial_loop` 的注释。
         if ms.len() + 2 > cap {
             drop(ms);
+            self.inner.shutdown_sweep();
             // 不入表,载体交还(此处 member 是唯一 Arc 持有者)。
             let m = Arc::try_unwrap(member)
                 .ok()
@@ -3513,9 +4194,14 @@ impl YamuxMultiplexerPool {
         ms.push(member.clone());
         self.inner.dead.store(false, Ordering::Release);
         let h = Self::spawn_accept_forward(&self.inner, member, tx);
-        self.inner.forward_tasks.lock().unwrap().push(h);
+        {
+            let mut tasks = self.inner.forward_tasks.lock().unwrap();
+            tasks.retain(|t| !t.is_finished());
+            tasks.push(h);
+        }
         self.inner.changed.notify_waiters();
         drop(ms);
+        self.inner.shutdown_sweep();
         Ok(AttachOutcome::Attached)
     }
 
@@ -3557,27 +4243,33 @@ impl YamuxMultiplexerPool {
         let (target, remain, tx) = {
             let mut ms = self.inner.members.write().await;
             if self.inner.shutdown.load(Ordering::Acquire) {
+                drop(ms);
+                self.inner.shutdown_sweep();
                 return false;
             }
             let target = match by {
                 DetachBy::Index(index) => {
                     if index >= ms.len() {
+                        drop(ms);
+                        self.inner.shutdown_sweep();
                         return false;
                     }
                     ms.remove(index)
                 }
                 DetachBy::Id(id) => {
                     let Some(pos) = ms.iter().position(|m| m.id == id) else {
+                        drop(ms);
+                        self.inner.shutdown_sweep();
                         return false;
                     };
                     ms.remove(pos)
                 }
             };
             // 先清配方再 shutdown(见方法注释;顺序是正确性的一部分)
-            target.clear_redial();
+            target.disable_redial();
             target.mux.shutdown();
             if ms.len() == 1 {
-                ms[0].clear_redial();
+                ms[0].disable_redial();
             }
             self.inner.mark_dead_if_exhausted(&ms);
             let remain: Vec<Arc<PoolMember>> = ms.clone();
@@ -3703,6 +4395,7 @@ impl Drop for YamuxMultiplexerPool {
         self.inner.shutdown.store(true, Ordering::Release);
         self.inner.dead.store(true, Ordering::Release);
         self.inner.changed.notify_waiters();
+        self.inner.watch_wake.notify_one();
         // 转发任务立即 abort:它们只停在 accept_stream 上,不承载在途数据。
         let tasks: Vec<_> = std::mem::take(&mut *self.inner.forward_tasks.lock().unwrap());
         for t in tasks {
@@ -3770,10 +4463,10 @@ async fn reap_member(inner: &Arc<PoolInner>, member: Arc<PoolMember>) {
         inner.shutdown_sweep();
         return;
     }
-    // round-10:redial 必须在写锁内读取。detach_carrier 在写锁内先清
-    // 配方再 shutdown;若在锁外提前读,可能读到刚被清掉的旧值并把
-    // 已 detach 的载体重拨回来。
-    let redial = member.redial();
+    // round-10 / R1.4:必须在写锁内读取池级重拨配方与代次号。detach_carrier
+    // 与 Draining 在写锁内先置 `redial_disabled = true` 再 shutdown;若在锁外
+    // 提前读,可能读到旧状态并把已摘除/排空的载体重拨回来。
+    let redial = inner.redial_for(&member);
     ms.retain(|x| !Arc::ptr_eq(x, &member));
     inner.mark_dead_if_exhausted(&ms);
     drop(ms);
@@ -3782,50 +4475,1040 @@ async fn reap_member(inner: &Arc<PoolInner>, member: Arc<PoolMember>) {
     // 且其 `try_read` 快照落空;释放锁后补做载体关停,避免"标志已置而
     // 连接仍活着"直到 PoolInner 最后一次释放。
     inner.shutdown_sweep();
-    if let Some(redial) = redial {
+    if let Some((redial, epoch)) = redial {
         if !inner.shutdown.load(Ordering::Acquire) {
             inner.redialing.fetch_add(1, Ordering::AcqRel);
-            tokio::spawn(redial_loop(inner.clone(), redial));
+            tokio::spawn(redial_loop(inner.clone(), redial, epoch));
         }
     }
 }
 
-/// 健康监视(优化项 5"故障收敛与健康探测"):周期扫描成员表,死亡载体
-/// 主动剔除并触发重拨——不依赖下一次 open_stream 撞上死成员才收敛
-/// (空闲池同样自愈)。持 Weak:池释放后自动退出,不泄漏任务。
+/// 健康监视与运行期拓扑调度(R2.1 / R2.3 / R2.4):
+/// - 每拍(默认 500ms):第 1 步清扫死亡成员 + Draining 两段式空闲流冲刷与写锁复查关停;
+/// - 每 2 拍(默认 1s,仅 `runtime_activated == true` 后):按确定性优先级执行
+///   第 2 步 `TCP_INFO` 健康采样与控制黑洞 3s 快重连 →
+///   第 3 步欠额自愈巡检 →
+///   第 4 步弹性扩容(M3) →
+///   第 5 步轮换判定(`Emergency > Degraded > Routine`, Case A/Case B) →
+///   第 6 步弹性缩容(M3)。
+///
+/// 绝不在主循环内联 await 拨号;持 Weak,池释放后自动退出不泄漏任务。
 fn spawn_health_watch(inner: &Arc<PoolInner>) {
-    /// 扫描周期 = 空闲池的死亡→重拨感知延迟上限。
-    const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
     let weak = Arc::downgrade(inner);
     tokio::spawn(async move {
+        let mut half_tick: u64 = 0;
         loop {
-            tokio::time::sleep(WATCH_INTERVAL).await;
+            let tick_dur = match weak.upgrade() {
+                Some(inner) => {
+                    if inner.shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    inner.policy_snapshot().timing.watch_tick
+                }
+                None => break,
+            };
+            // 支持 `activate_runtime_pool` / `shutdown` 立即唤醒,不等满上一拍 sleep
+            let woke_early = match weak.upgrade() {
+                Some(inner) => {
+                    let wake = inner.watch_wake.notified();
+                    tokio::select! {
+                        _ = tokio::time::sleep(tick_dur) => false,
+                        _ = wake => true,
+                    }
+                }
+                None => break,
+            };
             let Some(inner) = weak.upgrade() else {
                 break; // 池已释放
             };
             if inner.shutdown.load(Ordering::Acquire) {
                 break;
             }
-            let dead: Vec<Arc<PoolMember>> = inner
-                .members
-                .read()
-                .await
-                .iter()
-                .filter(|m| m.mux.is_dead())
-                .cloned()
-                .collect();
-            for m in dead {
-                reap_member(&inner, m).await;
+            if woke_early {
+                // 仅重置下一拍 sleep 周期,立即按最新 `watch_tick` 进入正常节拍
+                continue;
             }
+            half_tick = half_tick.wrapping_add(1);
+            let do_1s_tick = half_tick.is_multiple_of(2);
+            run_health_watch_tick(&inner, do_1s_tick).await;
         }
     });
 }
 
-/// 重拨循环:退避重试至成功/放弃/池关停。成功 → 追加新成员(继承配方)
-/// 并清除池死标志;放弃(连续失败超上限)→ 成员表空则置死。
-async fn redial_loop(inner: Arc<PoolInner>, redial: PoolRedial) {
+async fn run_health_watch_tick(inner: &Arc<PoolInner>, do_1s_tick: bool) {
+    let policy = inner.policy_snapshot();
+    let timing = policy.timing;
+
+    // ── 第 1a 步:清扫已死亡成员(每拍) ──
+    let dead: Vec<Arc<PoolMember>> = inner
+        .members
+        .read()
+        .await
+        .iter()
+        .filter(|m| m.mux.is_dead())
+        .cloned()
+        .collect();
+    for m in dead {
+        reap_member(inner, m).await;
+    }
+
+    // ── 第 1b 步:Draining 排空扫描(R2.4,每拍) ──
+    sweep_draining_members(inner, &policy).await;
+
+    if !do_1s_tick || !inner.runtime_activated.load(Ordering::Acquire) {
+        return;
+    }
+
+    // ── 第 2 步:1s TCP_INFO 健康采样 + 控制宿主黑洞 3s 快重连(R2.1) ──
+    if policy.health_probe {
+        sample_pool_health(inner).await;
+    }
+
+    // ── 第 3 步:欠额自愈巡检(R2.3,堵住 Case B POOL_FULL 丢载体死锁) ──
+    if try_deficit_refill(inner).await {
+        return;
+    }
+
+    // ── 第 4 步:弹性扩容判定(R3.2:并发信号 A + 弱网信号 B 双驱动,异步 spawn) ──
+    if try_schedule_scale_up(inner, &policy).await {
+        return;
+    }
+
+    // ── 第 5 步:轮换判定(R2.3: Emergency > Degraded > Routine) ──
+    if try_schedule_rotation(inner, &policy, &timing).await {
+        return;
+    }
+
+    // ── 第 6 步:弹性缩容判定(R3.2:全健康 + 低负载 5min 迟滞,单步缩回 min_k) ──
+    let _ = try_schedule_scale_down(inner, &policy, &timing).await;
+}
+
+/// R3.2 第 4 步:WAN 弹性扩容判定(信号 A 并发 ≥ d*8 持续 2s;信号 B 单数据载体有活跃流且
+/// 重传 ≥ 3% 持续 5s 或 RTO 持续 2s)。成功命中后持 `TopologyInflightGuard` 异步 `tokio::spawn`
+/// 拨号,绝不阻塞 `health_watch` 主循环。
+async fn try_schedule_scale_up(inner: &Arc<PoolInner>, policy: &RuntimePoolConfig) -> bool {
+    if !policy.elastic || inner.shutdown.load(Ordering::Acquire) {
+        inner.high_load_streak.store(0, Ordering::Relaxed);
+        return false;
+    }
+    let control_host_id = inner.control_host_id.load(Ordering::Acquire);
+    let server_cap = inner.server_cap.load(Ordering::Acquire);
+    let (live_total, active_k, d_len, total_active_fwd, signal_b_hit) = {
+        let ms = inner.members.read().await;
+        let mut live_total = 0usize;
+        let mut active_k = 0usize;
+        let mut d_len = 0usize;
+        let mut total_fwd = 0usize;
+        let mut sig_b = false;
+        for m in ms.iter() {
+            if m.mux.is_dead() {
+                continue;
+            }
+            live_total += 1;
+            if m.is_draining() {
+                continue;
+            }
+            active_k += 1;
+            if m.id == control_host_id {
+                continue;
+            }
+            d_len += 1;
+            let af = m.active_forwarding();
+            total_fwd = total_fwd.saturating_add(af);
+            if policy.health_probe && af >= 1 {
+                let lc = m.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if lc.health.retrans3_streak >= 5 || lc.health.rto_streak >= 2 {
+                    sig_b = true;
+                }
+            }
+        }
+        (live_total, active_k, d_len, total_fwd, sig_b)
+    };
+
+    // 每 1s 拍维护信号 A 并发持续计数(即使处于冷却期也准确追踪连续状态)
+    let high_streak = if d_len >= 1 && total_active_fwd >= d_len.saturating_mul(8) {
+        inner
+            .high_load_streak
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+    } else {
+        inner.high_load_streak.store(0, Ordering::Relaxed);
+        0
+    };
+
+    let reason = if high_streak >= 2 {
+        "concurrency"
+    } else if signal_b_hit {
+        "weak_network"
+    } else {
+        return false;
+    };
+
+    if active_k >= policy.max_k
+        || live_total >= server_cap
+        || inner.topology_inflight.load(Ordering::Acquire)
+        || inner.now_ms() < inner.scale_up_cooldown_until_ms.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    let Some((redial, epoch)) = inner.pool_redial() else {
+        return false;
+    };
+    let Some(guard) = TopologyInflightGuard::try_acquire(inner) else {
+        return false;
+    };
+    tokio::spawn(scale_up_one_carrier(
+        inner.clone(),
+        guard,
+        redial,
+        epoch,
+        reason,
+    ));
+    true
+}
+
+/// R3.2 异步单步扩容任务(持 `TopologyInflightGuard` RAII 锁)。
+async fn scale_up_one_carrier(
+    inner: Arc<PoolInner>,
+    guard: TopologyInflightGuard,
+    redial: PoolRedial,
+    epoch: u64,
+    reason: &'static str,
+) {
+    let policy = inner.policy_snapshot();
+    let timing = policy.timing;
+    let server_cap = inner.server_cap.load(Ordering::Acquire);
+    match redial().await {
+        Ok(new_mux) => {
+            let new_member = Arc::new(PoolMember::new(
+                inner.next_member_id.fetch_add(1, Ordering::Relaxed),
+                new_mux,
+                false,
+            ));
+            new_member.init_runtime_policy(&policy);
+
+            let mut kept = false;
+            {
+                let mut ms = inner.members.write().await;
+                let shutdown = inner.shutdown.load(Ordering::Acquire);
+                let epoch_ok = inner.redial_epoch.load(Ordering::Acquire) == epoch;
+                let live_total = ms.iter().filter(|m| !m.mux.is_dead()).count();
+                let active_non_draining = ms
+                    .iter()
+                    .filter(|m| !m.mux.is_dead() && !m.is_draining())
+                    .count();
+                if !shutdown
+                    && epoch_ok
+                    && active_non_draining < policy.max_k
+                    && live_total < server_cap
+                {
+                    ms.push(new_member.clone());
+                    let new_k = active_non_draining + 1;
+                    // 守住 min_k..=max_k 不变量:即使扩容拨号期间恰好并发死亡多条载体导致
+                    // `active_non_draining + 1 < policy.min_k`,也不得把 `desired_active_k` 拉低到 min_k 以下。
+                    let target_k = new_k.clamp(policy.min_k, policy.max_k);
+                    inner.desired_active_k.store(target_k, Ordering::Release);
+                    inner.dead.store(false, Ordering::Release);
+                    inner.high_load_streak.store(0, Ordering::Relaxed);
+                    inner.scale_down_idle_since_ms.store(0, Ordering::Release);
+                    inner.set_scale_up_cooldown(timing.scale_up_cooldown);
+                    inner.set_scale_down_cooldown(timing.scale_down_cooldown);
+                    kept = true;
+                    tracing::info!(
+                        from_k = active_non_draining,
+                        to_k = target_k,
+                        member_id = new_member.id,
+                        reason,
+                        "carrier scaled up"
+                    );
+                }
+            }
+            if !kept {
+                new_member.mux.shutdown();
+                inner.set_scale_up_cooldown(timing.dial_fail_backoff);
+            }
+            drop(guard);
+            {
+                let ms = inner.members.read().await;
+                inner.mark_dead_if_exhausted(&ms);
+            }
+            inner.changed.notify_waiters();
+            inner.shutdown_sweep();
+        }
+        Err(err) => {
+            inner.set_scale_up_cooldown(timing.dial_fail_backoff);
+            tracing::warn!(
+                reason,
+                error = %err,
+                "carrier scale-up dial failed, backing off"
+            );
+            drop(guard);
+            let ms = inner.members.read().await;
+            inner.mark_dead_if_exhausted(&ms);
+            drop(ms);
+            inner.changed.notify_waiters();
+        }
+    }
+}
+
+/// R3.2 第 6 步:WAN 弹性缩容判定(全数据载体健康 `penalty==0` 且总活跃流 ≤ `(d-1)*2`
+/// 连续满足 `scale_down_idle_window` 5 分钟,距上次扩/缩 ≥ 60s,每次单步缩 1 条,
+/// 绝不缩掉 `control_host_id` 或最后 1 条数据载体)。
+async fn try_schedule_scale_down(
+    inner: &Arc<PoolInner>,
+    policy: &RuntimePoolConfig,
+    timing: &PoolTimingConfig,
+) -> bool {
+    if !policy.elastic || inner.shutdown.load(Ordering::Acquire) {
+        inner.scale_down_idle_since_ms.store(0, Ordering::Release);
+        return false;
+    }
+    let control_host_id = inner.control_host_id.load(Ordering::Acquire);
+    let (active_k, d_len, draining_count, all_healthy, total_active_fwd) = {
+        let ms = inner.members.read().await;
+        let mut active_k = 0usize;
+        let mut d_len = 0usize;
+        let mut draining_count = 0usize;
+        let mut all_healthy = true;
+        let mut total_fwd = 0usize;
+        for m in ms.iter() {
+            if m.mux.is_dead() {
+                continue;
+            }
+            if m.is_draining() {
+                draining_count += 1;
+                continue;
+            }
+            active_k += 1;
+            if m.id == control_host_id {
+                continue;
+            }
+            d_len += 1;
+            if m.health_penalty() != 0 {
+                all_healthy = false;
+            }
+            total_fwd = total_fwd.saturating_add(m.active_forwarding());
+        }
+        (active_k, d_len, draining_count, all_healthy, total_fwd)
+    };
+
+    // 必须保留至少 min_k 条活跃载体且至少 1 条数据载体(d > 1 才允许缩 1 条)
+    let idle_threshold = d_len.saturating_sub(1).saturating_mul(2);
+    if active_k <= policy.min_k || d_len <= 1 || !all_healthy || total_active_fwd > idle_threshold {
+        inner.scale_down_idle_since_ms.store(0, Ordering::Release);
+        return false;
+    }
+
+    let now_ms = inner.now_ms().max(1);
+    let since_ms = match inner.scale_down_idle_since_ms.compare_exchange(
+        0,
+        now_ms,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => now_ms,
+        Err(prev) => prev,
+    };
+    let window_ms = timing
+        .scale_down_idle_window
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    if now_ms.saturating_sub(since_ms) < window_ms {
+        return false;
+    }
+    if inner.topology_inflight.load(Ordering::Acquire)
+        || draining_count >= policy.max_draining
+        || inner.now_ms() < inner.scale_down_cooldown_until_ms.load(Ordering::Acquire)
+    {
+        return false;
+    }
+
+    // 写锁内复查全部条件并选出 active_forwarding 最小(平局取最旧)的非控制数据载体置 Draining
+    let scaled = {
+        let ms = inner.members.write().await;
+        if inner.shutdown.load(Ordering::Acquire) {
+            None
+        } else {
+            let mut active_now = 0usize;
+            let mut draining_now = 0usize;
+            let mut data_now = 0usize;
+            let mut all_ok_now = true;
+            let mut total_fwd_now = 0usize;
+            let mut victim: Option<(usize, Instant, Arc<PoolMember>)> = None;
+            for m in ms.iter() {
+                if m.mux.is_dead() {
+                    continue;
+                }
+                if m.is_draining() {
+                    draining_now += 1;
+                    continue;
+                }
+                active_now += 1;
+                if m.id == control_host_id {
+                    continue;
+                }
+                data_now += 1;
+                if m.health_penalty() != 0 {
+                    all_ok_now = false;
+                }
+                let af = m.active_forwarding();
+                total_fwd_now = total_fwd_now.saturating_add(af);
+                let take = match &victim {
+                    None => true,
+                    Some((vaf, vt, _)) => af < *vaf || (af == *vaf && m.created_at < *vt),
+                };
+                if take {
+                    victim = Some((af, m.created_at, m.clone()));
+                }
+            }
+            let thresh_now = data_now.saturating_sub(1).saturating_mul(2);
+            if active_now > policy.min_k
+                && data_now > 1
+                && draining_now < policy.max_draining
+                && all_ok_now
+                && total_fwd_now <= thresh_now
+            {
+                if let Some((_, _, target)) = victim {
+                    target.disable_redial();
+                    target.draining.store(true, Ordering::Release);
+                    {
+                        let mut lc = target.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                        lc.draining_since = Some(Instant::now());
+                        lc.drain_reason = Some(DrainReason::ScaleDown);
+                        lc.idle_fin_sent_at = None;
+                        lc.case_b_emergency_since = None;
+                    }
+                    let new_k = active_now - 1;
+                    inner.desired_active_k.store(new_k, Ordering::Release);
+                    inner.scale_down_idle_since_ms.store(0, Ordering::Release);
+                    inner.set_scale_down_cooldown(timing.scale_down_cooldown);
+                    Some((active_now, new_k, target.id))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    };
+    inner.changed.notify_waiters();
+    inner.shutdown_sweep();
+    if let Some((from_k, to_k, member_id)) = scaled {
+        tracing::info!(from_k, to_k, member_id, "carrier scaled down");
+        true
+    } else {
+        false
+    }
+}
+
+/// R2.4:扫描全部 Draining 成员,执行两段式空闲预热流优雅冲刷 + 写锁复查关闭 + Emergency 60s 恢复复查。
+async fn sweep_draining_members(inner: &Arc<PoolInner>, policy: &RuntimePoolConfig) {
+    let draining: Vec<Arc<PoolMember>> = inner
+        .members
+        .read()
+        .await
+        .iter()
+        .filter(|m| m.is_draining() && !m.mux.is_dead())
+        .cloned()
+        .collect();
+    let timing = policy.timing;
+    for m in draining {
+        let (draining_since, reason, idle_fin_sent_at) = {
+            let lc = m.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            (lc.draining_since, lc.drain_reason, lc.idle_fin_sent_at)
+        };
+        let Some(since) = draining_since else {
+            continue;
+        };
+        let elapsed = since.elapsed();
+        let active = m.active_forwarding();
+
+        if active == 0 && elapsed >= timing.drain_settle_grace {
+            // 两段式空闲流冲刷:
+            // 若存在 `drain_idle_cancel` 令牌,首次观察到 `idle_pooled > 0` 时仅 cancel 令牌并
+            // 记录 `idle_fin_sent_at`,此后必须完整等待 `idle_fin_flush_grace (500ms)` 才放行
+            // (绝不因 `idle_pooled == 0` 提前短路绕过 500ms 冲刷宽限)。
+            if let Some(tok) = m.drain_idle_cancel.get() {
+                if let Some(sent_at) = idle_fin_sent_at {
+                    if sent_at.elapsed() < timing.idle_fin_flush_grace {
+                        continue;
+                    }
+                } else if m.idle_pooled() > 0 {
+                    tok.cancel();
+                    let mut lc = m.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                    if lc.idle_fin_sent_at.is_none() {
+                        lc.idle_fin_sent_at = Some(Instant::now());
+                    }
+                    continue;
+                }
+            }
+            // 放行前在写锁内复查 `active_forwarding == 0`,将竞态收窄至同步无 await 临界区。
+            let closed = {
+                let mut ms = inner.members.write().await;
+                if m.active_forwarding() == 0 && ms.iter().any(|x| Arc::ptr_eq(x, &m)) {
+                    m.disable_redial();
+                    ms.retain(|x| !Arc::ptr_eq(x, &m));
+                    inner.mark_dead_if_exhausted(&ms);
+                    true
+                } else {
+                    false
+                }
+            };
+            if closed {
+                m.mux.shutdown();
+                inner.changed.notify_waiters();
+                inner.shutdown_sweep();
+                tracing::info!(
+                    member_id = m.id,
+                    drain_ms = elapsed.as_millis() as u64,
+                    forced = false,
+                    "carrier drained and closed"
+                );
+            } else {
+                inner.shutdown_sweep();
+            }
+            continue;
+        }
+
+        // Emergency 排空上限 60s:先复查健康状态,已恢复则降级 Routine 不强杀长连接;
+        // 仅仍处严重黑洞(penalty >= 3 或 retransmits > 0)时强杀回收。
+        if active > 0
+            && reason == Some(DrainReason::Emergency)
+            && elapsed >= timing.emergency_drain_cap
+        {
+            let recovered = if policy.health_probe {
+                if let Some(snap) = m.mux.health_probe().and_then(|p| p.snapshot()) {
+                    let still_em = crate::tcp_probe::is_snapshot_emergency(&snap);
+                    !still_em && snap.retransmits == 0
+                } else {
+                    m.health_penalty() < 3
+                }
+            } else {
+                m.health_penalty() < 3
+            };
+            if recovered {
+                m.health_penalty.store(0, Ordering::Relaxed);
+                let mut lc = m.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                lc.drain_reason = Some(DrainReason::Routine);
+                tracing::info!(
+                    member_id = m.id,
+                    drain_ms = elapsed.as_millis() as u64,
+                    "emergency draining carrier recovered, downgraded to routine drain"
+                );
+                continue;
+            }
+            let closed = {
+                let mut ms = inner.members.write().await;
+                if ms.iter().any(|x| Arc::ptr_eq(x, &m)) {
+                    m.disable_redial();
+                    ms.retain(|x| !Arc::ptr_eq(x, &m));
+                    inner.mark_dead_if_exhausted(&ms);
+                    true
+                } else {
+                    false
+                }
+            };
+            if closed {
+                m.mux.shutdown();
+                inner.changed.notify_waiters();
+                inner.shutdown_sweep();
+                tracing::warn!(
+                    member_id = m.id,
+                    drain_ms = elapsed.as_millis() as u64,
+                    forced = true,
+                    "emergency draining carrier force-closed after cap"
+                );
+            } else {
+                inner.shutdown_sweep();
+            }
+        }
+    }
+}
+
+/// R2.1:每 1s 对所有非 dead、非 draining 成员(含 `control_host_id`)采样 `TCP_INFO`,
+/// 更新 `health_penalty` 与连续计数,并在控制宿主连续 3 拍 `penalty == 3` 时触发快重连。
+async fn sample_pool_health(inner: &Arc<PoolInner>) {
+    let candidates: Vec<Arc<PoolMember>> = inner
+        .members
+        .read()
+        .await
+        .iter()
+        .filter(|m| !m.mux.is_dead() && !m.is_draining())
+        .cloned()
+        .collect();
+    let mut snapshots: Vec<(Arc<PoolMember>, Option<crate::tcp_probe::TcpInfoSnapshot>)> =
+        Vec::with_capacity(candidates.len());
+    for m in candidates {
+        let snap = m.mux.health_probe().and_then(|p| p.snapshot());
+        snapshots.push((m, snap));
+    }
+    let pool_min_rtt_us = snapshots
+        .iter()
+        .filter_map(|(_, s)| s.map(|x| x.rtt_us))
+        .filter(|&rtt| rtt > 0)
+        .min()
+        .unwrap_or(0);
+    let control_host_id = inner.control_host_id.load(Ordering::Acquire);
+
+    for (m, snap_opt) in snapshots {
+        let Some(snap) = snap_opt else {
+            // 单载体探针为 None(如 try_clone_to_owned 失败):该成员保持 penalty=0
+            // 并清空旧采样状态(避免残留 prev / case_b_emergency_since),不影响其余成员。
+            m.health_penalty.store(0, Ordering::Relaxed);
+            let mut lc = m.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            lc.health = crate::tcp_probe::CarrierHealthState::default();
+            lc.case_b_emergency_since = None;
+            continue;
+        };
+        let (outcome, em_streak) = {
+            let mut lc = m.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            let o =
+                crate::tcp_probe::evaluate_carrier_health(&mut lc.health, snap, pool_min_rtt_us);
+            // 载体一旦离开 penalty == 3,立刻清零 Case B 满额 Emergency 起始计时,
+            // 杜绝历史瞬态异常跨恢复周期累积导致下次直接跳过 30s 宽限强杀活跃流。
+            if o.penalty < 3 {
+                lc.case_b_emergency_since = None;
+            }
+            (o, lc.health.emergency_streak)
+        };
+        m.health_penalty.store(outcome.penalty, Ordering::Relaxed);
+        if outcome.should_log_degraded {
+            tracing::warn!(
+                member_id = m.id,
+                penalty = outcome.penalty,
+                rtt_us = snap.rtt_us,
+                retransmits = snap.retransmits,
+                retrans_rate = outcome.retrans_rate,
+                "carrier health degraded"
+            );
+        } else if outcome.should_log_recovered {
+            tracing::info!(
+                member_id = m.id,
+                rtt_us = snap.rtt_us,
+                "carrier health recovered"
+            );
+        }
+        // 控制宿主载体连续 3s 处于 penalty == 3:触发电平触发的会话级快重连,
+        // 绝不将其置 Draining 或单独关停。
+        if m.id == control_host_id && em_streak >= 3 {
+            inner.control_blackhole_cancel.cancel();
+        }
+    }
+}
+
+/// R2.3 第 3 步:欠额自愈巡检(受 `runtime_activated` 总门控与 16 次耗尽 60s 冷却保护)。
+async fn try_deficit_refill(inner: &Arc<PoolInner>) -> bool {
+    if inner.shutdown.load(Ordering::Acquire) {
+        return false;
+    }
+    let desired = inner.desired_active_k.load(Ordering::Acquire);
+    if desired < 2 || desired == usize::MAX {
+        return false;
+    }
+    if inner.now_ms() < inner.deficit_cooldown_until_ms.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some((redial, epoch)) = inner.pool_redial() else {
+        return false;
+    };
+    let active_non_draining = {
+        let ms = inner.members.read().await;
+        ms.iter()
+            .filter(|m| !m.mux.is_dead() && !m.is_draining())
+            .count()
+    };
+    let in_flight = inner.redialing.load(Ordering::Acquire);
+    let topo = usize::from(inner.topology_inflight.load(Ordering::Acquire));
+    let accounted = active_non_draining
+        .saturating_add(in_flight)
+        .saturating_add(topo);
+    if accounted >= desired {
+        return false;
+    }
+    let missing = desired - accounted;
+    inner.redialing.fetch_add(missing, Ordering::AcqRel);
+    if inner.shutdown.load(Ordering::Acquire) {
+        inner.redialing.fetch_sub(missing, Ordering::AcqRel);
+        return false;
+    }
+    for _ in 0..missing {
+        tokio::spawn(redial_loop(inner.clone(), redial.clone(), epoch));
+    }
+    true
+}
+
+/// R2.3 第 5 步:按 `Emergency > Degraded > Routine` 优先级调度轮换(Case A / Case B)。
+async fn try_schedule_rotation(
+    inner: &Arc<PoolInner>,
+    policy: &RuntimePoolConfig,
+    timing: &PoolTimingConfig,
+) -> bool {
+    if inner.shutdown.load(Ordering::Acquire)
+        || inner.topology_inflight.load(Ordering::Acquire)
+        || inner.now_ms() < inner.rotation_cooldown_until_ms.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    let Some((redial, epoch)) = inner.pool_redial() else {
+        return false;
+    };
+
+    let control_host_id = inner.control_host_id.load(Ordering::Acquire);
+    let server_cap = inner.server_cap.load(Ordering::Acquire);
+    let (live_total, draining_count, ctrl_penalty, data_candidates) = {
+        let ms = inner.members.read().await;
+        let mut live_total = 0usize;
+        let mut draining_count = 0usize;
+        let mut ctrl_penalty = 0u8;
+        let mut data = Vec::new();
+        for m in ms.iter() {
+            if m.mux.is_dead() {
+                continue;
+            }
+            live_total += 1;
+            if m.id == control_host_id {
+                ctrl_penalty = m.health_penalty();
+                // 控制宿主载体绝对豁免:绝不进入轮换/排空/缩容候选集(含 LAN K=2 未隔离)。
+                continue;
+            }
+            if m.is_draining() {
+                draining_count += 1;
+                continue;
+            }
+            data.push(m.clone());
+        }
+        (live_total, draining_count, ctrl_penalty, data)
+    };
+
+    let d_len = data_candidates.len();
+    if d_len == 0 {
+        return false;
+    }
+
+    // 全池同步抖动保护:|D| >= 2 且全部数据载体均 penalty >= 2 时禁止 Degraded/Emergency 轮换。
+    let all_data_degraded = d_len >= 2 && data_candidates.iter().all(|m| m.health_penalty() >= 2);
+    let is_case_b = live_total >= server_cap;
+
+    // 离开 Case B 或载体空闲/非 Emergency 时清零 `case_b_emergency_since`,防止陈旧时间戳跨周期生效。
+    for m in &data_candidates {
+        if !is_case_b || m.active_forwarding() == 0 || m.health_penalty() < 3 {
+            let mut lc = m.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            if lc.case_b_emergency_since.is_some() {
+                lc.case_b_emergency_since = None;
+            }
+        }
+    }
+
+    // 1) Emergency 候选(Case B 下:先记录所有活跃 Emergency 成员的满额等待计时,
+    //    并优先挑选可立刻执行的 `active == 0` 或已达 `case_b_emergency_wait` 的成员,
+    //    避免未到 30s 的活跃载体饿死同池空闲载体!)
+    let mut picked: Option<(Arc<PoolMember>, DrainReason, bool)> = None;
+    if policy.health_probe && !all_data_degraded {
+        let em_threshold = if d_len == 1 { 5 } else { 2 };
+        if d_len > 1 || ctrl_penalty < 2 {
+            let mut best: Option<(bool, u32, Instant, Arc<PoolMember>, bool)> = None;
+            for m in &data_candidates {
+                let (em_streak, case_b_forced) = {
+                    let mut lc = m.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                    let s = lc.health.emergency_streak;
+                    if s < em_threshold {
+                        lc.case_b_emergency_since = None;
+                        continue;
+                    }
+                    let forced = if is_case_b && m.active_forwarding() > 0 {
+                        let since = *lc.case_b_emergency_since.get_or_insert_with(Instant::now);
+                        since.elapsed() >= timing.case_b_emergency_wait && m.health_penalty() >= 3
+                    } else {
+                        false
+                    };
+                    (s, forced)
+                };
+                if is_case_b && m.active_forwarding() > 0 && !case_b_forced {
+                    continue;
+                }
+                // 优先选空闲(`is_idle == true`),次选更高 streak,再选最旧 created_at
+                let is_idle = m.active_forwarding() == 0;
+                let take = match &best {
+                    None => true,
+                    Some((bi, bs, bt, _, _)) => {
+                        (is_idle && !*bi)
+                            || (is_idle == *bi
+                                && (em_streak > *bs || (em_streak == *bs && m.created_at < *bt)))
+                    }
+                };
+                if take {
+                    best = Some((is_idle, em_streak, m.created_at, m.clone(), case_b_forced));
+                }
+            }
+            if let Some((_, _, _, m, forced)) = best {
+                picked = Some((m, DrainReason::Emergency, forced));
+            }
+        }
+    }
+
+    // 2) Degraded 候选(Case B 下跳过 `active_forwarding > 0`,避免活跃载体饿死同池空闲候选)
+    if picked.is_none() && policy.health_probe && !all_data_degraded {
+        // |D| == 1 且服务端名额已满时不触发 Degraded(避免拆掉唯一数据载体)
+        if d_len > 1 || !is_case_b {
+            let mut best: Option<(u32, Instant, Arc<PoolMember>)> = None;
+            for m in &data_candidates {
+                if is_case_b && m.active_forwarding() > 0 {
+                    continue;
+                }
+                let deg_streak = m
+                    .lifecycle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .health
+                    .degraded_streak;
+                if deg_streak >= 5 {
+                    let take = match &best {
+                        None => true,
+                        Some((bs, bt, _)) => {
+                            deg_streak > *bs || (deg_streak == *bs && m.created_at < *bt)
+                        }
+                    };
+                    if take {
+                        best = Some((deg_streak, m.created_at, m.clone()));
+                    }
+                }
+            }
+            if let Some((_, _, m)) = best {
+                picked = Some((m, DrainReason::Degraded, false));
+            }
+        }
+    }
+
+    // 3) Routine 候选(仅 WAN + rotate_enabled + 空闲克制 streams_served > 0;
+    //    Case B 下同样跳过 `active_forwarding > 0`,避免活跃载体队头阻塞同池空闲载体)
+    if picked.is_none() && policy.is_wan && policy.rotate_enabled {
+        let mut best: Option<(Instant, Arc<PoolMember>)> = None;
+        for m in &data_candidates {
+            if is_case_b && m.active_forwarding() > 0 {
+                continue;
+            }
+            let served = m.streams_served();
+            if served == 0 {
+                continue;
+            }
+            let (max_lifetime, max_reuse) = {
+                let lc = m.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                (lc.max_lifetime, lc.max_reuse_streams)
+            };
+            let ttl_due = max_lifetime.is_some_and(|ttl| m.created_at.elapsed() >= ttl);
+            let streams_due = max_reuse > 0 && served >= max_reuse;
+            if ttl_due || streams_due {
+                let take = match &best {
+                    None => true,
+                    Some((bt, _)) => m.created_at < *bt,
+                };
+                if take {
+                    best = Some((m.created_at, m.clone()));
+                }
+            }
+        }
+        if let Some((_, m)) = best {
+            picked = Some((m, DrainReason::Routine, false));
+        }
+    }
+
+    let Some((target, reason, allow_force_emergency)) = picked else {
+        return false;
+    };
+
+    if !is_case_b {
+        // ── Case A:标准 Make-Before-Break(先拨新后排空旧) ──
+        if draining_count >= policy.max_draining {
+            return false;
+        }
+        let Some(guard) = TopologyInflightGuard::try_acquire(inner) else {
+            return false;
+        };
+        tokio::spawn(rotate_member_make_before_break(
+            inner.clone(),
+            guard,
+            redial,
+            epoch,
+            target.id,
+            reason,
+        ));
+        return true;
+    }
+
+    // ── Case B:服务端名额已满(live_total >= server_cap) ──
+    // 写锁内复查后摘除关停,立即转交 `redial_loop` 退避补位(跨过服务端 FIN 窗口与瞬态 POOL_FULL)。
+    let detached = {
+        let mut ms = inner.members.write().await;
+        if inner.shutdown.load(Ordering::Acquire)
+            || inner.redial_epoch.load(Ordering::Acquire) != epoch
+        {
+            false
+        } else if let Some(pos) = ms.iter().position(|x| x.id == target.id) {
+            let m = &ms[pos];
+            let still_eligible = !m.mux.is_dead()
+                && !m.is_draining()
+                && (m.active_forwarding() == 0
+                    || (allow_force_emergency && m.health_penalty() >= 3));
+            if still_eligible {
+                let removed = ms.remove(pos);
+                removed.disable_redial();
+                inner.redialing.fetch_add(1, Ordering::AcqRel);
+                inner.mark_dead_if_exhausted(&ms);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if !detached {
+        inner.shutdown_sweep();
+        return false;
+    }
+    target.mux.shutdown();
+    inner.changed.notify_waiters();
+    inner.shutdown_sweep();
+    let cd = match reason {
+        DrainReason::Emergency => timing.emergency_cooldown,
+        _ => timing.rotate_cooldown,
+    };
+    inner.set_rotation_cooldown(cd);
+    tracing::info!(
+        member_id = target.id,
+        ?reason,
+        forced = allow_force_emergency,
+        "server cap full: detached carrier and handed off refill to redial_loop"
+    );
+    if inner.shutdown.load(Ordering::Acquire) {
+        inner.redialing.fetch_sub(1, Ordering::AcqRel);
+    } else {
+        tokio::spawn(redial_loop(inner.clone(), redial, epoch));
+    }
+    true
+}
+
+/// R2.3 Case A:异步 Make-Before-Break 轮换任务(持 `TopologyInflightGuard` RAII 锁)。
+async fn rotate_member_make_before_break(
+    inner: Arc<PoolInner>,
+    guard: TopologyInflightGuard,
+    redial: PoolRedial,
+    epoch: u64,
+    target_id: u64,
+    reason: DrainReason,
+) {
+    let policy = inner.policy_snapshot();
+    let timing = policy.timing;
+    match redial().await {
+        Ok(new_mux) => {
+            let new_member = Arc::new(PoolMember::new(
+                inner.next_member_id.fetch_add(1, Ordering::Relaxed),
+                new_mux,
+                false,
+            ));
+            new_member.init_runtime_policy(&policy);
+
+            let server_cap = inner.server_cap.load(Ordering::Acquire);
+            let mut keep_new = false;
+            {
+                let mut ms = inner.members.write().await;
+                let shutdown = inner.shutdown.load(Ordering::Acquire);
+                let epoch_ok = inner.redial_epoch.load(Ordering::Acquire) == epoch;
+                let live_total = ms.iter().filter(|m| !m.mux.is_dead()).count();
+                let draining_count = ms
+                    .iter()
+                    .filter(|m| !m.mux.is_dead() && m.is_draining())
+                    .count();
+                if !shutdown && epoch_ok && live_total < server_cap {
+                    if let Some(target) = ms
+                        .iter()
+                        .find(|m| m.id == target_id && !m.mux.is_dead() && !m.is_draining())
+                        .cloned()
+                    {
+                        if draining_count < policy.max_draining {
+                            ms.push(new_member.clone());
+                            target.disable_redial();
+                            target.draining.store(true, Ordering::Release);
+                            {
+                                let mut lc =
+                                    target.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                                lc.draining_since = Some(Instant::now());
+                                lc.drain_reason = Some(reason);
+                                lc.idle_fin_sent_at = None;
+                                lc.case_b_emergency_since = None;
+                            }
+                            keep_new = true;
+                            let cd = match reason {
+                                DrainReason::Emergency => timing.emergency_cooldown,
+                                _ => timing.rotate_cooldown,
+                            };
+                            inner.set_rotation_cooldown(cd);
+                            tracing::info!(
+                                old_member_id = target_id,
+                                new_member_id = new_member.id,
+                                ?reason,
+                                "carrier rotated (make-before-break): old carrier draining"
+                            );
+                        }
+                    } else {
+                        // 目标在拨号期间已死/被 reap/已进入 Draining:留作欠额补位不会增加
+                        // `draining_count`,故不受 `draining_count < max_draining` 门控,
+                        // 仅校验 `active_non_draining < desired` 杜绝 K+1 超额。
+                        let desired = inner.desired_active_k.load(Ordering::Acquire);
+                        let active_non_draining = ms
+                            .iter()
+                            .filter(|m| !m.mux.is_dead() && !m.is_draining())
+                            .count();
+                        if active_non_draining < desired {
+                            ms.push(new_member.clone());
+                            keep_new = true;
+                        }
+                    }
+                }
+                if keep_new {
+                    inner.dead.store(false, Ordering::Release);
+                }
+            }
+            if !keep_new {
+                new_member.mux.shutdown();
+            }
+            // 先释放 RAII 守卫使 `topology_inflight == false` 再复查 `mark_dead_if_exhausted`
+            drop(guard);
+            {
+                let ms = inner.members.read().await;
+                inner.mark_dead_if_exhausted(&ms);
+            }
+            inner.changed.notify_waiters();
+            inner.shutdown_sweep();
+        }
+        Err(err) => {
+            inner.set_rotation_cooldown(timing.dial_fail_backoff);
+            tracing::warn!(
+                target_id,
+                ?reason,
+                error = %err,
+                "carrier rotation dial failed, backing off"
+            );
+            drop(guard);
+            let ms = inner.members.read().await;
+            inner.mark_dead_if_exhausted(&ms);
+            drop(ms);
+            inner.changed.notify_waiters();
+        }
+    }
+}
+
+/// 重拨循环:退避重试至成功/放弃/池关停/代次号过期。成功 → 写锁四项复核
+/// (`!shutdown`, `redial_epoch == my_epoch`, 非排空活跃成员数 `< desired_active_k`)
+/// 通过后追加新成员并清除池死标志;放弃(连续失败超上限)→ 成员表空则置死。
+async fn redial_loop(inner: Arc<PoolInner>, redial: PoolRedial, my_epoch: u64) {
     let mut backoff = REDIAL_BACKOFF_START;
-    for _ in 0..REDIAL_MAX_ATTEMPTS {
+    for attempt in 0..REDIAL_MAX_ATTEMPTS {
+        if inner.redial_epoch.load(Ordering::Acquire) != my_epoch
+            || (attempt > 0 && inner.shutdown.load(Ordering::Acquire))
+        {
+            break;
+        }
         match redial().await {
             Ok(mux) => {
                 let mut ms = inner.members.write().await;
@@ -3844,71 +5527,42 @@ async fn redial_loop(inner: Arc<PoolInner>, redial: PoolRedial) {
                     inner.shutdown_sweep();
                     return;
                 }
-                // round-10.1:收敛已把补位目标数压到 final_k 时,本次拨号
-                // 若晚于收敛落地就丢弃——它可能是收敛前 `reap_member` 已
-                // spawn 的在途重拨,入表会让物理载体数长期多出
-                // `final_k + 1` 条(detach 只认身份,无法收回这条新成员)。
-                // 目标数在成员表读锁内写入(见 set_active_prefix),本检查在
-                // 写锁内读取,二者互斥,不存在"先读旧目标后入表"的窗口。
-                //
-                // ## 为什么这里用 redial_target 而不是服务端的 cap(round-53)
-                //
-                // 本仓有两个"成员数上限"裁决点,判的**不是同一个池**:
-                //
-                // | 裁决点 | 所在池 | 上限来源 | 判定式 | 首载体位置 |
-                // |---|---|---|---|---|
-                // | `attach_carrier_with_cap` | 服务端池(`new_server`) | 服务端 `max_carriers` | `len + 2 > cap` | **池外** |
-                // | 本处 `redial_loop` | 客户端池(`new_client`) | 客户端收敛 `final_k` | `len >= target` | **池内**(member[0]) |
-                //
-                // 口径换算(以"入表后池内成员数 N"为公共量):
-                // * 服务端池:`N + 1(池外首载体) <= cap`,故 `N <= cap - 1`,
-                //   超限条件写成 `len + 2 > cap`;
-                // * 客户端池:`N <= final_k`(首载体已占池内一格,不再 +1),
-                //   超限条件即 `len + 1 > target`,等价于本处的 `len >= target`。
-                //
-                // **两者之差恰好是首载体是否占池内名额,因此不可互换。** 若把
-                // 服务端式 `len + 2 > cap` 搬到此处,客户端池上限会少 1,直接
-                // 破坏 round-10.2 的补位语义(`slow_redial_landing_after_
-                // convergence_is_discarded` / `prefix_expands_when_redial_
-                // lands_after_convergence` 会立红)。
-                //
-                // ## 两条路径结构上互斥,不存在"两个数值漂移后冲突"
-                //
-                // 这不是"今天输入相同所以碰巧正确",而是构造上不可交:
-                // * `new_client` 的 `accept_tx` 恒为 `None`(`mux.rs:1560` 附近),
-                //   而 `attach_carrier_with_cap` 首行即 `let Some(tx) = ...
-                //   else { return PoolShutdown }` —— **服务端报到裁决在客户端
-                //   池上不可达**;
-                // * `new_server` 的全部 `PoolMember` 都以 `redial = None` 构造,
-                //   而 `reap_member` 仅在 `member.redial()` 为 `Some` 时 spawn
-                //   `redial_loop` —— **补位路径在服务端池上不可达**。
-                //
-                // `PoolInner` 只有 new_client / new_server 两个构造点,没有
-                // 第三条能同时给出 `accept_tx: Some` 与 `redial: Some` 的路径。
-                // 该不变量由 `pool_cap_and_redial_target_never_share_a_pool`
-                // 锁定(改动任一构造点会立刻变红)。
-                //
-                // 客户端侧 `redial_target` 的上游保证:`set_active_prefix` 唯一
-                // 生产调用点是 `session.rs` 的 `mux.set_active_prefix(final_k)`,
-                // 而 `final_k = initial_k.min(server_cap).clamp(1, 8)`
-                // (`plan_convergence`,`session.rs:113`)——即便有人传入更大值,
-                // 也只影响客户端池的池内成员数,够不到服务端的 cap。
-                //
-                // 初始值 `usize::MAX`(= 不限)是**有意**的:收敛落地前尚无
-                // final_k,死一条载体必须允许补位,否则最终定位前无法自愈。
-                let target = inner.redial_target.load(Ordering::Acquire);
-                if ms.len() >= target {
+                // R1.4 代次校验:若 `activate_runtime_pool` 已替换池级重拨配方并递增
+                // `redial_epoch`,丢弃旧 epoch 晚落地的连接,彻底杜绝旧裸拨回潮。
+                if inner.redial_epoch.load(Ordering::Acquire) != my_epoch {
                     drop(ms);
                     mux.shutdown();
                     inner.redialing.fetch_sub(1, Ordering::AcqRel);
                     inner.changed.notify_waiters();
+                    inner.shutdown_sweep();
                     return;
                 }
-                ms.push(Arc::new(PoolMember::new(
+                // R1.4 / round-53:客户端侧唯一目标数 `desired_active_k`(取代原 `redial_target`):
+                // 按**非排空**成员数判定,防止 `Draining` 成员挤占正常补位名额;
+                // 目标数与服务端 `cap` 两条路径结构上互斥(详见 `pool_cap_and_redial_target_never_share_a_pool`)。
+                let target = inner.desired_active_k.load(Ordering::Acquire);
+                let active_len = ms
+                    .iter()
+                    .filter(|m| !m.is_draining() && !m.mux.is_dead())
+                    .count();
+                if active_len >= target {
+                    drop(ms);
+                    mux.shutdown();
+                    inner.redialing.fetch_sub(1, Ordering::AcqRel);
+                    inner.changed.notify_waiters();
+                    inner.shutdown_sweep();
+                    return;
+                }
+                let member = Arc::new(PoolMember::new(
                     inner.next_member_id.fetch_add(1, Ordering::Relaxed),
                     mux,
-                    Some(redial.clone()),
-                )));
+                    false,
+                ));
+                if inner.runtime_activated.load(Ordering::Acquire) {
+                    let pol = inner.policy_snapshot();
+                    member.init_runtime_policy(&pol);
+                }
+                ms.push(member);
                 inner.mark_dead_if_exhausted(&ms);
                 drop(ms);
                 inner.dead.store(false, Ordering::Release);
@@ -3921,13 +5575,22 @@ async fn redial_loop(inner: Arc<PoolInner>, redial: PoolRedial) {
                 return;
             }
             Err(_) => {
-                if inner.shutdown.load(Ordering::Acquire) {
+                if inner.shutdown.load(Ordering::Acquire)
+                    || inner.redial_epoch.load(Ordering::Acquire) != my_epoch
+                {
                     break;
                 }
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(REDIAL_BACKOFF_MAX);
             }
         }
+    }
+    // 若因连续 16 次拨号耗尽退出(非关停/非旧 epoch),为欠额自愈巡检设置 60s 冷却防风暴。
+    if !inner.shutdown.load(Ordering::Acquire)
+        && inner.redial_epoch.load(Ordering::Acquire) == my_epoch
+    {
+        let cd = inner.policy_snapshot().timing.deficit_exhaust_cooldown;
+        inner.set_deficit_cooldown(cd);
     }
     // 放弃/关停:在途计数回收;成员表空则置死(等待方得到错误而非永挂)
     inner.redialing.fetch_sub(1, Ordering::AcqRel);
@@ -3950,6 +5613,7 @@ async fn send_driver<S>(
     mut send_half: yamux::SendHalf<S>,
     mut open_rx: mpsc::Receiver<oneshot::Sender<io::Result<yamux::Stream>>>,
     dead: Arc<AtomicBool>,
+    _probe_guard: ProbeCloseOnDrop,
 ) where
     S: futures::AsyncRead + futures::AsyncWrite + Unpin + yamux::Writev2,
 {
@@ -4041,6 +5705,7 @@ async fn recv_driver<S>(
     mut recv_half: yamux::RecvHalf<S>,
     accept_tx: mpsc::Sender<yamux::Stream>,
     dead: Arc<AtomicBool>,
+    _probe_guard: ProbeCloseOnDrop,
 ) where
     S: futures::AsyncRead + futures::AsyncWrite + Unpin + yamux::Writev2,
 {
@@ -4529,7 +6194,7 @@ mod tests {
             cfg.set_shard_workers(DEFAULT_SHARD_WORKERS);
             let conn: MuxConn = yamux::Connection::new(YamuxCarrier::new(io), cfg, mode);
             let (rh, sh, w, sw) = conn.into_halves();
-            YamuxMultiplexer::spawn_drivers(rh, sh, w, sw)
+            YamuxMultiplexer::spawn_drivers(rh, sh, w, sw, None)
         };
 
         let (a, b) = tokio::io::duplex(8 * 1024 * 1024);
@@ -5656,7 +7321,7 @@ mod tests {
         // 模拟"重拨在途时池关停":reap_member 已 +1 并 spawn
         pool.inner.redialing.fetch_add(1, Ordering::AcqRel);
         pool.shutdown();
-        redial_loop(pool.inner.clone(), redial).await;
+        redial_loop(pool.inner.clone(), redial, 1).await;
 
         let mut peer = peer_rx.recv().await.expect("redial must produce a carrier");
         let mut buf = [0u8; 64];
@@ -6727,13 +8392,13 @@ mod tests {
         drop(c2);
 
         // 服务端池的成员没有重拨配方 → `reap_member` 不会 spawn 补位。
-        // 直接断言每个成员的 redial() 均为 None(redial_loop 的唯一入口条件)。
+        // 直接断言每个成员的 `redial_for(m)` 均为 None(redial_loop 的唯一入口条件)。
         {
             let ms = server_pool.inner.members.read().await;
             assert!(
-                ms.iter().all(|m| m.redial().is_none()),
+                ms.iter().all(|m| server_pool.inner.redial_for(m).is_none()),
                 "服务端池成员不得带重拨配方——否则 redial_loop 会在服务端池上 \
-                 以客户端口径(redial_target)判上限,与服务端 cap 形成两个尺子"
+                 以客户端口径(desired_active_k)判上限,与服务端 cap 形成两个尺子"
             );
         }
 
@@ -6764,8 +8429,8 @@ mod tests {
         {
             let ms = client_pool.inner.members.read().await;
             assert!(
-                ms.iter().all(|m| m.redial().is_some()),
-                "客户端池成员必须带重拨配方,否则载体故障无法补位"
+                ms.iter().all(|m| client_pool.inner.redial_for(m).is_some()),
+                "客户端池成员必须允许触发池级重拨配方,否则载体故障无法补位"
             );
         }
     }
@@ -7870,5 +9535,1987 @@ mod carrier_balance_tests {
         );
         drop(data_streams);
         drop(fallback);
+    }
+
+    /// R1.1:双计数拆分(`active_forwarding`/`idle_pooled`)与业务流限定 `streams_served`,
+    /// 控制流/报到流(`scope=None`)绝不污染 `streams_served`。
+    #[tokio::test]
+    async fn r1_1_dual_lease_counters_and_business_only_streams_served() {
+        let (c, s) = tokio::io::duplex(256 * 1024);
+        let _srv = YamuxMultiplexer::new(Box::new(s), yamux::Mode::Server, 32, 1);
+        let cli = YamuxMultiplexer::new(Box::new(c), yamux::Mode::Client, 32, 1);
+        let pool = YamuxMultiplexerPool::new_client(vec![cli], None);
+
+        // 1) scope=None 报到/控制流:计入 active_forwarding,但绝不计入 streams_served
+        let (tagged, mid) = pool.open_stream_tagged().await.unwrap();
+        assert_eq!(mid, 1);
+        {
+            let ms = pool.inner.members.read().await;
+            assert_eq!(ms[0].active_forwarding(), 1);
+            assert_eq!(ms[0].idle_pooled(), 0);
+            assert_eq!(ms[0].streams_served(), 0);
+        }
+        drop(tagged);
+        {
+            let ms = pool.inner.members.read().await;
+            assert_eq!(ms[0].active_forwarding(), 0);
+            assert_eq!(ms[0].streams_served(), 0);
+        }
+
+        // 2) pooled 预热流:入 idle_pooled,未激活前 active_forwarding=0 且 streams_served=0
+        let s1 = pool.open_stream_for_pooled(42).await.unwrap();
+        let s2 = pool.open_stream_for_pooled(42).await.unwrap();
+        {
+            let ms = pool.inner.members.read().await;
+            assert_eq!(ms[0].idle_pooled(), 2);
+            assert_eq!(ms[0].active_forwarding(), 0);
+            assert_eq!(ms[0].streams_served(), 0);
+            assert_eq!(ms[0].scope_counts(42), (2, 0));
+        }
+
+        // 3) 激活 s1(并重复激活验证幂等):先加后减无下溢,streams_served 仅增 1
+        crate::activate_mux_stream(&s1);
+        crate::activate_mux_stream(&s1);
+        {
+            let ms = pool.inner.members.read().await;
+            assert_eq!(ms[0].idle_pooled(), 1);
+            assert_eq!(ms[0].active_forwarding(), 1);
+            assert_eq!(ms[0].streams_served(), 1);
+            assert_eq!(ms[0].scope_counts(42), (1, 1));
+        }
+
+        // 4) 非池化直连业务流(pooled=false, scope=Some):直接计入 active_forwarding 与 streams_served
+        let s3 = pool.open_stream_for(42).await.unwrap();
+        {
+            let ms = pool.inner.members.read().await;
+            assert_eq!(ms[0].idle_pooled(), 1);
+            assert_eq!(ms[0].active_forwarding(), 2);
+            assert_eq!(ms[0].streams_served(), 2);
+            assert_eq!(ms[0].scope_counts(42), (1, 2));
+        }
+
+        // 5) 全部释放后活跃计数归零,streams_served 保持 2
+        drop(s1);
+        drop(s2);
+        drop(s3);
+        {
+            let ms = pool.inner.members.read().await;
+            assert_eq!(ms[0].idle_pooled(), 0);
+            assert_eq!(ms[0].active_forwarding(), 0);
+            assert_eq!(ms[0].streams_served(), 2);
+            assert_eq!(ms[0].scope_counts(42), (0, 0));
+        }
+    }
+
+    /// R1.2:服务端池持续附加并关闭 20 次载体后,`forward_tasks` 经惰性 `retain` 保持有界。
+    #[tokio::test]
+    async fn r1_2_server_forward_tasks_retained_bounded_across_rotations() {
+        let (c0, s0) = tokio::io::duplex(64 * 1024);
+        let _keep_c0 = YamuxMultiplexer::new(Box::new(c0), yamux::Mode::Client, 16, 1);
+        let s0_mux = YamuxMultiplexer::new(Box::new(s0), yamux::Mode::Server, 16, 1);
+        let pool = YamuxMultiplexerPool::new_server(vec![s0_mux]);
+
+        for _ in 0..20 {
+            let (c, s) = tokio::io::duplex(64 * 1024);
+            let cmux = YamuxMultiplexer::new(Box::new(c), yamux::Mode::Client, 16, 1);
+            let smux = YamuxMultiplexer::new(Box::new(s), yamux::Mode::Server, 16, 1);
+            assert_eq!(
+                pool.attach_carrier_with_cap(smux, 8).await,
+                AttachOutcome::Attached
+            );
+            cmux.shutdown();
+            // 等待服务端 accept_forward 观察到 EOF 退出
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if pool.live_carriers().await == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("closed carrier should be reaped");
+        }
+        let len = pool.inner.forward_tasks.lock().unwrap().len();
+        assert!(len <= 2, "forward_tasks 必须有界(<= 存活数 + 1),实际 {len}");
+    }
+
+    /// R1.3:`YamuxMultiplexer::shutdown()` 必须立即关闭外部持有的 `TcpHealthSource`,
+    /// 且不拖延对端 EOF。
+    #[tokio::test]
+    async fn r1_3_yamux_shutdown_closes_health_probe_immediately() {
+        struct MockProbe {
+            closed: AtomicBool,
+        }
+        impl crate::tcp_probe::TcpHealthSource for MockProbe {
+            fn snapshot(&self) -> Option<crate::tcp_probe::TcpInfoSnapshot> {
+                if self.closed.load(Ordering::Acquire) {
+                    None
+                } else {
+                    Some(crate::tcp_probe::TcpInfoSnapshot {
+                        rtt_us: 10_000,
+                        state: 1,
+                        ..Default::default()
+                    })
+                }
+            }
+            fn close(&self) {
+                self.closed.store(true, Ordering::Release);
+            }
+        }
+
+        let probe = Arc::new(MockProbe {
+            closed: AtomicBool::new(false),
+        });
+        let probe_dyn: Arc<dyn crate::tcp_probe::TcpHealthSource> = probe.clone();
+        let (a, mut b) = tokio::io::duplex(64 * 1024);
+        let mux = YamuxMultiplexer::new_with_probe(
+            Box::new(a),
+            yamux::Mode::Client,
+            16,
+            1,
+            Some(probe_dyn.clone()),
+        );
+        assert!(probe_dyn.snapshot().is_some());
+        mux.shutdown();
+        assert!(
+            probe.closed.load(Ordering::Acquire),
+            "shutdown() 必须立即 close 探针"
+        );
+        assert!(probe_dyn.snapshot().is_none());
+        let mut buf = [0u8; 32];
+        let eof = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            tokio::io::AsyncReadExt::read(&mut b, &mut buf),
+        )
+        .await
+        .expect("peer should observe EOF without delay")
+        .unwrap();
+        assert_eq!(eof, 0);
+    }
+
+    /// R1.3(Linux):真实 loopback TCP 载体 `shutdown()` 后,即使外部仍持有 `TcpProbeSlot`,
+    /// 探针 fd 也会立刻释放且对端在 200ms 内读到 EOF(零 FIN 延迟泄漏)。
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn r1_3_linux_tcp_probe_slot_does_not_delay_fin_on_shutdown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acc = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let cli = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut srv = acc.await.unwrap();
+
+        let probe = crate::tcp_probe::try_capture_tcp_probe(&cli).expect("linux tcp probe");
+        let mux = YamuxMultiplexer::new_with_probe(
+            Box::new(cli),
+            yamux::Mode::Client,
+            16,
+            1,
+            Some(probe.clone()),
+        );
+        mux.shutdown();
+        assert!(probe.snapshot().is_none(), "shutdown 后探针 fd 必须已释放");
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            tokio::io::AsyncReadExt::read(&mut srv, &mut buf),
+        )
+        .await
+        .expect("TCP FIN 不得被 dup 探针 fd 拖延")
+        .unwrap();
+        assert_eq!(n, 0, "对端应立即读到 EOF");
+    }
+
+    /// R1.4:`activate_runtime_pool` 递增 `redial_epoch` 淘汰旧 epoch 慢拨,锁定 `control_host_id`
+    /// 禁用重拨,`final_k == 1` 保持 `redial = None`,且 `Draining` 成员不阻塞补位与调度。
+    #[tokio::test]
+    async fn r1_4_activate_runtime_pool_epoch_and_draining_non_blocking_refill() {
+        let (c1, s1) = tokio::io::duplex(64 * 1024);
+        let (c2, s2) = tokio::io::duplex(64 * 1024);
+        let _ks1 = YamuxMultiplexer::new(Box::new(s1), yamux::Mode::Server, 32, 1);
+        let _ks2 = YamuxMultiplexer::new(Box::new(s2), yamux::Mode::Server, 32, 1);
+        let m1 = YamuxMultiplexer::new(Box::new(c1), yamux::Mode::Client, 32, 1);
+        let m2 = YamuxMultiplexer::new(Box::new(c2), yamux::Mode::Client, 32, 1);
+
+        let pool = YamuxMultiplexerPool::new_client(vec![m1, m2], None);
+        let old_epoch = pool.inner.redial_epoch.load(Ordering::Acquire);
+
+        // 先启动一条旧 epoch 慢拨(模拟握手期已开始拨号、但在 activate_runtime_pool 之后才落地)
+        let (stale_peer_tx, mut stale_peer_rx) = mpsc::channel(1);
+        let stale_started = Arc::new(tokio::sync::Notify::new());
+        let stale_release = Arc::new(tokio::sync::Notify::new());
+        let st_c = stale_started.clone();
+        let sr_c = stale_release.clone();
+        let stale_dial: PoolRedial = Arc::new(move || {
+            let tx = stale_peer_tx.clone();
+            let st = st_c.clone();
+            let sr = sr_c.clone();
+            Box::pin(async move {
+                st.notify_one();
+                sr.notified().await;
+                let (c, s) = tokio::io::duplex(64 * 1024);
+                let _ = tx.send(s).await;
+                Ok(YamuxMultiplexer::new(
+                    Box::new(c),
+                    yamux::Mode::Client,
+                    16,
+                    1,
+                ))
+            })
+        });
+        pool.inner.redialing.fetch_add(1, Ordering::AcqRel);
+        let stale_handle = tokio::spawn(redial_loop(pool.inner.clone(), stale_dial, old_epoch));
+        stale_started.notified().await;
+
+        // 安装认证拨号器(递增 epoch)
+        let dialed = Arc::new(AtomicUsize::new(0));
+        let dialed_c = dialed.clone();
+        let servers_holder = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sh_c = servers_holder.clone();
+        let auth_dialer: PoolRedial = Arc::new(move || {
+            let d = dialed_c.clone();
+            let sh = sh_c.clone();
+            Box::pin(async move {
+                d.fetch_add(1, Ordering::AcqRel);
+                let (c, s) = tokio::io::duplex(64 * 1024);
+                sh.lock().unwrap().push(YamuxMultiplexer::new(
+                    Box::new(s),
+                    yamux::Mode::Server,
+                    32,
+                    1,
+                ));
+                Ok(YamuxMultiplexer::new(
+                    Box::new(c),
+                    yamux::Mode::Client,
+                    32,
+                    1,
+                ))
+            })
+        });
+
+        pool.set_active_prefix(2).await;
+        pool.activate_runtime_pool(1, Some(auth_dialer.clone()), RuntimePoolConfig::new(2, 8))
+            .await;
+        let new_epoch = pool.inner.redial_epoch.load(Ordering::Acquire);
+        assert!(
+            new_epoch > old_epoch,
+            "activate_runtime_pool 必须递增 epoch"
+        );
+        assert!(pool.inner.runtime_activated.load(Ordering::Acquire));
+        assert_eq!(pool.inner.control_host_id.load(Ordering::Acquire), 1);
+        assert_eq!(
+            pool.inner.active_prefix.load(Ordering::Acquire),
+            usize::MAX,
+            "final_k>=2 时必须放开 active_prefix"
+        );
+        {
+            let ms = pool.inner.members.read().await;
+            assert!(ms[0].is_redial_disabled(), "控制宿主 id=1 必须永久禁用重拨");
+            assert!(!ms[1].is_redial_disabled(), "数据载体 id=2 应允许重拨");
+        }
+
+        // 把成员 2 标为 draining,使非排空成员只剩 1(< desired_active_k=2),然后放行旧 epoch 慢拨落地
+        {
+            let ms = pool.inner.members.read().await;
+            ms[1].draining.store(true, Ordering::Release);
+        }
+        stale_release.notify_one();
+        stale_handle.await.unwrap();
+        let mut stale_peer = stale_peer_rx.recv().await.unwrap();
+        let mut buf = [0u8; 16];
+        let eof = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::io::AsyncReadExt::read(&mut stale_peer, &mut buf),
+        )
+        .await
+        .expect("旧 epoch 载体必须被立即关停")
+        .unwrap();
+        assert_eq!(eof, 0);
+        assert_eq!(pool.inner.members.read().await.len(), 2);
+
+        // 新 epoch 补位:尽管 ms.len()==2,但其中 1 条是 Draining,active_len=1 < desired=2 → 允许入表
+        pool.inner.redialing.fetch_add(1, Ordering::AcqRel);
+        redial_loop(pool.inner.clone(), auth_dialer, new_epoch).await;
+        assert_eq!(dialed.load(Ordering::Acquire), 1);
+        assert_eq!(pool.inner.members.read().await.len(), 3);
+        let new_id = pool.inner.members.read().await[2].id;
+        // 验证 active_prefix=usize::MAX 不会截断尾部新成员 id=3
+        pool.isolate_control_carrier(1);
+        let mut seen_new = false;
+        for _ in 0..4 {
+            let st = pool.open_stream_for(9).await.unwrap();
+            if crate::mux_stream_carrier_id(&st) == new_id {
+                seen_new = true;
+            }
+        }
+        assert!(seen_new, "尾部补位新载体必须可被 open_stream_for 调度到");
+
+        // final_k == 1 场景:redial 必须保持 None
+        let (c3, s3) = tokio::io::duplex(64 * 1024);
+        let _ks3 = YamuxMultiplexer::new(Box::new(s3), yamux::Mode::Server, 16, 1);
+        let single_pool = YamuxMultiplexerPool::new_client(
+            vec![YamuxMultiplexer::new(
+                Box::new(c3),
+                yamux::Mode::Client,
+                16,
+                1,
+            )],
+            None,
+        );
+        single_pool
+            .activate_runtime_pool(1, None, RuntimePoolConfig::new(1, 1))
+            .await;
+        assert!(single_pool.inner.redial.lock().unwrap().is_none());
+        assert!(single_pool.inner.members.read().await[0].is_redial_disabled());
+    }
+
+    /// R1.4:安装认证拨号器前杀死一条数据载体、且同时存在一条旧 epoch 慢拨在途时,
+    /// `activate_runtime_pool` 必须忽略旧 epoch 的 `redialing` 计数立即用新认证拨号器
+    /// 补齐至 `live_carriers() == 2`,而晚落地的旧 epoch 连接必须被 `epoch` 丢弃并关停。
+    #[tokio::test]
+    async fn r1_4_activate_runtime_pool_heals_pre_activation_death_despite_stale_epoch_inflight() {
+        let (c1, s1) = tokio::io::duplex(64 * 1024);
+        let (c2, s2) = tokio::io::duplex(64 * 1024);
+        let _ks1 = YamuxMultiplexer::new(Box::new(s1), yamux::Mode::Server, 32, 1);
+        let _ks2 = YamuxMultiplexer::new(Box::new(s2), yamux::Mode::Server, 32, 1);
+        let m1 = YamuxMultiplexer::new(Box::new(c1), yamux::Mode::Client, 32, 1);
+        let m2 = YamuxMultiplexer::new(Box::new(c2), yamux::Mode::Client, 32, 1);
+
+        let pool = YamuxMultiplexerPool::new_client(vec![m1, m2], None);
+        let old_epoch = pool.inner.redial_epoch.load(Ordering::Acquire);
+
+        // 启动一条阻塞中的旧 epoch 慢拨(使 inner.redialing == 1)
+        let (stale_peer_tx, mut stale_peer_rx) = mpsc::channel(1);
+        let stale_started = Arc::new(tokio::sync::Notify::new());
+        let stale_release = Arc::new(tokio::sync::Notify::new());
+        let st_c = stale_started.clone();
+        let sr_c = stale_release.clone();
+        let stale_dial: PoolRedial = Arc::new(move || {
+            let tx = stale_peer_tx.clone();
+            let st = st_c.clone();
+            let sr = sr_c.clone();
+            Box::pin(async move {
+                st.notify_one();
+                sr.notified().await;
+                let (c, s) = tokio::io::duplex(64 * 1024);
+                let _ = tx.send(s).await;
+                Ok(YamuxMultiplexer::new(
+                    Box::new(c),
+                    yamux::Mode::Client,
+                    16,
+                    1,
+                ))
+            })
+        });
+        pool.inner.redialing.fetch_add(1, Ordering::AcqRel);
+        let stale_handle = tokio::spawn(redial_loop(pool.inner.clone(), stale_dial, old_epoch));
+        stale_started.notified().await;
+
+        // 在激活前杀死数据载体 m2(保持其处于 dead-but-unreaped 状态以同时覆盖清理与欠额补位)
+        {
+            let ms = pool.inner.members.read().await;
+            ms[1].mux.shutdown();
+        }
+        assert_eq!(pool.live_carriers().await, 1);
+
+        let auth_dialed = Arc::new(AtomicUsize::new(0));
+        let auth_dialed_c = auth_dialed.clone();
+        let servers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let servers_c = servers.clone();
+        let auth_dialer: PoolRedial = Arc::new(move || {
+            let d = auth_dialed_c.clone();
+            let sh = servers_c.clone();
+            Box::pin(async move {
+                d.fetch_add(1, Ordering::AcqRel);
+                let (c, s) = tokio::io::duplex(64 * 1024);
+                sh.lock().unwrap().push(YamuxMultiplexer::new(
+                    Box::new(s),
+                    yamux::Mode::Server,
+                    32,
+                    1,
+                ));
+                Ok(YamuxMultiplexer::new(
+                    Box::new(c),
+                    yamux::Mode::Client,
+                    32,
+                    1,
+                ))
+            })
+        });
+
+        // 即使旧 epoch `redialing == 1`,activate_runtime_pool 仍须立刻触发认证补位恢复 2 条存活载体
+        pool.activate_runtime_pool(1, Some(auth_dialer), RuntimePoolConfig::new(2, 8))
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if pool.live_carriers().await == 2 && auth_dialed.load(Ordering::Acquire) == 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("activate_runtime_pool 必须在旧 epoch 在途时仍立即通过认证拨号器补齐至 2 条载体");
+
+        // 放行旧 epoch 慢拨晚落地:必须被 epoch 拦截并立即关闭,池大小维持 2
+        stale_release.notify_one();
+        stale_handle.await.unwrap();
+        let mut stale_peer = stale_peer_rx.recv().await.unwrap();
+        let mut buf = [0u8; 16];
+        let eof = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::io::AsyncReadExt::read(&mut stale_peer, &mut buf),
+        )
+        .await
+        .expect("旧 epoch 晚落地连接必须立刻关闭")
+        .unwrap();
+        assert_eq!(eof, 0);
+        assert_eq!(pool.live_carriers().await, 2);
+        assert_eq!(pool.inner.members.read().await.len(), 2);
+    }
+
+    // ── M2 确定性单测辅助结构 ──
+
+    struct ControllableProbe {
+        snap: std::sync::Mutex<Option<crate::tcp_probe::TcpInfoSnapshot>>,
+        calls: AtomicUsize,
+    }
+
+    impl ControllableProbe {
+        fn new(snap: Option<crate::tcp_probe::TcpInfoSnapshot>) -> Arc<Self> {
+            Arc::new(Self {
+                snap: std::sync::Mutex::new(snap),
+                calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn set(&self, snap: Option<crate::tcp_probe::TcpInfoSnapshot>) {
+            *self.snap.lock().unwrap() = snap;
+        }
+    }
+
+    impl crate::tcp_probe::TcpHealthSource for ControllableProbe {
+        fn snapshot(&self) -> Option<crate::tcp_probe::TcpInfoSnapshot> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            *self.snap.lock().unwrap()
+        }
+    }
+
+    fn fast_timing() -> PoolTimingConfig {
+        PoolTimingConfig {
+            // 手动驱动型确定性单测将后台 watch_tick 设为 1h,杜绝后台 health_watch 与
+            // 测试显式 `run_health_watch_tick` 并发竞速造成慢 CI 抖动。
+            watch_tick: Duration::from_secs(3600),
+            drain_settle_grace: Duration::from_millis(40),
+            idle_fin_flush_grace: Duration::from_millis(80),
+            emergency_drain_cap: Duration::from_millis(80),
+            case_b_emergency_wait: Duration::from_millis(40),
+            rotate_cooldown: Duration::from_millis(20),
+            emergency_cooldown: Duration::from_millis(20),
+            dial_fail_backoff: Duration::from_millis(20),
+            deficit_exhaust_cooldown: Duration::from_millis(100),
+            scale_up_cooldown: Duration::from_millis(20),
+            scale_down_cooldown: Duration::from_millis(20),
+            scale_down_idle_window: Duration::from_millis(60),
+        }
+    }
+
+    fn snap_healthy(rtt_us: u32) -> crate::tcp_probe::TcpInfoSnapshot {
+        crate::tcp_probe::TcpInfoSnapshot {
+            rtt_us,
+            min_rtt_us: rtt_us,
+            state: 1,
+            ..Default::default()
+        }
+    }
+
+    fn snap_emergency() -> crate::tcp_probe::TcpInfoSnapshot {
+        crate::tcp_probe::TcpInfoSnapshot {
+            rtt_us: 100_000,
+            retransmits: 3,
+            backoff: 2,
+            state: 1,
+            ..Default::default()
+        }
+    }
+
+    /// R2.1 + R2.3:LAN K=2 未隔离场景下,对 `control_host_id` 注入 `penalty=3`:
+    /// 1) 绝不将其置 Draining、绝不单独 shutdown、不触发轮换拨号;
+    /// 2) 连续 3 拍 `penalty == 3` 后触发电平触发的 `control_blackhole_token`;
+    /// 3) `health_probe == false` 时不调用探针。
+    #[tokio::test]
+    async fn r2_1_control_host_blackhole_fast_reconnect_and_health_probe_off() {
+        let p1 = ControllableProbe::new(Some(snap_emergency()));
+        let p2 = ControllableProbe::new(Some(snap_healthy(10_000)));
+        let (c1, s1) = tokio::io::duplex(64 * 1024);
+        let (c2, s2) = tokio::io::duplex(64 * 1024);
+        let _ks1 = YamuxMultiplexer::new(Box::new(s1), yamux::Mode::Server, 32, 1);
+        let _ks2 = YamuxMultiplexer::new(Box::new(s2), yamux::Mode::Server, 32, 1);
+        let m1 = YamuxMultiplexer::new_with_probe(
+            Box::new(c1),
+            yamux::Mode::Client,
+            32,
+            1,
+            Some(p1.clone()),
+        );
+        let m2 = YamuxMultiplexer::new_with_probe(
+            Box::new(c2),
+            yamux::Mode::Client,
+            32,
+            1,
+            Some(p2.clone()),
+        );
+
+        let dialed = Arc::new(AtomicUsize::new(0));
+        let dialed_c = dialed.clone();
+        let dialer: PoolRedial = Arc::new(move || {
+            let d = dialed_c.clone();
+            Box::pin(async move {
+                d.fetch_add(1, Ordering::AcqRel);
+                Err(other("should not dial for control_host"))
+            })
+        });
+
+        let pool = YamuxMultiplexerPool::new_client(vec![m1, m2], None);
+        let tok = pool.control_blackhole_token();
+        let mut cfg = RuntimePoolConfig::new(2, 8);
+        cfg.timing = fast_timing();
+        pool.activate_runtime_pool(1, Some(dialer), cfg).await;
+
+        // 连续跑 3 次 1s 拍
+        for i in 1..=3 {
+            run_health_watch_tick(&pool.inner, true).await;
+            if i < 3 {
+                assert!(
+                    !tok.is_cancelled(),
+                    "第 {i} 拍(< 3)不应提前触发控制黑洞快重连"
+                );
+            }
+        }
+        assert!(
+            tok.is_cancelled(),
+            "控制宿主连续 3 拍 penalty==3 必须触发 control_blackhole_token"
+        );
+        {
+            let ms = pool.inner.members.read().await;
+            assert_eq!(ms.len(), 2);
+            assert!(!ms[0].is_draining(), "控制宿主绝不得被置 Draining");
+            assert!(!ms[0].mux.is_dead(), "控制宿主绝不得被单独 shutdown");
+        }
+        assert_eq!(dialed.load(Ordering::Acquire), 0);
+        pool.shutdown();
+
+        // 验证 health_probe == false 时完全不调用探针
+        let p_off = ControllableProbe::new(Some(snap_emergency()));
+        let (ca, sa) = tokio::io::duplex(64 * 1024);
+        let _ksa = YamuxMultiplexer::new(Box::new(sa), yamux::Mode::Server, 16, 1);
+        let ma = YamuxMultiplexer::new_with_probe(
+            Box::new(ca),
+            yamux::Mode::Client,
+            16,
+            1,
+            Some(p_off.clone()),
+        );
+        let pool_off = YamuxMultiplexerPool::new_client(vec![ma], None);
+        let mut cfg_off = RuntimePoolConfig::new(1, 1);
+        cfg_off.health_probe = false;
+        cfg_off.timing = fast_timing();
+        pool_off.activate_runtime_pool(1, None, cfg_off).await;
+        for _ in 0..4 {
+            run_health_watch_tick(&pool_off.inner, true).await;
+        }
+        assert_eq!(
+            p_off.calls.load(Ordering::Acquire),
+            0,
+            "health_probe == false 时绝不得调用探针"
+        );
+        pool_off.shutdown();
+    }
+
+    /// R2.2:三级优先级与 `health_penalty` 避让调度。
+    #[tokio::test]
+    async fn r2_2_three_tier_penalty_and_draining_avoidance_scheduling() {
+        let mut srv_keep = Vec::new();
+        let mut cli_muxes = Vec::new();
+        for _ in 0..3 {
+            let (c, s) = tokio::io::duplex(128 * 1024);
+            srv_keep.push(YamuxMultiplexer::new(
+                Box::new(s),
+                yamux::Mode::Server,
+                64,
+                1,
+            ));
+            cli_muxes.push(YamuxMultiplexer::new(
+                Box::new(c),
+                yamux::Mode::Client,
+                64,
+                1,
+            ));
+        }
+        let pool = YamuxMultiplexerPool::new_client(cli_muxes, None);
+        // 成员 1 作为隔离控制载体,成员 2/3 为数据载体
+        pool.isolate_control_carrier(1);
+
+        // 1) 载体 #2 penalty = 2 → 连续开 20 条业务/预热流,0 条落到 #2(全部落 #3)
+        {
+            let ms = pool.inner.members.read().await;
+            ms[1].health_penalty.store(2, Ordering::Relaxed);
+        }
+        let mut streams = Vec::new();
+        for i in 0..20 {
+            let st = if i % 2 == 0 {
+                pool.open_stream_for(7).await.unwrap()
+            } else {
+                pool.open_stream_for_pooled(7).await.unwrap()
+            };
+            assert_eq!(
+                crate::mux_stream_carrier_id(&st),
+                3,
+                "penalty=2 的载体 #2 必须被避让,所有新流应落健康载体 #3"
+            );
+            streams.push(st);
+        }
+        drop(streams);
+
+        // 2) 恢复 #2 penalty = 0 但置 draining = true → 仍 0 条落到 #2
+        {
+            let ms = pool.inner.members.read().await;
+            ms[1].health_penalty.store(0, Ordering::Relaxed);
+            ms[1].draining.store(true, Ordering::Release);
+        }
+        for _ in 0..10 {
+            let st = pool.open_stream_for(7).await.unwrap();
+            assert_eq!(
+                crate::mux_stream_carrier_id(&st),
+                3,
+                "draining 载体 #2 必须被 Tier 1 过滤"
+            );
+        }
+
+        // 3) 全部非控制数据载体均 draining → 退路到 Tier 2(不报错,不侵入控制载体 #1)
+        {
+            let ms = pool.inner.members.read().await;
+            ms[2].draining.store(true, Ordering::Release);
+        }
+        let fallback_t2 = pool.open_stream_for(7).await.unwrap();
+        let cid = crate::mux_stream_carrier_id(&fallback_t2);
+        assert!(
+            cid == 2 || cid == 3,
+            "全数据载体均 draining 时应回落 Tier 2 数据载体而非报错或侵入控制载体 #1,实际 {cid}"
+        );
+        pool.shutdown();
+    }
+
+    /// R2.3 Case A:Make-Before-Break 保留存量流、新流 100% 落新载体;
+    /// 且拨号期间目标死亡并被补位后,晚落地的轮换载体必须在写锁复核处被丢弃关停(绝不造 K+1)。
+    #[tokio::test]
+    async fn r2_3_make_before_break_case_a_and_late_discard_no_k_plus_1() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let p1 = ControllableProbe::new(Some(snap_healthy(10_000)));
+        let p2 = ControllableProbe::new(Some(snap_healthy(10_000)));
+        let (c1, s1) = tokio::io::duplex(128 * 1024);
+        let (c2, s2) = tokio::io::duplex(128 * 1024);
+        let srv1 = YamuxMultiplexer::new(Box::new(s1), yamux::Mode::Server, 64, 1);
+        let srv2 = YamuxMultiplexer::new(Box::new(s2), yamux::Mode::Server, 64, 1);
+        let m1 =
+            YamuxMultiplexer::new_with_probe(Box::new(c1), yamux::Mode::Client, 64, 1, Some(p1));
+        let m2 = YamuxMultiplexer::new_with_probe(
+            Box::new(c2),
+            yamux::Mode::Client,
+            64,
+            1,
+            Some(p2.clone()),
+        );
+
+        let servers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let servers_c = servers.clone();
+        let dialer: PoolRedial = Arc::new(move || {
+            let sh = servers_c.clone();
+            Box::pin(async move {
+                let (c, s) = tokio::io::duplex(128 * 1024);
+                sh.lock().unwrap().push(YamuxMultiplexer::new(
+                    Box::new(s),
+                    yamux::Mode::Server,
+                    64,
+                    1,
+                ));
+                Ok(YamuxMultiplexer::new_with_probe(
+                    Box::new(c),
+                    yamux::Mode::Client,
+                    64,
+                    1,
+                    Some(ControllableProbe::new(Some(snap_healthy(10_000)))),
+                ))
+            })
+        });
+
+        let pool = YamuxMultiplexerPool::new_client(vec![m1, m2], None);
+        pool.isolate_control_carrier(1);
+        let mut cfg = RuntimePoolConfig::new(2, 4);
+        cfg.is_wan = true;
+        cfg.rotate_enabled = true;
+        cfg.rotate_min_lifetime = Duration::from_millis(1);
+        cfg.rotate_max_lifetime = Duration::from_millis(1);
+        cfg.timing = fast_timing();
+        pool.activate_runtime_pool(1, Some(dialer), cfg).await;
+
+        // 在数据载体 #2 上建一条存量业务流(也满足 streams_served > 0)
+        let mut inflight_cli = pool.open_stream_for(10).await.unwrap();
+        assert_eq!(crate::mux_stream_carrier_id(&inflight_cli), 2);
+        inflight_cli.write_all(b"keepalive").await.unwrap();
+        let mut inflight_srv = srv2.accept_stream().await.unwrap();
+        let mut b = [0u8; 9];
+        inflight_srv.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"keepalive");
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // 触发 Routine Case A 轮换(live_total=2 < server_cap=4)
+        run_health_watch_tick(&pool.inner, true).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ms = pool.inner.members.read().await;
+                if ms.len() == 3 && ms[1].is_draining() {
+                    break;
+                }
+                drop(ms);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Case A 应先追加新载体 #3 再把旧载体 #2 置 Draining");
+
+        // 新流 100% 落新载体 #3,同时旧载体 #2 的存量流持续可读可写不断开
+        for _ in 0..5 {
+            let st = pool.open_stream_for(10).await.unwrap();
+            assert_eq!(crate::mux_stream_carrier_id(&st), 3);
+        }
+        inflight_cli.write_all(b"still-ok").await.unwrap();
+        let mut b2 = [0u8; 8];
+        inflight_srv.read_exact(&mut b2).await.unwrap();
+        assert_eq!(&b2, b"still-ok");
+
+        // 释放存量流 → 等待排空关闭旧载体 #2
+        drop(inflight_cli);
+        drop(inflight_srv);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                run_health_watch_tick(&pool.inner, false).await;
+                if pool.inner.members.read().await.len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("存量流结束后 Draining 旧载体应自动排空并关闭");
+        let _ = srv1;
+        pool.shutdown();
+
+        // ── 子用例 B:拨号期间目标已死且已被补位 → 晚到轮换载体必须被丢弃关停(绝不 K+1) ──
+        let (ca1, sa1) = tokio::io::duplex(64 * 1024);
+        let (ca2, sa2) = tokio::io::duplex(64 * 1024);
+        let _ksa1 = YamuxMultiplexer::new(Box::new(sa1), yamux::Mode::Server, 32, 1);
+        let _ksa2 = YamuxMultiplexer::new(Box::new(sa2), yamux::Mode::Server, 32, 1);
+        let ma1 = YamuxMultiplexer::new(Box::new(ca1), yamux::Mode::Client, 32, 1);
+        let ma2 = YamuxMultiplexer::new(Box::new(ca2), yamux::Mode::Client, 32, 1);
+        let pool2 = YamuxMultiplexerPool::new_client(vec![ma1, ma2], None);
+        let mut cfg2 = RuntimePoolConfig::new(2, 4);
+        cfg2.timing = fast_timing();
+        pool2.activate_runtime_pool(1, None, cfg2).await;
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (late_peer_tx, mut late_peer_rx) = mpsc::channel(1);
+        let st_c = started.clone();
+        let rl_c = release.clone();
+        let slow_rot_dialer: PoolRedial = Arc::new(move || {
+            let st = st_c.clone();
+            let rl = rl_c.clone();
+            let tx = late_peer_tx.clone();
+            Box::pin(async move {
+                st.notify_one();
+                rl.notified().await;
+                let (c, s) = tokio::io::duplex(64 * 1024);
+                let _ = tx.send(s).await;
+                Ok(YamuxMultiplexer::new(
+                    Box::new(c),
+                    yamux::Mode::Client,
+                    16,
+                    1,
+                ))
+            })
+        });
+        let guard = TopologyInflightGuard::try_acquire(&pool2.inner).unwrap();
+        let epoch = pool2.inner.redial_epoch.load(Ordering::Acquire);
+        let rot_task = tokio::spawn(rotate_member_make_before_break(
+            pool2.inner.clone(),
+            guard,
+            slow_rot_dialer,
+            epoch,
+            2,
+            DrainReason::Routine,
+        ));
+        started.notified().await;
+
+        // 拨号期间目标 #2 死亡被移除,并已由另一条新载体 #99 补齐 active_non_draining == desired(2)
+        let (cr, sr) = tokio::io::duplex(64 * 1024);
+        let _ksr = YamuxMultiplexer::new(Box::new(sr), yamux::Mode::Server, 32, 1);
+        {
+            let mut ms = pool2.inner.members.write().await;
+            ms.retain(|m| m.id != 2);
+            ms.push(Arc::new(PoolMember::new(
+                99,
+                YamuxMultiplexer::new(Box::new(cr), yamux::Mode::Client, 32, 1),
+                false,
+            )));
+        }
+
+        release.notify_one();
+        rot_task.await.unwrap();
+        let mut late_peer = late_peer_rx.recv().await.unwrap();
+        let mut eof_buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_millis(500), late_peer.read(&mut eof_buf))
+            .await
+            .expect("晚到多余轮换载体必须被立即关停")
+            .unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(
+            pool2.inner.members.read().await.len(),
+            2,
+            "不得造出 K+1 超额载体"
+        );
+        pool2.shutdown();
+    }
+
+    /// R2.3 Case B:`server_cap == 2` 满额轮换下,前两次拨号模拟服务端延迟返回 `POOL_FULL`,
+    /// 经 `redial_loop` 退避重试最终恢复 `active_k == 2`(绝不永久丢失唯一数据载体)。
+    #[tokio::test]
+    async fn r2_3_case_b_server_cap_full_recovers_via_redial_loop_across_pool_full() {
+        let (c1, s1) = tokio::io::duplex(64 * 1024);
+        let (c2, s2) = tokio::io::duplex(64 * 1024);
+        let _ks1 = YamuxMultiplexer::new(Box::new(s1), yamux::Mode::Server, 32, 1);
+        let _ks2 = YamuxMultiplexer::new(Box::new(s2), yamux::Mode::Server, 32, 1);
+        let m1 = YamuxMultiplexer::new(Box::new(c1), yamux::Mode::Client, 32, 1);
+        let m2 = YamuxMultiplexer::new(Box::new(c2), yamux::Mode::Client, 32, 1);
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_c = attempts.clone();
+        let servers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let servers_c = servers.clone();
+        let dialer: PoolRedial = Arc::new(move || {
+            let a = attempts_c.clone();
+            let sh = servers_c.clone();
+            Box::pin(async move {
+                let n = a.fetch_add(1, Ordering::AcqRel) + 1;
+                if n <= 2 {
+                    return Err(io::Error::other(crate::CarrierDialError::PoolFull));
+                }
+                let (c, s) = tokio::io::duplex(64 * 1024);
+                sh.lock().unwrap().push(YamuxMultiplexer::new(
+                    Box::new(s),
+                    yamux::Mode::Server,
+                    32,
+                    1,
+                ));
+                Ok(YamuxMultiplexer::new(
+                    Box::new(c),
+                    yamux::Mode::Client,
+                    32,
+                    1,
+                ))
+            })
+        });
+
+        let pool = YamuxMultiplexerPool::new_client(vec![m1, m2], None);
+        pool.isolate_control_carrier(1);
+        let mut cfg = RuntimePoolConfig::new(2, 2); // server_cap == 2 满额触发 Case B
+        cfg.is_wan = true;
+        cfg.rotate_enabled = true;
+        cfg.rotate_min_lifetime = Duration::from_millis(1);
+        cfg.rotate_max_lifetime = Duration::from_millis(1);
+        cfg.timing = fast_timing();
+        pool.activate_runtime_pool(1, Some(dialer), cfg).await;
+
+        // 开一条业务流并立刻释放 → streams_served == 1, active_forwarding == 0
+        let s_biz = pool.open_stream_for(55).await.unwrap();
+        assert_eq!(crate::mux_stream_carrier_id(&s_biz), 2);
+        drop(s_biz);
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        run_health_watch_tick(&pool.inner, true).await;
+
+        // 应跨过 2 次 POOL_FULL 退避,在第 3 次拨号成功恢复 2 条存活载体(id=1 + 新载体 id=3)
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ids = pool.live_member_ids().await;
+                if ids.len() == 2 && ids.contains(&1) && !ids.contains(&2) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Case B 必须经 redial_loop 跨过瞬态 POOL_FULL 恢复 2 条载体");
+        assert!(attempts.load(Ordering::Acquire) >= 3);
+        pool.shutdown();
+    }
+
+    /// R2.3 防误杀守卫:全池同步抖动 0 轮换、`streams_served == 0`(即使走过报到流)超 TTL 0 轮换、
+    /// `rotate_min = rotate_max = 0` (`max_lifetime = None`) 0 定时轮换。
+    #[tokio::test]
+    async fn r2_3_guards_whole_pool_jitter_idle_restraint_and_zero_ttl() {
+        // 1) 全池数据载体均 penalty=2 → 0 次轮换
+        let p_ctrl = ControllableProbe::new(Some(snap_healthy(10_000)));
+        let p_d1 = ControllableProbe::new(Some(crate::tcp_probe::TcpInfoSnapshot {
+            rtt_us: 10_000,
+            retransmits: 1,
+            state: 1,
+            ..Default::default()
+        }));
+        let p_d2 = ControllableProbe::new(Some(crate::tcp_probe::TcpInfoSnapshot {
+            rtt_us: 10_000,
+            retransmits: 1,
+            state: 1,
+            ..Default::default()
+        }));
+        let mut keep_srv = Vec::new();
+        let mut cli = Vec::new();
+        for p in [p_ctrl, p_d1, p_d2] {
+            let (c, s) = tokio::io::duplex(64 * 1024);
+            keep_srv.push(YamuxMultiplexer::new(
+                Box::new(s),
+                yamux::Mode::Server,
+                32,
+                1,
+            ));
+            cli.push(YamuxMultiplexer::new_with_probe(
+                Box::new(c),
+                yamux::Mode::Client,
+                32,
+                1,
+                Some(p),
+            ));
+        }
+        let dialed = Arc::new(AtomicUsize::new(0));
+        let dialed_c = dialed.clone();
+        let dialer: PoolRedial = Arc::new(move || {
+            let d = dialed_c.clone();
+            Box::pin(async move {
+                d.fetch_add(1, Ordering::AcqRel);
+                Err(other("should not rotate"))
+            })
+        });
+        let pool = YamuxMultiplexerPool::new_client(cli, None);
+        let mut cfg = RuntimePoolConfig::new(3, 8);
+        cfg.timing = fast_timing();
+        pool.activate_runtime_pool(1, Some(dialer.clone()), cfg)
+            .await;
+        for _ in 0..7 {
+            run_health_watch_tick(&pool.inner, true).await;
+        }
+        assert_eq!(
+            dialed.load(Ordering::Acquire),
+            0,
+            "全池数据载体同时 penalty>=2 时必须禁止轮换"
+        );
+        pool.shutdown();
+
+        // 2) streams_served == 0(即便走过真实 open_stream_tagged 报到流)超 TTL → 0 轮换
+        let (c1, s1) = tokio::io::duplex(64 * 1024);
+        let (c2, s2) = tokio::io::duplex(64 * 1024);
+        let _ks1 = YamuxMultiplexer::new(Box::new(s1), yamux::Mode::Server, 32, 1);
+        let _ks2 = YamuxMultiplexer::new(Box::new(s2), yamux::Mode::Server, 32, 1);
+        let pool_idle = YamuxMultiplexerPool::new_client(
+            vec![
+                YamuxMultiplexer::new(Box::new(c1), yamux::Mode::Client, 32, 1),
+                YamuxMultiplexer::new(Box::new(c2), yamux::Mode::Client, 32, 1),
+            ],
+            None,
+        );
+        let mut cfg_idle = RuntimePoolConfig::new(2, 4);
+        cfg_idle.is_wan = true;
+        cfg_idle.rotate_enabled = true;
+        cfg_idle.rotate_min_lifetime = Duration::from_millis(1);
+        cfg_idle.rotate_max_lifetime = Duration::from_millis(1);
+        cfg_idle.timing = fast_timing();
+        pool_idle
+            .activate_runtime_pool(1, Some(dialer.clone()), cfg_idle)
+            .await;
+        // 走两轮 open_stream_tagged(scope=None) 模拟控制/报到流
+        for _ in 0..2 {
+            let (st, _) = pool_idle.open_stream_tagged().await.unwrap();
+            drop(st);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        run_health_watch_tick(&pool_idle.inner, true).await;
+        assert_eq!(
+            dialed.load(Ordering::Acquire),
+            0,
+            "streams_served == 0 时超 TTL 必须 0 轮换"
+        );
+
+        // 3) rotate_min = rotate_max = 0 (max_lifetime = None) + max_reuse_streams = 0,
+        //    即使 streams_served > 0 也不得触发定时轮换
+        let mut cfg_zero = RuntimePoolConfig::new(2, 4);
+        cfg_zero.is_wan = true;
+        cfg_zero.rotate_enabled = true;
+        cfg_zero.rotate_min_lifetime = Duration::ZERO;
+        cfg_zero.rotate_max_lifetime = Duration::ZERO;
+        cfg_zero.rotate_min_streams = 0;
+        cfg_zero.rotate_max_streams = 0;
+        cfg_zero.timing = fast_timing();
+        pool_idle
+            .activate_runtime_pool(1, Some(dialer), cfg_zero)
+            .await;
+        let biz = pool_idle.open_stream_for(12).await.unwrap();
+        drop(biz);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        run_health_watch_tick(&pool_idle.inner, true).await;
+        assert_eq!(
+            dialed.load(Ordering::Acquire),
+            0,
+            "双 0 TTL (max_lifetime=None) 与 0 流数上限下不得触发定时轮换"
+        );
+        pool_idle.shutdown();
+    }
+
+    /// R2.4:
+    /// 1) LAN 关闭轮换与弹性时 `mux_stream_drain_token` 恒为 `None`;
+    /// 2) WAN Draining 载体仅剩 `idle_pooled == 2, active_forwarding == 0` 时,
+    ///    2s 宽限后触发 `drain_idle_cancel`(服务端 `!is_open()`),且完整等待 `idle_fin_flush_grace`
+    ///    才关闭(不因 `idle_pooled == 0` 提前短路);
+    /// 3) 关闭瞬间若激活 1 条活跃流(`active_forwarding == 1`),写锁复查拦截取消关闭;
+    /// 4) Emergency 排空 60s 到点前恢复(`retransmits==0`)降级 Routine 不强杀,仍黑洞则强杀回收。
+    #[tokio::test]
+    async fn r2_4_draining_idle_flush_write_lock_guard_and_emergency_recovery() {
+        use tokio::io::AsyncWriteExt as _;
+        // 1) LAN(rotate_enabled=false, elastic=false): mux_stream_drain_token 返回 None
+        let (cl, sl) = tokio::io::duplex(64 * 1024);
+        let _ksl = YamuxMultiplexer::new(Box::new(sl), yamux::Mode::Server, 32, 1);
+        let pool_lan = YamuxMultiplexerPool::new_client(
+            vec![YamuxMultiplexer::new(
+                Box::new(cl),
+                yamux::Mode::Client,
+                32,
+                1,
+            )],
+            None,
+        );
+        let cfg_lan = RuntimePoolConfig::new(1, 1);
+        pool_lan.activate_runtime_pool(1, None, cfg_lan).await;
+        let st_lan = pool_lan.open_stream_for_pooled(1).await.unwrap();
+        assert!(
+            crate::mux_stream_drain_token(&st_lan).is_none(),
+            "LAN 关闭轮换与弹性时 mux_stream_drain_token 必须返回 None"
+        );
+        drop(st_lan);
+        pool_lan.shutdown();
+
+        // 2) WAN 两段式空闲流冲刷 + 完整 500ms(缩放 120ms) 冲刷宽限不提前短路
+        let (c1, s1) = tokio::io::duplex(64 * 1024);
+        let (c2, s2) = tokio::io::duplex(64 * 1024);
+        let _ks1 = YamuxMultiplexer::new(Box::new(s1), yamux::Mode::Server, 32, 1);
+        let srv2 = YamuxMultiplexer::new(Box::new(s2), yamux::Mode::Server, 32, 1);
+        let pool = YamuxMultiplexerPool::new_client(
+            vec![
+                YamuxMultiplexer::new(Box::new(c1), yamux::Mode::Client, 32, 1),
+                YamuxMultiplexer::new(Box::new(c2), yamux::Mode::Client, 32, 1),
+            ],
+            None,
+        );
+        pool.isolate_control_carrier(1);
+        let mut cfg = RuntimePoolConfig::new(2, 4);
+        cfg.is_wan = true;
+        cfg.rotate_enabled = true;
+        cfg.timing = fast_timing();
+        cfg.timing.drain_settle_grace = Duration::from_millis(30);
+        cfg.timing.idle_fin_flush_grace = Duration::from_millis(120);
+        pool.activate_runtime_pool(1, None, cfg).await;
+
+        let mut p_s1 = pool.open_stream_for_pooled(9).await.unwrap();
+        let mut p_s2 = pool.open_stream_for_pooled(9).await.unwrap();
+        assert_eq!(crate::mux_stream_carrier_id(&p_s1), 2);
+        p_s1.write_all(b"1").await.unwrap();
+        p_s2.write_all(b"2").await.unwrap();
+        let srv_s1 = srv2.accept_stream().await.unwrap();
+        let srv_s2 = srv2.accept_stream().await.unwrap();
+        let tok1 = crate::mux_stream_drain_token(&p_s1).expect("WAN 必须挂载 drain_idle_cancel");
+        let tok2 = crate::mux_stream_drain_token(&p_s2).expect("WAN 必须挂载 drain_idle_cancel");
+
+        // 标记载体 #2 进入 Draining
+        {
+            let ms = pool.inner.members.read().await;
+            ms[1].disable_redial();
+            ms[1].draining.store(true, Ordering::Release);
+            let mut lc = ms[1].lifecycle.lock().unwrap();
+            lc.draining_since = Some(Instant::now() - Duration::from_millis(40));
+            lc.drain_reason = Some(DrainReason::Routine);
+        }
+
+        // 第 1 次 sweep:触发 drain_idle_cancel,记录 idle_fin_sent_at,载体仍保持存活
+        run_health_watch_tick(&pool.inner, false).await;
+        assert!(tok1.is_cancelled() && tok2.is_cancelled());
+        assert_eq!(pool.inner.members.read().await.len(), 2);
+
+        // 模拟客户端 open_data_channel 收到 tok.cancelled() 后显式 shutdown + drop 释放 idle_pooled
+        let _ = p_s1.shutdown().await;
+        let _ = p_s2.shutdown().await;
+        drop(p_s1);
+        drop(p_s2);
+        // 等待服务端观察到流已关闭
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if crate::is_mux_stream_dead_or_closed(&srv_s1)
+                    && crate::is_mux_stream_dead_or_closed(&srv_s2)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("服务端必须即时感知空闲预热流已关闭");
+
+        // 此时 idle_pooled 已经归 0,但距离 idle_fin_sent_at 尚未满 120ms → 必须不得提前短路关闭!
+        run_health_watch_tick(&pool.inner, false).await;
+        assert_eq!(
+            pool.inner.members.read().await.len(),
+            2,
+            "即使 idle_pooled 归零也不得提前短路绕过 idle_fin_flush_grace"
+        );
+
+        // 等满 120ms 后再 sweep → 写锁复查通过,摘除并关闭旧载体 #2
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        run_health_watch_tick(&pool.inner, false).await;
+        assert_eq!(pool.inner.members.read().await.len(), 1);
+        pool.shutdown();
+
+        // 3) 真实写锁竞态复查:先持有 `members.read()` 挡住 `members.write()`(允许 sweep 的
+        //    `members.read()` 通过并进入锁外 `active == 0` 放行路径),待 sweep 停在 `members.write()`
+        //    等待队列上时激活预热流(`active_forwarding: 0 -> 1`),放锁后写锁复查必须取消关闭!
+        let (cb1, sb1) = tokio::io::duplex(64 * 1024);
+        let (cb2, sb2) = tokio::io::duplex(64 * 1024);
+        let _ksb1 = YamuxMultiplexer::new(Box::new(sb1), yamux::Mode::Server, 32, 1);
+        let _ksb2 = YamuxMultiplexer::new(Box::new(sb2), yamux::Mode::Server, 32, 1);
+        let pool_race = YamuxMultiplexerPool::new_client(
+            vec![
+                YamuxMultiplexer::new(Box::new(cb1), yamux::Mode::Client, 32, 1),
+                YamuxMultiplexer::new(Box::new(cb2), yamux::Mode::Client, 32, 1),
+            ],
+            None,
+        );
+        pool_race.isolate_control_carrier(1);
+        let mut cfg_r = RuntimePoolConfig::new(2, 4);
+        cfg_r.timing = fast_timing();
+        pool_race.activate_runtime_pool(1, None, cfg_r).await;
+        // 保持预热流处于 idle_pooled=1, active_forwarding=0
+        let race_st = pool_race.open_stream_for_pooled(3).await.unwrap();
+        {
+            let ms = pool_race.inner.members.read().await;
+            ms[1].disable_redial();
+            ms[1].draining.store(true, Ordering::Release);
+            let mut lc = ms[1].lifecycle.lock().unwrap();
+            lc.draining_since = Some(Instant::now() - Duration::from_secs(10));
+            lc.drain_reason = Some(DrainReason::Routine);
+        }
+        let inner_c = pool_race.inner.clone();
+        let pol_c = pool_race.inner.policy_snapshot();
+        let rlock = pool_race.inner.members.read().await;
+        let sweep_task = tokio::spawn(async move {
+            sweep_draining_members(&inner_c, &pol_c).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !sweep_task.is_finished(),
+            "sweep 应已通过锁外 active==0 并正停在 members.write() 等待读锁释放"
+        );
+        // 就在写锁获取前一刻激活流:active_forwarding 0 -> 1
+        crate::activate_mux_stream(&race_st);
+        drop(rlock);
+        sweep_task.await.unwrap();
+        assert_eq!(
+            pool_race.inner.members.read().await.len(),
+            2,
+            "写锁内复查发现 active_forwarding == 1 时必须取消关闭"
+        );
+        assert!(!pool_race.inner.members.read().await[1].mux.is_dead());
+        drop(race_st);
+        pool_race.shutdown();
+
+        // 4) Emergency 排空上限恢复复查:恢复则降级 Routine 不强杀;仍黑洞则强杀回收
+        let p_em = ControllableProbe::new(Some(snap_emergency()));
+        let (ce1, se1) = tokio::io::duplex(64 * 1024);
+        let (ce2, se2) = tokio::io::duplex(64 * 1024);
+        let _kse1 = YamuxMultiplexer::new(Box::new(se1), yamux::Mode::Server, 32, 1);
+        let _kse2 = YamuxMultiplexer::new(Box::new(se2), yamux::Mode::Server, 32, 1);
+        let pool_em = YamuxMultiplexerPool::new_client(
+            vec![
+                YamuxMultiplexer::new(Box::new(ce1), yamux::Mode::Client, 32, 1),
+                YamuxMultiplexer::new_with_probe(
+                    Box::new(ce2),
+                    yamux::Mode::Client,
+                    32,
+                    1,
+                    Some(p_em.clone()),
+                ),
+            ],
+            None,
+        );
+        pool_em.isolate_control_carrier(1);
+        let mut cfg_em = RuntimePoolConfig::new(2, 4);
+        cfg_em.timing = fast_timing();
+        cfg_em.timing.emergency_drain_cap = Duration::from_millis(20);
+        pool_em.activate_runtime_pool(1, None, cfg_em).await;
+        let active_em = pool_em.open_stream_for(8).await.unwrap();
+        assert_eq!(crate::mux_stream_carrier_id(&active_em), 2);
+        {
+            let ms = pool_em.inner.members.read().await;
+            ms[1].disable_redial();
+            ms[1].draining.store(true, Ordering::Release);
+            ms[1].health_penalty.store(3, Ordering::Relaxed);
+            let mut lc = ms[1].lifecycle.lock().unwrap();
+            lc.draining_since = Some(Instant::now() - Duration::from_millis(50));
+            lc.drain_reason = Some(DrainReason::Emergency);
+        }
+        // 先让探针恢复健康 → 到达 cap 时应降级为 Routine,不强杀活跃流!
+        p_em.set(Some(snap_healthy(10_000)));
+        run_health_watch_tick(&pool_em.inner, false).await;
+        {
+            let ms = pool_em.inner.members.read().await;
+            assert_eq!(ms.len(), 2, "已恢复的 Emergency 载体不得被强杀");
+            assert!(!ms[1].mux.is_dead());
+            assert_eq!(
+                ms[1].lifecycle.lock().unwrap().drain_reason,
+                Some(DrainReason::Routine),
+                "恢复后必须降级为 Routine"
+            );
+        }
+        // 再把状态调回 Emergency + 黑洞探针 → 超过 cap 后必须强杀回收!
+        p_em.set(Some(snap_emergency()));
+        {
+            let ms = pool_em.inner.members.read().await;
+            ms[1].health_penalty.store(3, Ordering::Relaxed);
+            let mut lc = ms[1].lifecycle.lock().unwrap();
+            lc.draining_since = Some(Instant::now() - Duration::from_millis(50));
+            lc.drain_reason = Some(DrainReason::Emergency);
+        }
+        run_health_watch_tick(&pool_em.inner, false).await;
+        assert_eq!(
+            pool_em.inner.members.read().await.len(),
+            1,
+            "仍处于黑洞的 Emergency 载体超过 cap 后必须强杀回收"
+        );
+        drop(active_em);
+        pool_em.shutdown();
+    }
+
+    /// R2.3:补充覆盖欠额自愈巡检(`try_deficit_refill`)与冷却门控、单载体 `None` 探针容错、
+    /// Degraded/Emergency(`|D|==1` vs `|D|>1`)轮换、Case B `case_b_emergency_since` 恢复复位与
+    /// 30s 强摘、以及 Case B 活跃载体不饿死同池空闲载体。
+    #[tokio::test]
+    async fn r2_3_deficit_patrol_probe_none_degraded_and_case_b_fairness_and_reset() {
+        // 1) 欠额自愈巡检 + 单载体探针为 None 时清零 penalty 并不影响其余成员
+        let p_ctrl = ControllableProbe::new(Some(snap_healthy(10_000)));
+        let p_none = ControllableProbe::new(None);
+        let (c1, s1) = tokio::io::duplex(64 * 1024);
+        let (c2, s2) = tokio::io::duplex(64 * 1024);
+        let _ks1 = YamuxMultiplexer::new(Box::new(s1), yamux::Mode::Server, 32, 1);
+        let _ks2 = YamuxMultiplexer::new(Box::new(s2), yamux::Mode::Server, 32, 1);
+        let pool_def = YamuxMultiplexerPool::new_client(
+            vec![
+                YamuxMultiplexer::new_with_probe(
+                    Box::new(c1),
+                    yamux::Mode::Client,
+                    32,
+                    1,
+                    Some(p_ctrl),
+                ),
+                YamuxMultiplexer::new_with_probe(
+                    Box::new(c2),
+                    yamux::Mode::Client,
+                    32,
+                    1,
+                    Some(p_none),
+                ),
+            ],
+            None,
+        );
+        let refilled = Arc::new(AtomicUsize::new(0));
+        let refilled_c = refilled.clone();
+        let keep_s = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep_sc = keep_s.clone();
+        let refill_dialer: PoolRedial = Arc::new(move || {
+            let r = refilled_c.clone();
+            let ks = keep_sc.clone();
+            Box::pin(async move {
+                r.fetch_add(1, Ordering::AcqRel);
+                let (c, s) = tokio::io::duplex(64 * 1024);
+                ks.lock().unwrap().push(YamuxMultiplexer::new(
+                    Box::new(s),
+                    yamux::Mode::Server,
+                    32,
+                    1,
+                ));
+                Ok(YamuxMultiplexer::new(
+                    Box::new(c),
+                    yamux::Mode::Client,
+                    32,
+                    1,
+                ))
+            })
+        });
+        let mut cfg_def = RuntimePoolConfig::new(2, 4);
+        cfg_def.timing = fast_timing();
+        pool_def
+            .activate_runtime_pool(1, Some(refill_dialer), cfg_def)
+            .await;
+        // 人为把成员 2 penalty 置 2 后触发探针 None 采样 → 必须清回 0
+        pool_def.inner.members.read().await[1]
+            .health_penalty
+            .store(2, Ordering::Relaxed);
+        run_health_watch_tick(&pool_def.inner, true).await;
+        assert_eq!(pool_def.inner.members.read().await[1].health_penalty(), 0);
+
+        // 模拟 Case B 丢载体后欠额(active=1 < desired=2)且先设 10s 冷却:冷却期内不巡检补位
+        {
+            let mut ms = pool_def.inner.members.write().await;
+            ms.retain(|m| m.id == 1);
+        }
+        pool_def.inner.set_deficit_cooldown(Duration::from_secs(10));
+        run_health_watch_tick(&pool_def.inner, true).await;
+        assert_eq!(
+            refilled.load(Ordering::Acquire),
+            0,
+            "欠额冷却期内不得触发巡检补位"
+        );
+        // 清除冷却后 1 拍即触发巡检补齐至 2 条载体
+        pool_def
+            .inner
+            .deficit_cooldown_until_ms
+            .store(0, Ordering::Release);
+        run_health_watch_tick(&pool_def.inner, true).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if pool_def.live_carriers().await == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("欠额自愈巡检必须自动补齐至 desired_active_k=2");
+        pool_def.shutdown();
+
+        // 2) Case B `case_b_emergency_since` 恢复后必须清零,二次 Emergency 仍须等满等待期再强摘
+        let p_c1 = ControllableProbe::new(Some(snap_healthy(10_000)));
+        let p_d1 = ControllableProbe::new(Some(snap_emergency()));
+        let (cb1, sb1) = tokio::io::duplex(64 * 1024);
+        let (cb2, sb2) = tokio::io::duplex(64 * 1024);
+        let _ksb1 = YamuxMultiplexer::new(Box::new(sb1), yamux::Mode::Server, 32, 1);
+        let _ksb2 = YamuxMultiplexer::new(Box::new(sb2), yamux::Mode::Server, 32, 1);
+        let pool_cb = YamuxMultiplexerPool::new_client(
+            vec![
+                YamuxMultiplexer::new_with_probe(
+                    Box::new(cb1),
+                    yamux::Mode::Client,
+                    32,
+                    1,
+                    Some(p_c1),
+                ),
+                YamuxMultiplexer::new_with_probe(
+                    Box::new(cb2),
+                    yamux::Mode::Client,
+                    32,
+                    1,
+                    Some(p_d1.clone()),
+                ),
+            ],
+            None,
+        );
+        pool_cb.isolate_control_carrier(1);
+        let keep_cb = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep_cbc = keep_cb.clone();
+        let cb_dialer: PoolRedial = Arc::new(move || {
+            let ks = keep_cbc.clone();
+            Box::pin(async move {
+                let (c, s) = tokio::io::duplex(64 * 1024);
+                ks.lock().unwrap().push(YamuxMultiplexer::new(
+                    Box::new(s),
+                    yamux::Mode::Server,
+                    32,
+                    1,
+                ));
+                Ok(YamuxMultiplexer::new(
+                    Box::new(c),
+                    yamux::Mode::Client,
+                    32,
+                    1,
+                ))
+            })
+        });
+        let mut cfg_cb = RuntimePoolConfig::new(2, 2); // Case B: server_cap == 2
+        cfg_cb.timing = fast_timing();
+        cfg_cb.timing.case_b_emergency_wait = Duration::from_millis(80);
+        pool_cb
+            .activate_runtime_pool(1, Some(cb_dialer.clone()), cfg_cb)
+            .await;
+        let active_st = pool_cb.open_stream_for(1).await.unwrap();
+        assert_eq!(crate::mux_stream_carrier_id(&active_st), 2);
+        // |D| == 1 需连续 5 拍 Emergency 才记入 `case_b_emergency_since`,且未满 80ms 不强摘
+        for _ in 0..5 {
+            run_health_watch_tick(&pool_cb.inner, true).await;
+        }
+        assert!(
+            pool_cb.inner.members.read().await[1]
+                .lifecycle
+                .lock()
+                .unwrap()
+                .case_b_emergency_since
+                .is_some(),
+            "第 5 拍 Emergency 应登记 case_b_emergency_since"
+        );
+        assert_eq!(pool_cb.live_carriers().await, 2);
+        // 恢复健康(3 拍 raw=0 降至 penalty=0)→ 必须清零 `case_b_emergency_since`
+        p_d1.set(Some(snap_healthy(10_000)));
+        for _ in 0..3 {
+            run_health_watch_tick(&pool_cb.inner, true).await;
+        }
+        assert!(
+            pool_cb.inner.members.read().await[1]
+                .lifecycle
+                .lock()
+                .unwrap()
+                .case_b_emergency_since
+                .is_none(),
+            "恢复健康后必须清零 case_b_emergency_since"
+        );
+        // 睡眠超过 80ms 后再次进入 Emergency:前 5 拍首记新时间戳,不得立刻跳过 80ms 强摘!
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        p_d1.set(Some(snap_emergency()));
+        for _ in 0..5 {
+            run_health_watch_tick(&pool_cb.inner, true).await;
+        }
+        assert!(
+            pool_cb.live_member_ids().await.contains(&2),
+            "二次 Emergency 首拍绝不得借用旧时间戳跳过等待期直接强摘"
+        );
+        // 再等满 80ms 并跑 1 拍 → 强摘并经 redial_loop 补回新载体 id=3
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        run_health_watch_tick(&pool_cb.inner, true).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ids = pool_cb.live_member_ids().await;
+                if ids.len() == 2 && !ids.contains(&2) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("持续满额 Emergency 达等待期后必须强摘并补位新载体");
+        drop(active_st);
+        pool_cb.shutdown();
+
+        // 3) Case B 满额(server_cap=3, K=3):载体 #2 有活跃流、载体 #3 空闲且两者均到期 Routine,
+        //    不得因先选到更老的 #2 而饿死空闲的 #3!
+        let mut keep_f = Vec::new();
+        let mut cli_f = Vec::new();
+        for _ in 0..3 {
+            let (c, s) = tokio::io::duplex(64 * 1024);
+            keep_f.push(YamuxMultiplexer::new(
+                Box::new(s),
+                yamux::Mode::Server,
+                32,
+                1,
+            ));
+            cli_f.push(YamuxMultiplexer::new(
+                Box::new(c),
+                yamux::Mode::Client,
+                32,
+                1,
+            ));
+        }
+        let pool_fair = YamuxMultiplexerPool::new_client(cli_f, None);
+        pool_fair.isolate_control_carrier(1);
+        let mut cfg_f = RuntimePoolConfig::new(3, 3); // Case B: live_total=3 == server_cap=3
+        cfg_f.is_wan = true;
+        cfg_f.rotate_enabled = true;
+        cfg_f.rotate_min_lifetime = Duration::from_millis(1);
+        cfg_f.rotate_max_lifetime = Duration::from_millis(1);
+        cfg_f.timing = fast_timing();
+        pool_fair
+            .activate_runtime_pool(1, Some(cb_dialer), cfg_f)
+            .await;
+        // #2 持活跃流(streams_served=1, active=1);#3 开流后释放(streams_served=1, active=0)
+        let s_on_2 = pool_fair.open_stream_for(10).await.unwrap();
+        let s_on_3 = pool_fair.open_stream_for(10).await.unwrap();
+        let id_busy = crate::mux_stream_carrier_id(&s_on_2);
+        let id_idle = crate::mux_stream_carrier_id(&s_on_3);
+        assert_ne!(id_busy, id_idle);
+        drop(s_on_3);
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        run_health_watch_tick(&pool_fair.inner, true).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ids = pool_fair.live_member_ids().await;
+                if ids.len() == 3 && ids.contains(&id_busy) && !ids.contains(&id_idle) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Case B 满额下必须跳过有活跃流的载体并轮换空闲载体,不得队头饿死");
+        drop(s_on_2);
+        pool_fair.shutdown();
+
+        // 4) Case A Degraded 连续 5 拍轮换(补齐审核员 B M2 R2 备注):
+        //    单数据载体连续 5 拍 penalty==2 触发 Case A Make-Before-Break 轮换
+        let p_c4 = ControllableProbe::new(Some(snap_healthy(10_000)));
+        let p_deg = ControllableProbe::new(Some(crate::tcp_probe::TcpInfoSnapshot {
+            rtt_us: 10_000,
+            retransmits: 1,
+            state: 1,
+            ..Default::default()
+        }));
+        let (cd1, sd1) = tokio::io::duplex(64 * 1024);
+        let (cd2, sd2) = tokio::io::duplex(64 * 1024);
+        let _ksd1 = YamuxMultiplexer::new(Box::new(sd1), yamux::Mode::Server, 32, 1);
+        let _ksd2 = YamuxMultiplexer::new(Box::new(sd2), yamux::Mode::Server, 32, 1);
+        let pool_deg = YamuxMultiplexerPool::new_client(
+            vec![
+                YamuxMultiplexer::new_with_probe(
+                    Box::new(cd1),
+                    yamux::Mode::Client,
+                    32,
+                    1,
+                    Some(p_c4),
+                ),
+                YamuxMultiplexer::new_with_probe(
+                    Box::new(cd2),
+                    yamux::Mode::Client,
+                    32,
+                    1,
+                    Some(p_deg),
+                ),
+            ],
+            None,
+        );
+        let keep_deg = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep_deg_c = keep_deg.clone();
+        let deg_dialer: PoolRedial = Arc::new(move || {
+            let ks = keep_deg_c.clone();
+            Box::pin(async move {
+                let (c, s) = tokio::io::duplex(64 * 1024);
+                ks.lock().unwrap().push(YamuxMultiplexer::new(
+                    Box::new(s),
+                    yamux::Mode::Server,
+                    32,
+                    1,
+                ));
+                Ok(YamuxMultiplexer::new(
+                    Box::new(c),
+                    yamux::Mode::Client,
+                    32,
+                    1,
+                ))
+            })
+        });
+        let mut cfg_deg = RuntimePoolConfig::new(2, 4); // Case A: live_total=2 < server_cap=4
+        cfg_deg.timing = fast_timing();
+        pool_deg
+            .activate_runtime_pool(1, Some(deg_dialer), cfg_deg)
+            .await;
+        // 前 4 拍不触发 Degraded 轮换,第 5 拍触发 Case A Make-Before-Break
+        for _ in 0..4 {
+            run_health_watch_tick(&pool_deg.inner, true).await;
+            assert_eq!(pool_deg.inner.members.read().await.len(), 2);
+        }
+        run_health_watch_tick(&pool_deg.inner, true).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ms = pool_deg.inner.members.read().await;
+                if ms.len() == 3 && ms[1].is_draining() {
+                    break;
+                }
+                drop(ms);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Degraded 连续 5 拍必须触发 Case A Make-Before-Break 轮换");
+        pool_deg.shutdown();
+    }
+
+    /// R3.2:WAN 弹性扩缩容全场景验证:
+    /// 1) 信号 A(并发):d=1 时 7 流不扩、8 流持续 2 拍扩至 K=3、16 流持续 2 拍扩至 K=4、达 max_k 停止;
+    /// 2) 信号 B(弱网):1 活跃流 + 2% 重传不扩、3% 重传持续 5 拍扩、RTO(retransmits=1)持续 2 拍扩、`health_probe=false` 不扩;
+    /// 3) 缩容:全健康低负载持续空闲窗口后单步缩回 min_k=2,绝不缩掉控制宿主或最后 1 条数据载体;
+    /// 4) 扩容到 K=3 后杀死 1 条载体,`redial_loop` 读同一 `desired_active_k=3` 补回 K=3。
+    #[tokio::test]
+    async fn r3_2_elastic_scale_up_scale_down_and_redial_desired_k_sync() {
+        let keep_srv = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let make_dialer = |keep: Arc<std::sync::Mutex<Vec<YamuxMultiplexer>>>,
+                           probe_fn: Arc<
+            dyn Fn() -> Option<Arc<dyn crate::tcp_probe::TcpHealthSource>> + Send + Sync,
+        >|
+         -> PoolRedial {
+            Arc::new(move || {
+                let ks = keep.clone();
+                let pf = probe_fn.clone();
+                Box::pin(async move {
+                    let (c, s) = tokio::io::duplex(128 * 1024);
+                    ks.lock().unwrap().push(YamuxMultiplexer::new(
+                        Box::new(s),
+                        yamux::Mode::Server,
+                        128,
+                        1,
+                    ));
+                    Ok(YamuxMultiplexer::new_with_probe(
+                        Box::new(c),
+                        yamux::Mode::Client,
+                        128,
+                        1,
+                        pf(),
+                    ))
+                })
+            })
+        };
+
+        // ── 场景 1 + 3 + 4:信号 A 并发扩容(2→3→4) → 杀死 1 条验证 redial_loop 按 desired_k 补回 → 缩回 2 ──
+        let (c1, s1) = tokio::io::duplex(128 * 1024);
+        let (c2, s2) = tokio::io::duplex(128 * 1024);
+        keep_srv.lock().unwrap().push(YamuxMultiplexer::new(
+            Box::new(s1),
+            yamux::Mode::Server,
+            128,
+            1,
+        ));
+        keep_srv.lock().unwrap().push(YamuxMultiplexer::new(
+            Box::new(s2),
+            yamux::Mode::Server,
+            128,
+            1,
+        ));
+        let m1 = YamuxMultiplexer::new_with_probe(
+            Box::new(c1),
+            yamux::Mode::Client,
+            128,
+            1,
+            Some(ControllableProbe::new(Some(snap_healthy(20_000)))),
+        );
+        let m2 = YamuxMultiplexer::new_with_probe(
+            Box::new(c2),
+            yamux::Mode::Client,
+            128,
+            1,
+            Some(ControllableProbe::new(Some(snap_healthy(20_000)))),
+        );
+        let dialer = make_dialer(
+            keep_srv.clone(),
+            Arc::new(|| Some(ControllableProbe::new(Some(snap_healthy(20_000))))),
+        );
+        let pool = YamuxMultiplexerPool::new_client(vec![m1, m2], None);
+        pool.isolate_control_carrier(1);
+        let mut cfg = RuntimePoolConfig::new(2, 8);
+        cfg.is_wan = true;
+        cfg.rotate_enabled = false; // 专注测弹性,排除定时轮换干扰
+        cfg.elastic = true;
+        cfg.min_k = 2;
+        cfg.max_k = 4;
+        cfg.timing = fast_timing();
+        cfg.timing.scale_up_cooldown = Duration::from_millis(1);
+        cfg.timing.scale_down_cooldown = Duration::from_millis(1);
+        cfg.timing.scale_down_idle_window = Duration::from_millis(40);
+        pool.activate_runtime_pool(1, Some(dialer), cfg).await;
+
+        // d=1 时 7 条流:连续 3 拍不得扩容
+        let mut streams = Vec::new();
+        for _ in 0..7 {
+            streams.push(pool.open_stream_for(1).await.unwrap());
+        }
+        for _ in 0..3 {
+            run_health_watch_tick(&pool.inner, true).await;
+        }
+        assert_eq!(pool.live_carriers().await, 2, "7 流(< 8)不得扩容");
+
+        // 第 8 条流:第 1 拍不扩,第 2 拍扩至 K=3
+        streams.push(pool.open_stream_for(1).await.unwrap());
+        run_health_watch_tick(&pool.inner, true).await;
+        assert_eq!(
+            pool.live_carriers().await,
+            2,
+            "高并发仅持续 1 拍不得立即扩容"
+        );
+        run_health_watch_tick(&pool.inner, true).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if pool.live_carriers().await == 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("d=1 8 流持续 2 拍必须扩至 K=3");
+        assert_eq!(pool.inner.desired_active_k.load(Ordering::Acquire), 3);
+
+        // 场景 4:扩容到 K=3 后杀死 1 条数据载体,redial_loop 必须按 desired_active_k=3 补回 K=3
+        {
+            let ms = pool.inner.members.read().await;
+            ms[2].mux.shutdown();
+        }
+        run_health_watch_tick(&pool.inner, false).await; // reap 并触发 redial_loop
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if pool.live_carriers().await == 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("扩容到 K=3 后杀死 1 条载体,redial_loop 必须补回 K=3");
+
+        // d=2 时加到 16 流持续 2 拍 → 扩至 K=4(max_k),再开流也不超过 4
+        while streams.len() < 16 {
+            streams.push(pool.open_stream_for(1).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        run_health_watch_tick(&pool.inner, true).await;
+        run_health_watch_tick(&pool.inner, true).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if pool.live_carriers().await == 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("d=2 16 流持续 2 拍必须扩至 K=4");
+        for _ in 0..8 {
+            streams.push(pool.open_stream_for(1).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        for _ in 0..3 {
+            run_health_watch_tick(&pool.inner, true).await;
+        }
+        assert_eq!(pool.live_carriers().await, 4, "到达 max_k=4 后必须停止扩容");
+
+        // 场景 3:释放全部活跃流 → 逐次单步缩回 min_k=2(并验证永不缩掉控制宿主与最后 1 条数据载体)
+        drop(streams);
+        for expected_k in [3usize, 2usize] {
+            run_health_watch_tick(&pool.inner, true).await; // 启动空闲计时
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            run_health_watch_tick(&pool.inner, true).await; // 触发单步缩容
+            assert_eq!(
+                pool.inner.desired_active_k.load(Ordering::Acquire),
+                expected_k,
+                "空闲满窗口后必须单步缩容至 {expected_k}"
+            );
+            // 推进排空清理 Draining 旧载体
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            run_health_watch_tick(&pool.inner, false).await;
+            assert_eq!(pool.live_carriers().await, expected_k);
+        }
+        // 已达 min_k=2:继续空闲也不得再缩
+        run_health_watch_tick(&pool.inner, true).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        run_health_watch_tick(&pool.inner, true).await;
+        let final_ids = pool.live_member_ids().await;
+        assert_eq!(final_ids.len(), 2, "达到 min_k=2 后绝不得继续缩容");
+        assert!(final_ids.contains(&1), "绝不得缩掉 control_host_id=1");
+        pool.shutdown();
+
+        // ── 场景 2:信号 B(弱网重传/RTO)──
+        // 2a: 2% 重传 6 拍不扩; 3% 重传持续 5 拍扩容
+        let p_c = ControllableProbe::new(Some(snap_healthy(20_000)));
+        let p_w = ControllableProbe::new(Some(crate::tcp_probe::TcpInfoSnapshot {
+            rtt_us: 20_000,
+            total_retrans: 0,
+            data_segs_out: 100,
+            state: 1,
+            ..Default::default()
+        }));
+        let (cw1, sw1) = tokio::io::duplex(64 * 1024);
+        let (cw2, sw2) = tokio::io::duplex(64 * 1024);
+        keep_srv.lock().unwrap().push(YamuxMultiplexer::new(
+            Box::new(sw1),
+            yamux::Mode::Server,
+            64,
+            1,
+        ));
+        keep_srv.lock().unwrap().push(YamuxMultiplexer::new(
+            Box::new(sw2),
+            yamux::Mode::Server,
+            64,
+            1,
+        ));
+        let pool_w = YamuxMultiplexerPool::new_client(
+            vec![
+                YamuxMultiplexer::new_with_probe(
+                    Box::new(cw1),
+                    yamux::Mode::Client,
+                    64,
+                    1,
+                    Some(p_c),
+                ),
+                YamuxMultiplexer::new_with_probe(
+                    Box::new(cw2),
+                    yamux::Mode::Client,
+                    64,
+                    1,
+                    Some(p_w.clone()),
+                ),
+            ],
+            None,
+        );
+        pool_w.isolate_control_carrier(1);
+        let dialer_w = make_dialer(
+            keep_srv.clone(),
+            Arc::new(|| Some(ControllableProbe::new(Some(snap_healthy(20_000))))),
+        );
+        let mut cfg_w = RuntimePoolConfig::new(2, 4);
+        cfg_w.is_wan = true;
+        cfg_w.rotate_enabled = false;
+        cfg_w.elastic = true;
+        cfg_w.min_k = 2;
+        cfg_w.max_k = 4;
+        cfg_w.timing = fast_timing();
+        cfg_w.timing.scale_up_cooldown = Duration::from_millis(1);
+        pool_w
+            .activate_runtime_pool(1, Some(dialer_w.clone()), cfg_w)
+            .await;
+        let st_w = pool_w.open_stream_for(1).await.unwrap();
+        // 基线拍
+        run_health_watch_tick(&pool_w.inner, true).await;
+        // 连续 6 拍 2% 重传(2/100):不触发信号 B
+        let mut segs = 100u32;
+        let mut retr = 0u32;
+        for _ in 0..6 {
+            segs += 100;
+            retr += 2;
+            p_w.set(Some(crate::tcp_probe::TcpInfoSnapshot {
+                rtt_us: 20_000,
+                total_retrans: retr,
+                data_segs_out: segs,
+                state: 1,
+                ..Default::default()
+            }));
+            run_health_watch_tick(&pool_w.inner, true).await;
+        }
+        assert_eq!(
+            pool_w.live_carriers().await,
+            2,
+            "2% 重传不得触发信号 B 扩容"
+        );
+
+        // 连续 5 拍 3% 重传(3/100):第 5 拍触发信号 B 扩容至 K=3
+        for _ in 0..5 {
+            segs += 100;
+            retr += 3;
+            p_w.set(Some(crate::tcp_probe::TcpInfoSnapshot {
+                rtt_us: 20_000,
+                total_retrans: retr,
+                data_segs_out: segs,
+                state: 1,
+                ..Default::default()
+            }));
+            run_health_watch_tick(&pool_w.inner, true).await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if pool_w.live_carriers().await == 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("1 条活跃流 + 3% 重传持续 5 拍必须触发信号 B 扩容");
+
+        // 2b: RTO(retransmits=1)持续 2 拍 → 扩容至 K=4
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        p_w.set(Some(crate::tcp_probe::TcpInfoSnapshot {
+            rtt_us: 20_000,
+            retransmits: 1,
+            total_retrans: retr,
+            data_segs_out: segs,
+            state: 1,
+            ..Default::default()
+        }));
+        run_health_watch_tick(&pool_w.inner, true).await;
+        run_health_watch_tick(&pool_w.inner, true).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if pool_w.live_carriers().await == 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retransmits=1 持续 2 拍必须触发信号 B 扩容至 K=4");
+        drop(st_w);
+        pool_w.shutdown();
+
+        // 2c: `health_probe = false` 时信号 B 永不触发
+        let p_off = ControllableProbe::new(Some(crate::tcp_probe::TcpInfoSnapshot {
+            rtt_us: 20_000,
+            retransmits: 1,
+            state: 1,
+            ..Default::default()
+        }));
+        let (co1, so1) = tokio::io::duplex(64 * 1024);
+        let (co2, so2) = tokio::io::duplex(64 * 1024);
+        keep_srv.lock().unwrap().push(YamuxMultiplexer::new(
+            Box::new(so1),
+            yamux::Mode::Server,
+            64,
+            1,
+        ));
+        keep_srv.lock().unwrap().push(YamuxMultiplexer::new(
+            Box::new(so2),
+            yamux::Mode::Server,
+            64,
+            1,
+        ));
+        let pool_off = YamuxMultiplexerPool::new_client(
+            vec![
+                YamuxMultiplexer::new(Box::new(co1), yamux::Mode::Client, 64, 1),
+                YamuxMultiplexer::new_with_probe(
+                    Box::new(co2),
+                    yamux::Mode::Client,
+                    64,
+                    1,
+                    Some(p_off),
+                ),
+            ],
+            None,
+        );
+        pool_off.isolate_control_carrier(1);
+        let mut cfg_off = RuntimePoolConfig::new(2, 4);
+        cfg_off.is_wan = true;
+        cfg_off.health_probe = false;
+        cfg_off.elastic = true;
+        cfg_off.min_k = 2;
+        cfg_off.max_k = 4;
+        cfg_off.timing = fast_timing();
+        pool_off
+            .activate_runtime_pool(1, Some(dialer_w), cfg_off)
+            .await;
+        let st_off = pool_off.open_stream_for(1).await.unwrap();
+        for _ in 0..5 {
+            run_health_watch_tick(&pool_off.inner, true).await;
+        }
+        assert_eq!(
+            pool_off.live_carriers().await,
+            2,
+            "health_probe=false 时信号 B 绝不得触发扩容"
+        );
+        drop(st_off);
+        pool_off.shutdown();
     }
 }

@@ -1243,6 +1243,16 @@ impl QuotaIo {
         Box::new(Self { inner, sess })
     }
 
+    /// 检查通道(可经 `QuotaIo` / `PrependedIo` 包装)所属载体是否已死或流已关闭(R1.2)。
+    /// 零 syscall,供 `TcpPool` 弹出与入池双过滤使用。
+    pub(crate) fn is_dead_channel_boxed(io: &rh_transport::BoxedIo) -> bool {
+        let dynio: &dyn rh_transport::Io = &**io;
+        if let Some(q) = dynio.as_any().downcast_ref::<QuotaIo>() {
+            return rh_transport::is_mux_stream_dead_or_closed(&q.inner);
+        }
+        rh_transport::is_mux_stream_dead_or_closed(io)
+    }
+
     /// 按所有权剥壳(goal-repair B1:仅 TcpPool→assign_forward 转发路径):
     /// 返回(内层流, 限额守卫)。守卫释放(或本体 Drop)即递减
     /// data_conn_count,与 QuotaIo::Drop 完全等价——限额占用期 = 转发期,

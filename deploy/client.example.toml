@@ -6,18 +6,18 @@ protocol = "tls"               # 与服务端监听协议一致
 multiplex = true
 
 # 多载体池规模。三态语义:
-#   缺省(不写)  = 自动:按实测 RTT 选载体数
-#                  RTT < 5ms   → 1(局域网,单 TCP 窗口已够,多开只增开销)
-#                  RTT 5~15ms  → 2
-#                  RTT >= 15ms → 4(单窗口成为瓶颈,多载体有净收益)
-#                  注意:自动路径还会取 max(RTT 建议, 协议基线),
-#                  而协议基线对所有 TCP 系协议是 2(QUIC/KCP 恒 1)。
-#                  即低 RTT 下最终也是 2,不会真的只拨 1 条。
-#                  再经硬件上限与服务端 max_carriers 收敛,最终钳制 [1,8]
+#   缺省(不写)  = 自动:按实测 RTT 区分局域网(LAN)与广域网(WAN):
+#                  LAN (RTT < 15ms)  → 保持静态双载体 K=2(1~2 核或单 RX 队列受本地硬件上限约束为 K=1,10GbE 零回退,控制流不隔离)
+#                  WAN (RTT >= 15ms) → 默认启用弹性自愈池:
+#                    - 起步 K_init = 2(1 条专职控制载体 + 1 条数据载体,从 K=2 起立即隔离控制面)
+#                    - 并发(>= 8 活跃流/数据载体持续 2s)或弱网(重传 >= 3% 持续 5s / RTO 持续 2s)
+#                      时自动按需扩容至 min(4, effective_cap, server_max_carriers)
+#                    - 全健康且空闲 5 分钟后自动优雅缩回 min_carriers(默认 2)
+#                    - Linux 下自动采集 TCP_INFO 避让劣化载体,并对老化/劣化载体执行 Make-Before-Break 平滑轮换
 #   mux_pool_size = 1  = 强制单载体(严格等价旧路径,不建池)
-#   mux_pool_size = n  = 显式期望 n(仍受硬件上限、服务端上限与 8 钳制)
+#   mux_pool_size = n  = 显式固定为 n(不再被本地硬件上限钳死,仅受 [1,8] 与服务端 max_carriers 约束;
+#                        显式配置会跳过 RTT 探测,关闭弹性扩缩容与 WAN 定时轮换,但 K>=2 时仍保留健康避让与自愈)
 # 环境变量 RH_MUX_POOL_SIZE 仅在配置文件未显式设置时生效(正整数,非法报错)。
-# 显式配置优先于 RTT 自适应(设了就不探测)。
 # QUIC/KCP 自带多路复用,恒单载体,忽略本参数。
 # mux_pool_size = 4
 
@@ -41,6 +41,23 @@ tls_insecure_skip_verify = false
 # dns_server = "10.0.0.1:53"
 
 log_level = "info"
+
+# 广域网多载体池自愈与弹性扩缩容(可选;不写即自动启用最优默认值)。
+# 注意:TOML 表头 `[carrier_pool]` 须位于顶层键(如 client_id/secret/log_level)之后。
+# 运行期回退:如需恢复静态 WAN K=4 行为,设 elastic = false 或环境变量 RH_CARRIER_ELASTIC=0。
+# 二进制回滚须知:ClientConfig 启用了 `#[serde(deny_unknown_fields)]`,若在配置文件中显式启用了
+# `[carrier_pool]` 段且后续需降级回滚到 `<= v0.8.16` 二进制,启动旧版前请先删除/注释该段。
+# 环境变量覆盖(覆盖配置文件):RH_CARRIER_HEALTH_PROBE / RH_CARRIER_ROTATE / RH_CARRIER_ELASTIC
+# [carrier_pool]
+# health_probe = true           # Linux TCP_INFO 1s 探针、热路径避让、控制黑洞 3s 快重连
+# rotate_enabled = true         # WAN 定时/流数防老化轮换(Make-Before-Break,空闲克制)
+# rotate_min_secs = 1800        # 随机 TTL 下界(秒);与 rotate_max_secs 同设为 0 可关闭定时轮换
+# rotate_max_secs = 3600        # 随机 TTL 上界(秒)
+# rotate_min_streams = 8000     # 累计业务流数轮换下界;与 rotate_max_streams 同设为 0 可关闭流数轮换
+# rotate_max_streams = 12000    # 累计业务流数轮换上界
+# elastic = true                # WAN 按需弹性扩缩容(起步 2,上限 min(4, effective_cap))
+# min_carriers = 2              # WAN 弹性最小载体数(2..=8)
+# max_carriers = 4              # WAN 弹性最大载体数(2..=8)
 
 # 规则(转发/访问器)由服务端集中下发,客户端配置文件不再声明规则;
 # 重启/重连自动恢复。

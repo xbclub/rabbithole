@@ -745,6 +745,10 @@ pub struct Metrics {
     pub dropped_pong: prometheus::IntCounter,
     /// B7:UDP 会话表满导致的拒收计数(每个被拒新源地址 +1)。
     pub udp_sessions_rejected: prometheus::IntCounter,
+    /// R1.2:服务端 `TcpPool` 弹出/入池时过滤掉的死载体或已关闭流计数。
+    pub tcp_pool_dead_filtered: prometheus::IntCounter,
+    /// R1.2:`START_FORWARD` 写失败触发的单次重试计数(label result = ok | failed)。
+    pub start_forward_retry_total: prometheus::IntCounterVec,
     /// 汇总(控制台 overview)。原子化:数据面每块字节都要经过这里,
     /// 全局互斥锁曾是所有转发连接的串行点。
     pub conns_current: std::sync::atomic::AtomicI64,
@@ -804,9 +808,24 @@ impl Metrics {
             "new UDP sources dropped because the per-proxy session table is full (B7)",
         )
         .unwrap();
+        let tcp_pool_dead_filtered = IntCounter::new(
+            "rabbithole_tcp_pool_dead_filtered_total",
+            "dead or closed prewarmed channels filtered out by TcpPool (R1.2)",
+        )
+        .unwrap();
+        let start_forward_retry_total = prometheus::IntCounterVec::new(
+            Opts::new(
+                "rabbithole_start_forward_retry_total",
+                "START_FORWARD write-failure single retry outcomes (ok/failed)",
+            ),
+            &["result"],
+        )
+        .unwrap();
         let _ = registry.register(Box::new(session_failures_total.clone()));
         let _ = registry.register(Box::new(dropped_pong.clone()));
         let _ = registry.register(Box::new(udp_sessions_rejected.clone()));
+        let _ = registry.register(Box::new(tcp_pool_dead_filtered.clone()));
+        let _ = registry.register(Box::new(start_forward_retry_total.clone()));
         Self {
             registry,
             connections,
@@ -817,6 +836,8 @@ impl Metrics {
             session_failures_total,
             dropped_pong,
             udp_sessions_rejected,
+            tcp_pool_dead_filtered,
+            start_forward_retry_total,
             conns_current: std::sync::atomic::AtomicI64::new(0),
             console_bytes_in: std::sync::atomic::AtomicU64::new(0),
             console_bytes_out: std::sync::atomic::AtomicU64::new(0),
@@ -843,6 +864,21 @@ impl Metrics {
     pub fn count_session_failure(&self, reason: &str) {
         self.session_failures_total
             .with_label_values(&[reason])
+            .inc();
+    }
+
+    /// R1.2:记录 `TcpPool` 过滤掉的死流/死载体通道条数。
+    pub fn count_tcp_pool_dead_filtered(&self, n: usize) {
+        if n > 0 {
+            self.tcp_pool_dead_filtered.inc_by(n as u64);
+        }
+    }
+
+    /// R1.2:记录 `START_FORWARD` 写失败后的单次重试结果。
+    pub fn count_start_forward_retry(&self, ok: bool) {
+        let label = if ok { "ok" } else { "failed" };
+        self.start_forward_retry_total
+            .with_label_values(&[label])
             .inc();
     }
 
@@ -1033,27 +1069,50 @@ impl TcpPool {
         dropped
     }
 
-    /// 从当前 `g.ready` 中选择最久未弹出的物理载体对应的最早条目(LRU 载体均衡 + 同载体 FIFO)。
+    /// 从当前 `g.ready` 中过滤过期 epoch 与已死载体/已关闭流(R1.2),再选择最久未弹出的
+    /// 物理载体对应的最早条目(LRU 载体均衡 + 同载体 FIFO)。返回 `(命中的通道, 过滤的死流数)`。
     fn pop_balanced_ready(
         g: &mut TcpPoolInner,
         owner: u64,
         stale: &mut Vec<BoxedIo>,
-    ) -> Option<BoxedIo> {
-        // 先剔除队首过期 epoch 条目(常规路径 0 次循环)
-        while let Some((epoch, _, _, _)) = g.ready.front() {
-            if *epoch == owner {
-                break;
+    ) -> (Option<BoxedIo>, usize) {
+        let mut dead_filtered = 0usize;
+        // 零分配快路径预检:常态下全部条目 epoch 一致且健康,跳过 VecDeque 重建与临时 Vec 分配。
+        let needs_prune = g.ready.iter().any(|(epoch, _, _, s)| {
+            *epoch != owner || crate::control::QuotaIo::is_dead_channel_boxed(s)
+        });
+        if needs_prune {
+            let mut dead_cids: Vec<u64> = Vec::new();
+            let mut keep = VecDeque::with_capacity(g.ready.len());
+            for (epoch, rid, cid, s) in g.ready.drain(..) {
+                if epoch != owner {
+                    stale.push(s);
+                } else if crate::control::QuotaIo::is_dead_channel_boxed(&s) {
+                    dead_filtered += 1;
+                    if cid != 0 && !dead_cids.contains(&cid) {
+                        dead_cids.push(cid);
+                    }
+                    stale.push(s);
+                } else {
+                    keep.push_back((epoch, rid, cid, s));
+                }
             }
-            if let Some((_, _, _, s)) = g.ready.pop_front() {
-                stale.push(s);
+            g.ready = keep;
+            // 清理已无存活条目残留的死载体 LRU 槽位(R1.2 / L7)
+            for cid in dead_cids {
+                if !g.ready.iter().any(|(_, _, c, _)| *c == cid) {
+                    g.recent_carriers.retain(|&c| c != cid);
+                }
             }
         }
         if g.ready.is_empty() {
-            return None;
+            return (None, dead_filtered);
         }
         // 快路径:单条目或未携带载体身份时直接 O(1) FIFO 弹出
         if g.ready.len() == 1 || g.ready.iter().all(|(_, _, cid, _)| *cid == 0) {
-            let (_, _, cid, s) = g.ready.pop_front()?;
+            let Some((_, _, cid, s)) = g.ready.pop_front() else {
+                return (None, dead_filtered);
+            };
             if cid != 0 {
                 if let Some(pos) = g.recent_carriers.iter().position(|&c| c == cid) {
                     g.recent_carriers.remove(pos);
@@ -1063,7 +1122,7 @@ impl TcpPool {
                     g.recent_carriers.pop_front();
                 }
             }
-            return Some(s);
+            return (Some(s), dead_filtered);
         }
         // 多载体均衡:未出现在 recent_carriers 中的载体优先级最高(rank=0),
         // 其余按在 recent_carriers 中的下标越小(越久未用)越优先,平局取 FIFO 最靠前者。
@@ -1089,8 +1148,12 @@ impl TcpPool {
                 }
             }
         }
-        let idx = best_idx?;
-        let (_, _, cid, s) = g.ready.remove(idx)?;
+        let Some(idx) = best_idx else {
+            return (None, dead_filtered);
+        };
+        let Some((_, _, cid, s)) = g.ready.remove(idx) else {
+            return (None, dead_filtered);
+        };
         if cid != 0 {
             if let Some(pos) = g.recent_carriers.iter().position(|&c| c == cid) {
                 g.recent_carriers.remove(pos);
@@ -1100,23 +1163,35 @@ impl TcpPool {
                 g.recent_carriers.pop_front();
             }
         }
-        Some(s)
+        (Some(s), dead_filtered)
     }
 
     /// 锁内完成 epoch 认领并尝试按物理载体均衡弹出一条匹配当前 epoch 的就绪通道;
     /// 若无就绪通道则在同一临界区内原子登记 waiter 并预增 `inflight += 1`,
     /// 彻底消除 ready/waiters 丢唤醒窗口以及 `claim_epoch` 清零 `inflight` 竞态。
+    #[cfg(test)]
     pub fn pop_ready_or_wait(
         &self,
         sess_epoch: u64,
     ) -> Result<BoxedIo, (u64, tokio::sync::oneshot::Receiver<BoxedIo>)> {
+        self.pop_ready_or_wait_counted(sess_epoch).0
+    }
+
+    /// 同 [`Self::pop_ready_or_wait`],额外返回本次弹出时过滤掉的死流条数(供指标计数)。
+    pub fn pop_ready_or_wait_counted(
+        &self,
+        sess_epoch: u64,
+    ) -> (
+        Result<BoxedIo, (u64, tokio::sync::oneshot::Receiver<BoxedIo>)>,
+        usize,
+    ) {
         use std::sync::atomic::Ordering;
         let mut stale = Vec::new();
-        let (claimed_dropped, res) = {
+        let (claimed_dropped, res, dead_filtered) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let claimed_dropped = self.claim_epoch_locked(&mut g, sess_epoch);
             let owner = self.epoch.load(Ordering::Relaxed);
-            let hit = Self::pop_balanced_ready(&mut g, owner, &mut stale);
+            let (hit, dead_filtered) = Self::pop_balanced_ready(&mut g, owner, &mut stale);
             self.ready_len.store(g.ready.len(), Ordering::Release);
             let res = match hit {
                 Some(s) => Ok(s),
@@ -1128,73 +1203,91 @@ impl TcpPool {
                     Err((waiter_id, rx))
                 }
             };
-            (claimed_dropped, res)
+            (claimed_dropped, res, dead_filtered)
         };
         drop(claimed_dropped);
         drop(stale);
-        res
+        (res, dead_filtered)
     }
 
     /// 通道抵达:与 `claim_epoch` 在同一锁内互斥校验 epoch、饱和递减 inflight 并 FIFO
     /// 顺延交付给首个存活 waiter(跳过已超时放弃的死 waiter);若无存活 waiter 则入 `ready`。
     /// 返回 `true` 表示属于当前会话且已处理,`false` 表示旧会话晚到通道已丢弃。
+    #[cfg(test)]
     pub fn deliver_or_push(
         &self,
         epoch: u64,
         request_id: u64,
         carrier_id: u64,
-        mut stream: BoxedIo,
+        stream: BoxedIo,
     ) -> bool {
+        self.deliver_or_push_counted(epoch, request_id, carrier_id, stream)
+            .0
+    }
+
+    /// 同 [`Self::deliver_or_push`],锁内拦截已死/已关闭通道(不交付 waiter、不入 ready,
+    /// 正常减 `inflight` 后锁外释放)并返回 `(accepted, dead_filtered)`。
+    pub fn deliver_or_push_counted(
+        &self,
+        epoch: u64,
+        request_id: u64,
+        carrier_id: u64,
+        mut stream: BoxedIo,
+    ) -> (bool, usize) {
         use std::sync::atomic::Ordering;
-        let (accepted, overflow): (bool, Option<BoxedIo>) = {
+        let (accepted, dead_filtered, overflow): (bool, usize, Option<BoxedIo>) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let owner = self.epoch.load(Ordering::Relaxed);
             if owner != 0 && owner != epoch {
-                (false, Some(stream))
+                (false, 0, Some(stream))
             } else {
                 let _ = self
                     .inflight
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                         Some(v.saturating_sub(1))
                     });
-                let overflow = loop {
-                    match g.waiters.pop_front() {
-                        Some((_, tx)) => match tx.send(stream) {
-                            Ok(()) => {
-                                if carrier_id != 0 {
-                                    if let Some(pos) =
-                                        g.recent_carriers.iter().position(|&c| c == carrier_id)
-                                    {
-                                        g.recent_carriers.remove(pos);
+                if crate::control::QuotaIo::is_dead_channel_boxed(&stream) {
+                    (true, 1, Some(stream))
+                } else {
+                    let overflow = loop {
+                        match g.waiters.pop_front() {
+                            Some((_, tx)) => match tx.send(stream) {
+                                Ok(()) => {
+                                    if carrier_id != 0 {
+                                        if let Some(pos) =
+                                            g.recent_carriers.iter().position(|&c| c == carrier_id)
+                                        {
+                                            g.recent_carriers.remove(pos);
+                                        }
+                                        g.recent_carriers.push_back(carrier_id);
+                                        while g.recent_carriers.len() > 16 {
+                                            g.recent_carriers.pop_front();
+                                        }
                                     }
-                                    g.recent_carriers.push_back(carrier_id);
-                                    while g.recent_carriers.len() > 16 {
-                                        g.recent_carriers.pop_front();
-                                    }
+                                    break None;
                                 }
-                                break None;
-                            }
-                            Err(returned) => {
-                                // 该 waiter 已超时放弃:顺延尝试下一个存活 waiter
-                                stream = returned;
-                            }
-                        },
-                        None => {
-                            if g.ready.len() < self.size {
-                                g.ready.push_back((epoch, request_id, carrier_id, stream));
-                                self.ready_len.store(g.ready.len(), Ordering::Release);
-                                break None;
-                            } else {
-                                break Some(stream);
+                                Err(returned) => {
+                                    // 该 waiter 已超时放弃:顺延尝试下一个存活 waiter
+                                    stream = returned;
+                                }
+                            },
+                            None => {
+                                if g.ready.len() < self.size {
+                                    g.ready.push_back((epoch, request_id, carrier_id, stream));
+                                    self.ready_len.store(g.ready.len(), Ordering::Release);
+                                    break None;
+                                } else {
+                                    break Some(stream);
+                                }
                             }
                         }
-                    }
-                };
-                (true, overflow)
+                    };
+                    (true, 0, overflow)
+                }
             }
         };
         drop(overflow);
-        accepted
+        (accepted, dead_filtered)
     }
 
     /// 移除指定 id 的等待者(超时/签发失败/过期钩子路径,同步免 spawn)。

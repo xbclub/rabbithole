@@ -539,14 +539,12 @@ async fn handle_http_request(
     let mut sender = match borrowed {
         Some(u) => u.sender,
         None => {
-            let Some(channel) = crate::data::get_channel(&state, &rt).await else {
+            let spec_now = rt.spec.read().await.clone();
+            let Some(channel) =
+                acquire_start_forward(&state, &rt, &spec_now, &peer.to_string(), 0).await
+            else {
                 return Ok(service_unavailable());
             };
-            let spec_now = rt.spec.read().await.clone();
-            let mut channel = channel;
-            if !send_start_forward(&mut channel, &rt, &spec_now, &peer.to_string()).await {
-                return Ok(service_unavailable());
-            }
             let (channel, quota_guard) =
                 maybe_compress_channel(channel, spec_now.transport.use_compression).await;
             new_upstream_sender(channel, quota_guard, &state, &rt).await?
@@ -803,13 +801,12 @@ fn service_unavailable() -> hyper::Response<BoxBody> {
 
 // ---------------- START_FORWARD 公共 ----------------
 
-pub async fn send_start_forward(
-    channel: &mut rh_transport::BoxedIo,
-    _rt: &Arc<ProxyRuntime>,
+fn encode_start_forward_payload(
     spec: &rh_protocol::ProxySpec,
     user_src: &str,
-) -> bool {
-    let mut flags = 0u8;
+    extra_flags: u8,
+) -> Option<Vec<u8>> {
+    let mut flags = extra_flags;
     if spec.transport.use_compression {
         flags |= forward_flags::COMPRESSED;
     }
@@ -823,10 +820,19 @@ pub async fn send_start_forward(
         proxy_name: spec.name.clone(),
         xtcp_auth: String::new(),
     };
-    let payload = serde_json::to_vec(&fwd).unwrap();
-    rh_protocol::write_frame(channel, rh_protocol::FrameType::START_FORWARD, &payload)
-        .await
-        .is_ok()
+    serde_json::to_vec(&fwd).ok()
+}
+
+/// R1.2:vhost 四处转发入口统一的通道获取 + `START_FORWARD` 写失败限时单次重试。
+async fn acquire_start_forward(
+    state: &Arc<AppState>,
+    rt: &Arc<ProxyRuntime>,
+    spec: &rh_protocol::ProxySpec,
+    user_src: &str,
+    extra_flags: u8,
+) -> Option<rh_transport::BoxedIo> {
+    let payload = encode_start_forward_payload(spec, user_src, extra_flags)?;
+    crate::data::acquire_assigned_channel(state, rt, None, &payload).await
 }
 
 // ---------------- HTTPS vhost(SNI) ----------------
@@ -1002,12 +1008,10 @@ async fn serve_https(
         return Ok(()); // F2 配额超限
     };
     let spec = rt.spec.read().await.clone();
-    let Some(mut channel) = crate::data::get_channel(&state, &rt).await else {
+    let Some(channel) = acquire_start_forward(&state, &rt, &spec, &peer.to_string(), 0).await
+    else {
         return Ok(());
     };
-    if !send_start_forward(&mut channel, &rt, &spec, &peer.to_string()).await {
-        return Ok(());
-    }
     let (channel, _quota_guard) =
         maybe_compress_channel(channel, spec.transport.use_compression).await;
     let sock = crate::data::CountedUserIo::user(sock, &state, Some(rt.clone()));
@@ -1260,7 +1264,17 @@ async fn serve_tcpmux(
         let Some(_conn_guard) = crate::data::try_open_user_conn(&state, Some(&rt)) else {
             return Ok(()); // F2 配额超限
         };
-        let Some(mut channel) = crate::data::get_channel(&state, &rt).await else {
+        // R1.2:先完成通道获取与 START_FORWARD 指派(含死流限时重试),成功后再向用户
+        // 回复 200 Connection established;失败干净回 503,杜绝发出 200 后才写失败半开。
+        let Some(channel) = acquire_start_forward(
+            &state,
+            &rt,
+            &spec,
+            &peer.to_string(),
+            forward_flags::TCPMUX_PASSTHROUGH,
+        )
+        .await
+        else {
             sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\n\r\n")
                 .await?;
             return Ok(());
@@ -1268,27 +1282,6 @@ async fn serve_tcpmux(
         // 透传模式:CONNECT 200 后整条流直通客户端,由客户端处理多路复用
         sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
             .await?;
-        let mut flags = 0u8;
-        if spec.transport.use_compression {
-            flags |= forward_flags::COMPRESSED;
-        }
-        flags |= forward_flags::TCPMUX_PASSTHROUGH;
-        let fwd = rh_protocol::message::StartForward {
-            proxy_id: spec.id,
-            user_src: peer.to_string(),
-            target_host: spec.target_host.clone(),
-            target_port: spec.target_port,
-            flags,
-            proxy_proto: conv_pp(spec.transport.proxy_proto),
-            proxy_name: spec.name.clone(),
-            xtcp_auth: String::new(),
-        };
-        rh_protocol::write_frame(
-            &mut channel,
-            rh_protocol::FrameType::START_FORWARD,
-            &serde_json::to_vec(&fwd)?,
-        )
-        .await?;
         let (mut channel, _quota_guard) =
             maybe_compress_channel(channel, spec.transport.use_compression).await;
         // CONNECT 后已读入的用户数据(如 yamux 首帧)前转进通道
@@ -1320,15 +1313,12 @@ async fn serve_tcpmux(
             let Some(_conn_guard) = crate::data::try_open_user_conn(&st2, Some(&rt2)) else {
                 return; // F2 配额超限
             };
-            // 每个流:新通道 + 指派
-            if let Some(mut ch) = crate::data::get_channel(&st2, &rt2).await {
-                let spec = rt2.spec.read().await.clone();
+            // 每个流:新通道 + 指派(含死流限时重试)
+            let spec = rt2.spec.read().await.clone();
+            if let Some(ch) = acquire_start_forward(&st2, &rt2, &spec, &peer2.to_string(), 0).await
+            {
                 let (ch, _quota_guard) =
-                    if send_start_forward(&mut ch, &rt2, &spec, &peer2.to_string()).await {
-                        maybe_compress_channel(ch, spec.transport.use_compression).await
-                    } else {
-                        return;
-                    };
+                    maybe_compress_channel(ch, spec.transport.use_compression).await;
                 let stream = crate::data::CountedUserIo::user(stream, &st2, Some(rt2.clone()));
                 // S3a:tcpmux 标准模式每流接线(复用上方已读出的 spec)。
                 crate::data::relay_user_channel_with_spec(&st2, &rt2, spec, stream, ch).await;
@@ -2431,5 +2421,65 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    /// R1.2:TCPMux passthrough 模式必须先完成通道获取与 `START_FORWARD` 指派(含死流重试),
+    /// 失败时干净返回 `503 Service Unavailable`,绝不先向用户发 `200 Connection established`。
+    #[tokio::test]
+    async fn r1_2_tcpmux_passthrough_returns_503_before_200_when_channel_dead() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let state = call_site_state("splice").await;
+        state
+            .pool_wait_timeout_ms
+            .store(100, std::sync::atomic::Ordering::Relaxed);
+        let (qtx, _qrx) = tokio::sync::mpsc::channel(8);
+        let sess = crate::session::Session::new(
+            "cid-tm".into(),
+            "sid-tm".into(),
+            1,
+            tokio_util::sync::CancellationToken::new(),
+            qtx,
+        );
+        state.sessions.register(sess);
+
+        let spec = tcpmux_spec(5101, "tm-pass.example.com");
+        let rt = Arc::new(ProxyRuntime::new(spec.id, "cid-tm".into(), spec));
+        let pool = Arc::new(crate::state::TcpPool::new(1));
+        // 塞入 1 条已关闭的死通道(无健康通道可补)
+        let (dead_ch, dead_peer) = tokio::io::duplex(64);
+        drop(dead_peer);
+        let _ = pool.reserve_refill(1);
+        assert!(pool.deliver_or_push(1, 1, 1, Box::new(dead_ch)));
+        let _ = rt.pool.set(pool);
+        state.proxies.runtimes.insert(rt.id, rt);
+        state.proxies.rebuild_vhost_routes().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let srv_task = tokio::spawn(async move {
+            let (sock, peer) = listener.accept().await.unwrap();
+            let _ = serve_tcpmux(srv_state, sock, peer, true).await;
+        });
+
+        let mut user = tokio::net::TcpStream::connect(addr).await.unwrap();
+        user.write_all(
+            b"CONNECT tm-pass.example.com:80 HTTP/1.1\r\nHost: tm-pass.example.com\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        let _ = user.read_to_end(&mut resp).await;
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.contains("503 Service Unavailable"),
+            "通道死且重试失败必须回 503,实际: {text:?}"
+        );
+        assert!(
+            !text.contains("200 Connection established"),
+            "START_FORWARD 成功前绝不得向用户发送 200,实际: {text:?}"
+        );
+        let _ = srv_task.await;
     }
 }

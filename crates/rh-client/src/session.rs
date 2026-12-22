@@ -502,14 +502,104 @@ impl ClientSession {
 /// (round-77),最后协议基线。服务端上限在报到后收敛,K 恒在 [1,8]。
 ///
 /// round-77:自动路径改为按**实测 RTT** 决定 K(而不是恒 1)。依据是
+/// R3.1 多载体池结构化定容计划（区分 LAN 静态双载体与 WAN 弹性自愈起步 `K_init=2`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PoolSizingPlan {
+    pub initial_k: usize,
+    pub min_k: usize,
+    pub max_k: usize,
+    pub hardware_cap: usize,
+    pub is_wan: bool,
+    pub elastic: bool,
+}
+
+impl PoolSizingPlan {
+    /// 服务端收敛后的运行期控制隔离判定（R3.1）：
+    /// - WAN 从 `final_k >= 2`（1 控制 + 1 数据）起立即隔离控制载体；
+    /// - LAN `final_k == 2` 与显式 `mux_pool_size = 2` 不隔离，保 10GbE 聚合吞吐零回退；
+    /// - 显式 `final_k >= 3` 继续隔离。
+    #[inline]
+    pub(crate) fn control_isolated(&self, final_k: usize) -> bool {
+        final_k >= 3 || (self.is_wan && final_k >= 2)
+    }
+
+    /// 结合服务端下发的 `server_cap` 计算运行期有效弹性边界。
+    #[inline]
+    pub(crate) fn effective_bounds(&self, server_cap: usize) -> (usize, usize, bool) {
+        let cap = server_cap.max(1);
+        let eff_min = self.min_k.min(cap).max(1);
+        let eff_max = self.max_k.min(cap).max(eff_min);
+        let eff_elastic = self.elastic && eff_max > eff_min;
+        (eff_min, eff_max, eff_elastic)
+    }
+}
+
+/// 仅在 debug 构建下生效的 E2E 快速轮换时间旋钮（`RH_TEST_CARRIER_TIMING=fast`），
+/// 供 `tests/e2e-carrier-rotation.sh` 拉起真实 `rh-server + rh-client` 双二进制在数秒内
+/// 验证 Make-Before-Break 轮换、空闲流 FIN 冲刷与服务端 `TcpPool` 死流过滤闭环。
+/// Release 构建中完全不编译，零运行期开销与零行为表面。
+#[cfg(debug_assertions)]
+fn debug_fast_carrier_timing_enabled() -> bool {
+    std::env::var("RH_TEST_CARRIER_TIMING")
+        .map(|v| v == "fast")
+        .unwrap_or(false)
+}
+
+#[cfg(not(debug_assertions))]
+#[inline]
+fn debug_fast_carrier_timing_enabled() -> bool {
+    false
+}
+
+/// 由 `ClientConfig` + 收敛后 `PoolSizingPlan` 构造传输层 `RuntimePoolConfig`（R3.1 / R3.3）。
+/// 抽为纯函数以便单元测试直接锁定配置与环境变量到运行期策略的端到端贯通（杜绝假开关）。
+pub(crate) fn build_runtime_pool_config(
+    cfg: &ClientConfig,
+    proxy_url_enabled: bool,
+    plan: &PoolSizingPlan,
+    final_k: usize,
+    server_cap: usize,
+) -> rh_transport::RuntimePoolConfig {
+    let (eff_min, eff_max, eff_elastic) = plan.effective_bounds(server_cap);
+    let cp = &cfg.carrier_pool;
+    let mut rcfg = rh_transport::RuntimePoolConfig::new(final_k, server_cap);
+    rcfg.is_wan = plan.is_wan;
+    rcfg.health_probe = cp.health_probe && !proxy_url_enabled;
+    rcfg.rotate_enabled = plan.is_wan && cp.rotate_enabled;
+    rcfg.elastic = eff_elastic;
+    rcfg.min_k = eff_min;
+    rcfg.max_k = eff_max;
+    rcfg.rotate_min_lifetime = Duration::from_secs(cp.rotate_min_secs);
+    rcfg.rotate_max_lifetime = Duration::from_secs(cp.rotate_max_secs);
+    rcfg.rotate_min_streams = cp.rotate_min_streams;
+    rcfg.rotate_max_streams = cp.rotate_max_streams;
+    #[cfg(debug_assertions)]
+    if debug_fast_carrier_timing_enabled() && plan.is_wan {
+        rcfg.timing = rh_transport::PoolTimingConfig {
+            watch_tick: Duration::from_millis(50),
+            rotate_cooldown: Duration::from_millis(100),
+            emergency_cooldown: Duration::from_millis(100),
+            dial_fail_backoff: Duration::from_millis(100),
+            drain_settle_grace: Duration::from_millis(60),
+            idle_fin_flush_grace: Duration::from_millis(40),
+            ..rh_transport::PoolTimingConfig::default()
+        };
+        if cp.rotate_min_secs > 0 || cp.rotate_max_secs > 0 {
+            rcfg.rotate_min_lifetime = Duration::from_millis(200);
+            rcfg.rotate_max_lifetime = Duration::from_millis(200);
+        }
+    }
+    rcfg
+}
+
 /// 低延迟下 K=1 快 8%、而 20ms 下 K=4 快 16%(§82),阈值见
 /// [`rh_transport::carriers_for_rtt`]。
-async fn initial_k_for(
+async fn sizing_plan_for(
     cfg: &ClientConfig,
     protocol: rh_transport::Protocol,
     server_addr: std::net::SocketAddr,
-) -> (usize, usize) {
-    initial_k_for_with_caps(
+) -> PoolSizingPlan {
+    sizing_plan_for_with_caps(
         cfg,
         protocol,
         crate::config::detect_hardware_cap(),
@@ -519,14 +609,7 @@ async fn initial_k_for(
     .await
 }
 
-/// [`initial_k_for`] 的异步实现(需要一次 RTT 探测)。
-///
-/// RTT 探测只看 `server_addr` 与 `proxy_url`(与协议无关);探针失败时
-/// 退回协议基线,**不阻断连接**。
-///
-/// `server_addr` 由调用方传入(域名已解析):修前此处自己
-/// `cfg.server_addr.parse::<SocketAddr>()`,域名走 `Err` 分支**静默**退回
-/// 协议基线,RTT 探测被跳过、载体数无声退化且无任何日志(issue #2)。
+/// [`sizing_plan_for`] 的异步测试包装（保留 `initial_k_for_async` 供既有测试无缝调用）。
 #[cfg(test)]
 pub(crate) async fn initial_k_for_async(
     cfg: &ClientConfig,
@@ -534,23 +617,121 @@ pub(crate) async fn initial_k_for_async(
     hardware_cap: usize,
     server_addr: std::net::SocketAddr,
 ) -> (usize, usize) {
-    initial_k_for_with_caps(
+    let p = sizing_plan_for_with_caps(
         cfg,
         protocol,
         hardware_cap,
         crate::config::detect_wan_cap(),
         server_addr,
     )
-    .await
+    .await;
+    (p.initial_k, p.hardware_cap)
 }
 
-/// LAN/WAN 上限分离的异步定容实现:
-/// - QUIC/KCP 与非 multiplex:直接返回 1(跳过 RTT 探针);
-/// - 显式 `mux_pool_size = Some(n)`:直接尊重用户配置(钳制 [1,8],不再被
-///   本地 `hardware_cap` 钳死,仍受服务端 `max_carriers` 最终收敛);
-/// - 自动路径(`None`):探测 RTT,低延迟(<15ms)受 `lan_cap`(RSS/CPU)约束,
-///   广域网(>=15ms, `rtt_k >= 4`)改按 `wan_cap.max(lan_cap)` 收敛,避免 1~2 核
-///   或单队列云 VPS 被锁死成单条 TCP 引发全局队头阻塞。
+/// LAN/WAN 上限分离与弹性起步的异步定容实现（R3.1）：
+/// - QUIC/KCP 与非 multiplex：恒 `1/1/1`, `is_wan=false, elastic=false`（跳过 RTT 探针）；
+/// - 显式 `mux_pool_size = Some(n)`：固定 `K = n.clamp(1, 8)`, `is_wan=false, elastic=false`（跳过 RTT 探针）；
+/// - 自动路径（`None`）：探测 RTT，LAN（`rtt_k < 4`）保持静态 `K`；WAN（`rtt_k >= 4`）在
+///   `carrier_pool.elastic == true` 时以 `min_k`（默认 `2`，1 控制 + 1 数据）起步并弹性扩至 `max_k`（默认 `min(4, effective_cap)`）。
+pub(crate) async fn sizing_plan_for_with_caps(
+    cfg: &ClientConfig,
+    protocol: rh_transport::Protocol,
+    lan_cap: usize,
+    wan_cap: usize,
+    server_addr: std::net::SocketAddr,
+) -> PoolSizingPlan {
+    // 协议 gate **必须**在探测之前:quic/kcp 与非 multiplex 恒单载体,
+    // 探测结果会被调用方直接丢弃。
+    if !protocol.is_tcp_based() || !cfg.multiplex {
+        return PoolSizingPlan {
+            initial_k: 1,
+            min_k: 1,
+            max_k: 1,
+            hardware_cap: lan_cap,
+            is_wan: false,
+            elastic: false,
+        };
+    }
+    // 显式配置最高优先:不探测 RTT,也不再被本地硬件上限钳死(只受 [1,8]
+    // 与服务端 max_carriers 约束),同时关闭弹性扩缩与 WAN 定时轮换。
+    if let Some(n) = cfg.mux_pool_size {
+        let k = n.clamp(1, 8);
+        return PoolSizingPlan {
+            initial_k: k,
+            min_k: k,
+            max_k: k,
+            hardware_cap: lan_cap,
+            is_wan: false,
+            elastic: false,
+        };
+    }
+    let proto_baseline = rh_transport::default_carriers(protocol);
+    let rtt_k = if debug_fast_carrier_timing_enabled() {
+        4
+    } else {
+        rh_transport::auto_carriers(
+            server_addr,
+            std::time::Duration::from_secs(2),
+            cfg.proxy_url.clone(),
+        )
+        .await
+    };
+    resolve_auto_plan(rtt_k, proto_baseline, lan_cap, wan_cap, &cfg.carrier_pool)
+}
+
+/// 自动路径纯计算（R3.1）：区分 LAN（`<15ms`）静态双载体与 WAN（`>=15ms`）弹性起步。
+pub(crate) fn resolve_auto_plan(
+    rtt_k: usize,
+    proto_baseline: usize,
+    lan_cap: usize,
+    wan_cap: usize,
+    cp: &crate::config::CarrierPoolConfig,
+) -> PoolSizingPlan {
+    let is_wan = rtt_k >= 4;
+    if !is_wan {
+        let k = rtt_k.max(proto_baseline).min(lan_cap).clamp(1, 8);
+        return PoolSizingPlan {
+            initial_k: k,
+            min_k: k,
+            max_k: k,
+            hardware_cap: lan_cap,
+            is_wan: false,
+            elastic: false,
+        };
+    }
+    let effective_cap = wan_cap.max(lan_cap);
+    let auto_max = 4usize.min(effective_cap).clamp(1, 8);
+    if cp.elastic {
+        let min_k = cp
+            .min_carriers
+            .unwrap_or_else(|| 2usize.min(effective_cap))
+            .clamp(1, 8);
+        let max_k = cp
+            .max_carriers
+            .unwrap_or_else(|| auto_max.max(min_k))
+            .max(min_k)
+            .clamp(min_k, 8);
+        PoolSizingPlan {
+            initial_k: min_k,
+            min_k,
+            max_k,
+            hardware_cap: effective_cap,
+            is_wan: true,
+            elastic: max_k > min_k,
+        }
+    } else {
+        PoolSizingPlan {
+            initial_k: auto_max,
+            min_k: auto_max,
+            max_k: auto_max,
+            hardware_cap: effective_cap,
+            is_wan: true,
+            elastic: false,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn initial_k_for_with_caps(
     cfg: &ClientConfig,
     protocol: rh_transport::Protocol,
@@ -558,46 +739,8 @@ pub(crate) async fn initial_k_for_with_caps(
     wan_cap: usize,
     server_addr: std::net::SocketAddr,
 ) -> (usize, usize) {
-    // 协议 gate **必须**在探测之前:quic/kcp 与非 multiplex 恒单载体,
-    // 探测结果会被调用方直接丢弃。
-    if !protocol.is_tcp_based() || !cfg.multiplex {
-        return (1, lan_cap);
-    }
-    // 显式配置最高优先:不探测 RTT,也不再被本地硬件上限钳死(只受 [1,8]
-    // 与服务端 max_carriers 约束),避免 1~2 核云 VPS 无法手动调优。
-    if let Some(n) = cfg.mux_pool_size {
-        return (n.clamp(1, 8), lan_cap);
-    }
-    let proto_baseline = rh_transport::default_carriers(protocol);
-    // 探针走与真实拨号相同的路径(含 proxy_url);
-    // 结果按 (addr, proxy_url) 进程内缓存,重连复用。
-    let rtt_k = rh_transport::auto_carriers(
-        server_addr,
-        std::time::Duration::from_secs(2),
-        cfg.proxy_url.clone(),
-    )
-    .await;
-    // RTT >= 15ms 时 carriers_for_rtt 返回 4(广域网高 BDP 档):
-    // 此时多载体的核心价值是独立拥塞窗口与抗丢包队头阻塞,与网卡 RX 队列
-    // 无关,改走 wan_cap(1 核=2, 2 核及以上=4),避免 2 核云 VPS 被压回 K=1。
-    resolve_auto_k(rtt_k, proto_baseline, lan_cap, wan_cap)
-}
-
-/// 自动路径纯计算:根据 RTT 档位区分 LAN(<15ms)与 WAN(>=15ms)有效上限。
-pub(crate) fn resolve_auto_k(
-    rtt_k: usize,
-    proto_baseline: usize,
-    lan_cap: usize,
-    wan_cap: usize,
-) -> (usize, usize) {
-    let is_wan = rtt_k >= 4;
-    let effective_cap = if is_wan {
-        wan_cap.max(lan_cap)
-    } else {
-        lan_cap
-    };
-    let desired = rtt_k.max(proto_baseline);
-    (desired.min(effective_cap).clamp(1, 8), effective_cap)
+    let p = sizing_plan_for_with_caps(cfg, protocol, lan_cap, wan_cap, server_addr).await;
+    (p.initial_k, p.hardware_cap)
 }
 
 /// 纯函数(可单测):硬件上限由调用方注入,测试不依赖跑测机器的核数与
@@ -907,6 +1050,122 @@ fn verify_all_carrier_certs(expected: &[u8], seen_all: &[Vec<u8>]) -> anyhow::Re
     Ok(())
 }
 
+/// 运行期统一认证载体拨号器(R1.4):用于重拨补位、平滑轮换与弹性扩容。
+/// 每次拨号使用独立局部 `OnceLock` 做 `secret_verified` 叶子证书一致性校验(不复用
+/// 初始握手的 `peer_cert_all`,零内存增长),并通过底层 `YamuxMultiplexer::open_stream`
+/// 发送 `HELLO { session_id, attach_auth }` 拿到 `CARRIER_ATTACH_ACK(ok: true)` 后
+/// 才返回入池;任一步失败或被拒立即 `mux.shutdown()` 释放 driver 与 fd。
+struct SessionCarrierDialer {
+    base_tcfg: rh_transport::ClientTransportConfig,
+    shards: usize,
+    attach_payload: Arc<Vec<u8>>,
+    announced_cert: Option<Arc<[u8]>>,
+}
+
+impl SessionCarrierDialer {
+    async fn dial_and_attach(&self) -> std::io::Result<rh_transport::YamuxMultiplexer> {
+        let mut tcfg = self.base_tcfg.clone();
+        tcfg.peer_cert_sink = None;
+        tcfg.peer_cert_sink_all = None;
+        let cert_sink = self.announced_cert.as_ref().map(|_| {
+            let sink = Arc::new(std::sync::OnceLock::new());
+            tcfg.peer_cert_sink = Some(sink.clone());
+            sink
+        });
+
+        let mux = rh_transport::dial_client_mux(&tcfg, self.shards)
+            .await
+            .map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    rh_transport::CarrierDialError::Transient(format!("carrier dial: {e}")),
+                )
+            })?;
+        if let (Some(expected), Some(sink)) = (&self.announced_cert, &cert_sink) {
+            let matched = sink
+                .get()
+                .is_some_and(|got| got.as_slice() == expected.as_ref());
+            if !matched {
+                tracing::warn!(
+                    "carrier pool redial rejected: peer TLS certificate does not match session server certificate"
+                );
+                mux.shutdown();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    rh_transport::CarrierDialError::CertMismatch,
+                ));
+            }
+        }
+
+        let mut s = match mux.open_stream().await {
+            Ok(s) => s,
+            Err(e) => {
+                mux.shutdown();
+                return Err(std::io::Error::other(
+                    rh_transport::CarrierDialError::Transient(format!(
+                        "carrier attach open stream: {e}"
+                    )),
+                ));
+            }
+        };
+        if let Err(e) = frame::write_frame(&mut s, FrameType::HELLO, &self.attach_payload).await {
+            let _ = s.shutdown().await;
+            mux.shutdown();
+            return Err(std::io::Error::other(
+                rh_transport::CarrierDialError::Transient(format!(
+                    "carrier attach hello write: {e}"
+                )),
+            ));
+        }
+        let mut abuf = bytes::BytesMut::with_capacity(512);
+        let ack =
+            tokio::time::timeout(Duration::from_secs(2), frame::read_frame(&mut s, &mut abuf))
+                .await;
+        let _ = s.shutdown().await;
+        match ack {
+            Ok(Ok((FrameType::CARRIER_ATTACH_ACK, p))) => match parse_attach_ack_payload(&p) {
+                AckPayload::Ok(_cap) => Ok(mux),
+                AckPayload::Rejected(code) => {
+                    warn!(error_code = ?code, "runtime carrier attach rejected");
+                    mux.shutdown();
+                    let dial_err = if code.as_deref() == Some("POOL_FULL") {
+                        rh_transport::CarrierDialError::PoolFull
+                    } else {
+                        rh_transport::CarrierDialError::Rejected(code)
+                    };
+                    Err(std::io::Error::other(dial_err))
+                }
+                AckPayload::Bad(e) => {
+                    warn!(error = %e, "runtime carrier attach bad ack");
+                    mux.shutdown();
+                    Err(std::io::Error::other(
+                        rh_transport::CarrierDialError::Transient(format!(
+                            "carrier attach bad ack: {e}"
+                        )),
+                    ))
+                }
+            },
+            other => {
+                warn!(?other, "runtime carrier attach ack missing/timeout");
+                mux.shutdown();
+                Err(std::io::Error::other(
+                    rh_transport::CarrierDialError::Transient(
+                        "carrier attach ack missing/timeout".into(),
+                    ),
+                ))
+            }
+        }
+    }
+
+    fn into_pool_redial(self) -> rh_transport::PoolRedial {
+        let this = Arc::new(self);
+        Arc::new(move || {
+            let dialer = this.clone();
+            Box::pin(async move { dialer.dial_and_attach().await })
+        })
+    }
+}
+
 /// 建立:连接 → 控制流 → HELLO/挑战/应答 → 运行会话循环。
 /// Err 返回触发外层重连。
 pub async fn connect_and_run(
@@ -953,6 +1212,29 @@ fn reject_version() -> anyhow::Error {
     anyhow::Error::new(SessionError::Fatal(FatalKind::VersionMismatch))
 }
 
+/// 仅测试编译的运行期池参数覆盖钩子（R3.4 环回缩放时间集成测试专用，生产构建不存在）。
+#[cfg(test)]
+type TestPoolOverrideFn = Box<
+    dyn FnOnce(&mut rh_transport::RuntimePoolConfig, &Arc<rh_transport::Multiplexer>)
+        + Send
+        + 'static,
+>;
+#[cfg(test)]
+static TEST_RUNTIME_POOL_OVERRIDE: std::sync::Mutex<Option<TestPoolOverrideFn>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+static TEST_RUNTIME_POOL_OVERRIDE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+fn set_test_runtime_pool_override(f: TestPoolOverrideFn) {
+    *TEST_RUNTIME_POOL_OVERRIDE.lock().unwrap() = Some(f);
+}
+
+#[cfg(test)]
+fn take_test_runtime_pool_override() -> Option<TestPoolOverrideFn> {
+    TEST_RUNTIME_POOL_OVERRIDE.lock().unwrap().take()
+}
+
 async fn connect_and_run_inner(
     cfg: Arc<ClientConfig>,
     shutdown: CancellationToken,
@@ -979,14 +1261,32 @@ async fn connect_and_run_inner(
         tcfg.peer_cert_sink = Some(peer_cert.clone());
         tcfg.peer_cert_sink_all = Some(peer_cert_all.clone());
     }
-    // 三段式定容(round-10):显式值/协议基线先过硬件上限,报到后再按
-    // 服务端应答收敛。QUIC/KCP 与非 multiplex 不建池(恒单载体)。
-    let (sized_k, hardware_cap) = initial_k_for(&cfg, tcfg.protocol, tcfg.server_addr).await;
+    // 三段式定容(round-10 / R3.1):显式值/协议基线/LAN-WAN 弹性起步先过本地上限,
+    // 报到后再按服务端应答收敛。QUIC/KCP 与非 multiplex 不建池(恒单载体)。
+    let plan = sizing_plan_for(&cfg, tcfg.protocol, tcfg.server_addr).await;
+    let hardware_cap = plan.hardware_cap;
     let initial_k = if tcfg.protocol.is_tcp_based() && tcfg.multiplex {
-        sized_k
+        plan.initial_k
     } else {
         1
     };
+    if tcfg.protocol.is_tcp_based()
+        && tcfg.multiplex
+        && !plan.is_wan
+        && cfg.mux_pool_size.is_none()
+        && cfg.carrier_pool.elastic
+        && (cfg.carrier_pool.min_carriers.is_some() || cfg.carrier_pool.max_carriers.is_some())
+    {
+        static NON_WAN_BOUNDS_WARNED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !NON_WAN_BOUNDS_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            warn!(
+                min_carriers = ?cfg.carrier_pool.min_carriers,
+                max_carriers = ?cfg.carrier_pool.max_carriers,
+                "non-WAN mode (LAN RTT < 15ms or RTT probe fallback): elastic carrier_pool min_carriers/max_carriers are not enabled"
+            );
+        }
+    }
     // 多载体拨池(round-9 §3.2):carriers>1 时拨 K 条物理连接轮转分派;
     // K=1 走原 connect(红线:K=1 路径零回退,不建池、shard 仍为 4)。
     let mux = if initial_k > 1 {
@@ -1119,7 +1419,21 @@ async fn connect_and_run_inner(
     if cert_binding_required(tcfg.protocol, tcfg.tls.secret_verified) {
         announced_cert = Some(verify_server_cert(&mut control, &mut buf, &cfg, &peer_cert).await?);
     }
+    // R1.4:全量载体证书绑定校验前移至并发发送 `HELLO{attach_auth}` 之前。
+    // `connect_pool` 返回时全部初始载体的 TLS 握手与 `peer_cert_all` 均已完成;
+    // 先验真证书再发 `attach_auth`,杜绝 MITM 截断附加载体提前窃取会话凭据。
+    if let Some(expected) = announced_cert.as_ref() {
+        let seen_all = peer_cert_all.lock().map(|v| v.clone()).unwrap_or_default();
+        verify_all_carrier_certs(expected, &seen_all)?;
+    }
     info!(server = %cfg.server_addr, session = %session_id, "connected");
+    if tcfg.proxy_url.is_some() {
+        static PROXY_PROBE_WARNED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !PROXY_PROBE_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            warn!("proxy_url enabled: TCP_INFO health probe disabled (socket terminates at proxy)");
+        }
+    }
 
     // 附加载体报到(round-9 §3.5 / round-10 §2.3.4):池化多载体时,其余
     // K-1 条物理连接需向服务端声明归属(各自首流写 HELLO{session_id},
@@ -1144,6 +1458,10 @@ async fn connect_and_run_inner(
     // 压缩、重拨补位)下仍稳定,收敛阶段据此精确摘除。open_stream_tagged
     // 本身失败时无法得知落点,不记 id(该载体可能仍健康)。
     let failed_ids: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let mut attach_payload: Option<Arc<Vec<u8>>> = None;
+    // `initial_k == 1` 时 `connect_stream_pool` 回落单载体 `MultiplexerInner::Yamux`(无池、无 health_watch),
+    // 故仅多载体池路径需要收敛与 `activate_runtime_pool`;若多载体收敛至 `final_k == 1`,仍走下方
+    // `activate_runtime_pool(..., dialer=None, final_k=1)` 锁定控制宿主并维持无重拨。
     if initial_k > 1 {
         // B9:报到流必须证明持有 secret —— 仅凭明文 session_id 即可聚合
         // 会把"id 泄漏"升级为"会话池被混入"。
@@ -1159,6 +1477,7 @@ async fn connect_and_run_inner(
             attach_auth: Some(attach_auth),
         };
         let payload = std::sync::Arc::new(serde_json::to_vec(&attach)?);
+        attach_payload = Some(payload.clone());
         // ★并发报到。
         //
         // 修前逐条 `open_stream_tagged` → 写 HELLO → 等 ACK(最多 2s),
@@ -1273,33 +1592,16 @@ async fn connect_and_run_inner(
     // 载体 Worker 已 spawn,重建会拆掉控制流所在的载体 0,代价远超收益
     // (README 定容段)。
     // round-47:此处**不再**自行计算 shard 数。日志值改为从 `mux` 读实际
-    // spawn 的数量(`mux.shard_workers()`)，见下方 info!。修前这里另起
-    // 一处 `shard_workers_for_k(initial_k)`——与实际侧
-    // (`tcp.rs` 的 `shard_workers_for_k(carriers)`)是两次独立计算，
-    // 只因当前输入恰好相同才碰巧一致；一旦 `connect_pool` 的入参漂移
-    // (例如改用收敛后的 final_k)，日志就会与实际不符。
-    // ★每条载体都必须做过证书绑定校验。
-    //
-    // 修前只在控制载体上调用一次 `verify_server_cert`
-    // 656 行),而 `connect_pool` 会为 K 条载体各做一次独立 TLS 握手
-    // (默认 K=2)。`peer_cert_sink` 是 `OnceLock`,只保留首次写入,附加载体的
-    // 证书无人比对 —— 中间人可**只截断附加载体**的 TLS,读走落到该载体上的
-    // 数据明文(控制流仍然正常,不会察觉)。
-    //
-    // 这里在报到结束后整体校验:每条成功拨号的载体证书都必须与下发证书一致。
-    // 不一致即整会话失败(触发重连),绝不"只丢弃那条载体"继续跑 ——
-    // 那等于把被截断的载体当作可用。
-    if let Some(expected) = announced_cert.as_ref() {
-        let seen_all = peer_cert_all.lock().map(|v| v.clone()).unwrap_or_default();
-        verify_all_carrier_certs(expected, &seen_all)?;
-    }
+    // spawn 的数量(`mux.shard_workers()`)，见下方 info!。
+    let shard_workers = mux.shard_workers().await.unwrap_or(0);
 
+    let (effective_min_k, effective_max_k, effective_elastic) = plan.effective_bounds(server_cap);
+    // `initial_k == 1` 时 `connect_stream_pool` 回落单载体 `MultiplexerInner::Yamux`(无池、无 health_watch),
+    // 故仅多载体池路径需要收敛与 `activate_runtime_pool`;若多载体收敛至 `final_k == 1`,仍走下方
+    // `activate_runtime_pool(..., dialer=None, final_k=1)` 锁定控制宿主并维持无重拨。
     if initial_k > 1 {
         // 先收缩分派集合,再摘除多余成员。待摘除集合 = 失败身份 ∪ 超出
-        // 保留额的成功载体,见 [`plan_detach_set`]。`set_active_prefix` 同时
-        // 把 final_k 登记为重拨补位目标:收敛前已 spawn 的在途重拨即使
-        // 晚于本循环落地(拨号受默认 10s connect_timeout 约束),也会在
-        // 入表前被 [`redial_loop`] 丢弃。
+        // 保留额的成功载体,见 [`plan_detach_set`]。
         mux.set_active_prefix(final_k).await;
         // 初次收敛与终态收敛同口径按**存活**成员计保留额(round-10.2 复核
         // 修复):dead-but-unreaped 成员若占掉 keep_others 名额,其后的健康
@@ -1316,18 +1618,42 @@ async fn connect_and_run_inner(
             detached,
             "pool carriers converged"
         );
+        // R1.4 / R3.1 / R3.3:激活运行期多载体池——无条件锁定 `control_host_id` 并禁用其重拨;
+        // 仅当 `final_k >= 2` 时安装池级认证拨号器 `SessionCarrierDialer`(递增
+        // `redial_epoch`)、放开 `active_prefix = usize::MAX`,并注入完整的健康/轮换/弹性策略。
+        let dialer = if final_k >= 2 {
+            let mut base_tcfg = tcfg.clone();
+            base_tcfg.peer_cert_sink = None;
+            base_tcfg.peer_cert_sink_all = None;
+            let shards = shard_workers.max(1);
+            attach_payload.map(|payload| {
+                SessionCarrierDialer {
+                    base_tcfg,
+                    shards,
+                    attach_payload: payload,
+                    announced_cert: announced_cert.clone().map(Arc::from),
+                }
+                .into_pool_redial()
+            })
+        } else {
+            None
+        };
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut runtime_cfg =
+            build_runtime_pool_config(&cfg, tcfg.proxy_url.is_some(), &plan, final_k, server_cap);
+        #[cfg(test)]
+        if let Some(ov) = take_test_runtime_pool_override() {
+            ov(&mut runtime_cfg, &mux);
+        }
+        mux.activate_runtime_pool(control_member_id, dialer, runtime_cfg)
+            .await;
     }
-    // 广域网/大池(final_k >= 3):将控制流所在载体与数据流隔离,避免数据面
-    // 丢包/RTO 冻结堵塞心跳、USER_CONNECT 与 CreateDataChannel;LAN 双载体
-    // (final_k == 2)不隔离,保持 10GbE 双载体聚合吞吐零回退。
-    let control_isolated = final_k >= 3;
+    // 广域网从 `final_k >= 2`(1 控制 + 1 数据)起立即隔离控制载体;LAN 双载体(`final_k == 2`)
+    // 与显式 `mux_pool_size = 2` 不隔离,保 10GbE 双载体聚合吞吐零回退(R3.1)。
+    let control_isolated = plan.control_isolated(final_k);
     if control_isolated {
         mux.isolate_control_carrier(control_member_id);
     }
-    // round-47:shard_workers 取自 mux 的**实际 spawn 值**(唯一来源),
-    // 不再用本地公式重算。非 yamux 变体(裸模式/QUIC)没有分片 Worker,
-    // 记为 0 以免日志缺字段。
-    let shard_workers = mux.shard_workers().await.unwrap_or(0);
     info!(
         protocol = %tcfg.protocol,
         protocol_baseline = rh_transport::default_carriers(tcfg.protocol),
@@ -1338,6 +1664,10 @@ async fn connect_and_run_inner(
         shard_workers,
         pooled = initial_k > 1,
         control_isolated,
+        is_wan = plan.is_wan,
+        min_k = effective_min_k,
+        max_k = effective_max_k,
+        elastic = effective_elastic,
         "pool sizing"
     );
 
@@ -1433,8 +1763,21 @@ async fn run_loop(
     // 3× 心跳周期无任何服务端帧即主动断开触发重连(与服务端 90s 看门狗对称)
     let mut last_rx = std::time::Instant::now();
     let watchdog = Duration::from_secs(sess.heartbeat_s as u64 * 3);
+    // R2.1:电平触发的控制宿主黑洞快重连令牌(连续 3s penalty==3 立即跳出主循环,避免干等 90s 看门狗)。
+    let ctrl_blackhole = sess.mux.control_blackhole_token();
     loop {
         tokio::select! {
+            _ = async {
+                match &ctrl_blackhole {
+                    Some(tok) => tok.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                // 真实 TCP 黑洞下控制流 yamux cmd 队列可能已满,切勿无超时 await `control.shutdown()`;
+                // 直接跳出循环由外层 `mux.shutdown_all()` 立即中止底层 driver 并触发重连。
+                warn!("control carrier blackhole detected, fast reconnecting");
+                break;
+            }
             r = frame::read_frame(&mut control, &mut buf) => {
                 match r {
                     Ok((ty, payload)) => {
@@ -1475,17 +1818,37 @@ async fn run_loop(
                         //
                         // 超时取看门狗周期(3×心跳):正常写的耗时应是毫秒级,
                         // 卡满一个看门狗周期说明链路已死,交由外层重连。
-                        let w = tokio::time::timeout(watchdog, control.write_all(&bytes)).await;
-                        match w {
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) => break,
-                            Err(_) => {
-                                warn!(
-                                    after_secs = watchdog.as_secs(),
-                                    "control write timeout: link is dead, reconnecting"
-                                );
-                                break;
+                        // 同时竞争监听 `ctrl_blackhole` / `sess.cancel` / `shutdown`,
+                        // 防止写阻塞在真实黑洞下形成 90s 快重连盲区。
+                        let write_aborted = tokio::select! {
+                            biased;
+                            _ = async {
+                                match &ctrl_blackhole {
+                                    Some(tok) => tok.cancelled().await,
+                                    None => std::future::pending::<()>().await,
+                                }
+                            } => {
+                                warn!("control carrier blackhole detected during write, fast reconnecting");
+                                true
                             }
+                            _ = sess.cancel.cancelled() => true,
+                            _ = shutdown.cancelled() => true,
+                            w = tokio::time::timeout(watchdog, control.write_all(&bytes)) => {
+                                match w {
+                                    Ok(Ok(())) => false,
+                                    Ok(Err(_)) => true,
+                                    Err(_) => {
+                                        warn!(
+                                            after_secs = watchdog.as_secs(),
+                                            "control write timeout: link is dead, reconnecting"
+                                        );
+                                        true
+                                    }
+                                }
+                            }
+                        };
+                        if write_aborted {
+                            break;
                         }
                     }
                     None => break,
@@ -2169,14 +2532,35 @@ async fn open_data_channel(sess: Arc<ClientSession>, m: CreateDataChannel) -> an
             // yamux 载体在会话退出时经 `mux.shutdown_all()` 立即中断全部在途流,免在高频
             // 预热等待处争抢全局 `CancellationToken` 内部锁;非 yamux 载体保留 cancel 兜底。
             let (fwd, leftover) = {
-                let (ty, payload) = if sess.mux.closes_streams_on_shutdown() {
-                    frame::read_frame(&mut stream, &mut buf).await?
-                } else {
-                    tokio::select! {
+                // R2.4:在进入 select! 前先克隆空闲流排空令牌,避免与 read_frame(&mut stream) 借用冲突。
+                // LAN 关闭轮换与弹性时 drain_tok 为 None,保持零 select!/零 CancellationToken 热路径。
+                let drain_tok = rh_transport::mux_stream_drain_token(&stream);
+                let (ty, payload) = match (sess.mux.closes_streams_on_shutdown(), drain_tok) {
+                    (true, None) => frame::read_frame(&mut stream, &mut buf).await?,
+                    (true, Some(tok)) => tokio::select! {
+                        biased;
+                        r = frame::read_frame(&mut stream, &mut buf) => r?,
+                        _ = tok.cancelled() => {
+                            use tokio::io::AsyncWriteExt as _;
+                            let _ = stream.shutdown().await;
+                            return Ok(());
+                        }
+                    },
+                    (false, None) => tokio::select! {
                         biased;
                         r = frame::read_frame(&mut stream, &mut buf) => r?,
                         _ = sess.cancel.cancelled() => return Ok(()),
-                    }
+                    },
+                    (false, Some(tok)) => tokio::select! {
+                        biased;
+                        r = frame::read_frame(&mut stream, &mut buf) => r?,
+                        _ = tok.cancelled() => {
+                            use tokio::io::AsyncWriteExt as _;
+                            let _ = stream.shutdown().await;
+                            return Ok(());
+                        }
+                        _ = sess.cancel.cancelled() => return Ok(()),
+                    },
                 };
                 if ty != FrameType::START_FORWARD {
                     anyhow::bail!("expected START_FORWARD, got {ty:?}");
@@ -2435,18 +2819,201 @@ mod sizing_tests {
         assert_eq!(cap_lan, 1);
         acc.abort();
 
-        // 纯函数覆盖 LAN / WAN × 1核 / 2核 / 8核 矩阵:
-        // 1 核(lan_cap=1, wan_cap=2): LAN→1, WAN→2
-        assert_eq!(resolve_auto_k(1, 2, 1, 2), (1, 1));
-        assert_eq!(resolve_auto_k(2, 2, 1, 2), (1, 1));
-        assert_eq!(resolve_auto_k(4, 2, 1, 2), (2, 2));
-        // 2 核(lan_cap=1, wan_cap=4): LAN→1, WAN→4
-        assert_eq!(resolve_auto_k(1, 2, 1, 4), (1, 1));
-        assert_eq!(resolve_auto_k(2, 2, 1, 4), (1, 1));
-        assert_eq!(resolve_auto_k(4, 2, 1, 4), (4, 4));
-        // 8 核(lan_cap=7, wan_cap=4): LAN→2, WAN→4(有效上限仍为 7)
-        assert_eq!(resolve_auto_k(1, 2, 7, 4), (2, 7));
-        assert_eq!(resolve_auto_k(4, 2, 7, 4), (4, 7));
+        // 纯函数覆盖 LAN / WAN × 1核 / 2核 / 8核 × elastic=true/false × server_cap × 显式配置矩阵(R3.1):
+        let cp_elastic = crate::config::CarrierPoolConfig::default();
+        let cp_static = crate::config::CarrierPoolConfig {
+            elastic: false,
+            ..Default::default()
+        };
+
+        // 1) LAN (rtt_k < 4): 静态不开启弹性,不隔离 K=2
+        let lan_1c = resolve_auto_plan(1, 2, 1, 2, &cp_elastic);
+        assert_eq!(
+            (
+                lan_1c.initial_k,
+                lan_1c.min_k,
+                lan_1c.max_k,
+                lan_1c.is_wan,
+                lan_1c.elastic
+            ),
+            (1, 1, 1, false, false)
+        );
+        let lan_2c = resolve_auto_plan(2, 2, 1, 4, &cp_elastic);
+        assert_eq!(
+            (
+                lan_2c.initial_k,
+                lan_2c.min_k,
+                lan_2c.max_k,
+                lan_2c.is_wan,
+                lan_2c.elastic
+            ),
+            (1, 1, 1, false, false)
+        );
+        let lan_8c = resolve_auto_plan(1, 2, 7, 4, &cp_elastic);
+        assert_eq!(
+            (
+                lan_8c.initial_k,
+                lan_8c.min_k,
+                lan_8c.max_k,
+                lan_8c.hardware_cap,
+                lan_8c.is_wan,
+                lan_8c.elastic
+            ),
+            (2, 2, 2, 7, false, false)
+        );
+        assert!(!lan_8c.control_isolated(2), "LAN K=2 绝不隔离控制载体");
+
+        // 2) WAN (rtt_k >= 4) + elastic=true: 起步 K_init=2 (1 控制 + 1 数据立即隔离)
+        // 1 核(lan_cap=1, wan_cap=2): min=2, max=2, elastic=false, K=2 仍隔离控制载体
+        let wan_1c = resolve_auto_plan(4, 2, 1, 2, &cp_elastic);
+        assert_eq!(
+            (
+                wan_1c.initial_k,
+                wan_1c.min_k,
+                wan_1c.max_k,
+                wan_1c.hardware_cap,
+                wan_1c.is_wan,
+                wan_1c.elastic
+            ),
+            (2, 2, 2, 2, true, false)
+        );
+        assert!(wan_1c.control_isolated(2), "1 核 WAN K=2 必须隔离控制载体");
+        assert!(!wan_1c.control_isolated(1));
+        // 2 核(lan_cap=1, wan_cap=4): 起步 2, 弹性 2..=4
+        let wan_2c = resolve_auto_plan(4, 2, 1, 4, &cp_elastic);
+        assert_eq!(
+            (
+                wan_2c.initial_k,
+                wan_2c.min_k,
+                wan_2c.max_k,
+                wan_2c.hardware_cap,
+                wan_2c.is_wan,
+                wan_2c.elastic
+            ),
+            (2, 2, 4, 4, true, true)
+        );
+        assert!(wan_2c.control_isolated(2));
+        // 8 核(lan_cap=7, wan_cap=4): 起步 2, 弹性 2..=4(effective_cap=7)
+        let wan_8c = resolve_auto_plan(4, 2, 7, 4, &cp_elastic);
+        assert_eq!(
+            (
+                wan_8c.initial_k,
+                wan_8c.min_k,
+                wan_8c.max_k,
+                wan_8c.hardware_cap,
+                wan_8c.is_wan,
+                wan_8c.elastic
+            ),
+            (2, 2, 4, 7, true, true)
+        );
+        // 服务端 cap 二次约束矩阵(server_cap=1/2/3/8)
+        assert_eq!(wan_8c.effective_bounds(1), (1, 1, false));
+        assert_eq!(wan_8c.effective_bounds(2), (2, 2, false));
+        assert_eq!(wan_8c.effective_bounds(3), (2, 3, true));
+        assert_eq!(wan_8c.effective_bounds(8), (2, 4, true));
+
+        // 3) WAN + elastic=false: 一键回退静态 WAN K=auto_max
+        let wan_static_2c = resolve_auto_plan(4, 2, 1, 4, &cp_static);
+        assert_eq!(
+            (
+                wan_static_2c.initial_k,
+                wan_static_2c.min_k,
+                wan_static_2c.max_k,
+                wan_static_2c.is_wan,
+                wan_static_2c.elastic
+            ),
+            (4, 4, 4, true, false)
+        );
+
+        // 3b) WAN + 显式 min_carriers / max_carriers 覆盖矩阵(R3.1)
+        let cp_min3_max4 = crate::config::CarrierPoolConfig {
+            min_carriers: Some(3),
+            max_carriers: Some(4),
+            ..Default::default()
+        };
+        let p_3_4 = resolve_auto_plan(4, 2, 7, 4, &cp_min3_max4);
+        assert_eq!(
+            (
+                p_3_4.initial_k,
+                p_3_4.min_k,
+                p_3_4.max_k,
+                p_3_4.is_wan,
+                p_3_4.elastic
+            ),
+            (3, 3, 4, true, true)
+        );
+        let cp_min8 = crate::config::CarrierPoolConfig {
+            min_carriers: Some(8),
+            max_carriers: None,
+            ..Default::default()
+        };
+        let p_8 = resolve_auto_plan(4, 2, 7, 4, &cp_min8);
+        assert_eq!(
+            (p_8.initial_k, p_8.min_k, p_8.max_k, p_8.is_wan, p_8.elastic),
+            (8, 8, 8, true, false)
+        );
+        let cp_max6 = crate::config::CarrierPoolConfig {
+            min_carriers: None,
+            max_carriers: Some(6),
+            ..Default::default()
+        };
+        let p_2_6 = resolve_auto_plan(4, 2, 7, 4, &cp_max6);
+        assert_eq!(
+            (
+                p_2_6.initial_k,
+                p_2_6.min_k,
+                p_2_6.max_k,
+                p_2_6.is_wan,
+                p_2_6.elastic
+            ),
+            (2, 2, 6, true, true)
+        );
+
+        // 4) 显式 mux_pool_size=3: is_wan=false, elastic=false, final_k=3 仍隔离控制载体, final_k=2 不隔离
+        let cfg_exp = ClientConfig {
+            mux_pool_size: Some(3),
+            ..Default::default()
+        };
+        let p_exp =
+            sizing_plan_for_with_caps(&cfg_exp, rh_transport::Protocol::Tcp, 8, 4, addr).await;
+        assert_eq!(
+            (
+                p_exp.initial_k,
+                p_exp.min_k,
+                p_exp.max_k,
+                p_exp.is_wan,
+                p_exp.elastic
+            ),
+            (3, 3, 3, false, false)
+        );
+        assert!(p_exp.control_isolated(3));
+        assert!(!p_exp.control_isolated(2));
+
+        // 5) R3.3 杜绝假开关: carrier_pool 字段真实贯通至 RuntimePoolConfig
+        let mut cfg_off = ClientConfig::default();
+        cfg_off.carrier_pool.health_probe = false;
+        cfg_off.carrier_pool.rotate_enabled = false;
+        cfg_off.carrier_pool.rotate_min_secs = 600;
+        cfg_off.carrier_pool.rotate_max_secs = 900;
+        cfg_off.carrier_pool.rotate_min_streams = 1000;
+        cfg_off.carrier_pool.rotate_max_streams = 2000;
+        let rcfg = build_runtime_pool_config(&cfg_off, false, &wan_8c, 2, 8);
+        assert!(rcfg.is_wan);
+        assert!(!rcfg.health_probe);
+        assert!(!rcfg.rotate_enabled);
+        assert!(rcfg.elastic);
+        assert_eq!((rcfg.min_k, rcfg.max_k), (2, 4));
+        assert_eq!(rcfg.rotate_min_lifetime, Duration::from_secs(600));
+        assert_eq!(rcfg.rotate_max_lifetime, Duration::from_secs(900));
+        assert_eq!(
+            (rcfg.rotate_min_streams, rcfg.rotate_max_streams),
+            (1000, 2000)
+        );
+        // proxy_url 启用时即使 health_probe=true 也强制关闭探针
+        let cfg_on = ClientConfig::default();
+        let rcfg_proxy = build_runtime_pool_config(&cfg_on, true, &wan_8c, 2, 8);
+        assert!(!rcfg_proxy.health_probe);
+        assert!(rcfg_proxy.rotate_enabled);
     }
 
     // 红线 1(round-73 回退):**全部六个协议**的默认基线都是 1。
@@ -5370,5 +5937,1107 @@ mod r1_sync_update_race_tests {
             crate::visitor_run::StartOutcome::Started,
             "会话已关闭,start 不得起监听"
         );
+    }
+
+    /// R1.4:`SessionCarrierDialer` 必须先发 `HELLO{session_id, attach_auth}` 并收到
+    /// `CARRIER_ATTACH_ACK(ok: true)` 才返回载体;被拒(`POOL_FULL`)时立刻 `shutdown()` 载体。
+    #[tokio::test]
+    async fn r1_4_session_carrier_dialer_attaches_and_rejects_pool_full() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let attach_hello = Hello {
+            client_id: "c-dialer".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            hostname: "h".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            capabilities: Vec::new(),
+            session_id: Some("sid-dialer".into()),
+            attach_auth: Some(attach_hmac(b"secret", "sid-dialer")),
+        };
+        let payload = Arc::new(serde_json::to_vec(&attach_hello).unwrap());
+
+        // 服务端模拟 2 次接入:第 1 次回 ok:true,第 2 次回 ok:false (POOL_FULL)
+        let srv_task = tokio::spawn(async move {
+            let mut accepted_muxes = Vec::new();
+            for ok in [true, false] {
+                let (sock, _) = listener.accept().await.unwrap();
+                let smux = rh_transport::wrap_stream_as_server(Box::new(sock), true, 64);
+                let mut s = smux.accept().await.unwrap();
+                let mut buf = bytes::BytesMut::with_capacity(512);
+                let (ty, raw) = frame::read_frame(&mut s, &mut buf).await.unwrap();
+                assert_eq!(ty, FrameType::HELLO);
+                let h: Hello = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(h.session_id.as_deref(), Some("sid-dialer"));
+                assert!(h.attach_auth.is_some());
+                let ack = rh_protocol::message::CarrierAttachAck {
+                    ok,
+                    error_code: if ok { None } else { Some("POOL_FULL".into()) },
+                    max_carriers: 2,
+                };
+                frame::write_frame(
+                    &mut s,
+                    FrameType::CARRIER_ATTACH_ACK,
+                    &serde_json::to_vec(&ack).unwrap(),
+                )
+                .await
+                .unwrap();
+                let _ = s.shutdown().await;
+                accepted_muxes.push((ok, smux));
+            }
+            accepted_muxes
+        });
+
+        let base_tcfg = rh_transport::ClientTransportConfig {
+            protocol: rh_transport::Protocol::Tcp,
+            server_addr: addr,
+            multiplex: true,
+            tls: rh_transport::TlsClientOptions::default(),
+            proxy_url: None,
+            alpn: Vec::new(),
+            connect_timeout: Duration::from_secs(5),
+            peer_cert_sink: None,
+            peer_cert_sink_all: None,
+        };
+        let dialer = SessionCarrierDialer {
+            base_tcfg,
+            shards: 2,
+            attach_payload: payload,
+            announced_cert: None,
+        };
+
+        // 第 1 次:ok:true → 返回健康载体
+        let m_ok = dialer.dial_and_attach().await.expect("ok:true 必须成功");
+        assert!(!m_ok.is_dead());
+
+        // 第 2 次:POOL_FULL → 返回分类错误 CarrierDialError::PoolFull 且客户端侧已立即关闭连接
+        let err = match dialer.dial_and_attach().await {
+            Ok(_) => panic!("POOL_FULL 必须返回 Err"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<rh_transport::CarrierDialError>()),
+            Some(&rh_transport::CarrierDialError::PoolFull),
+            "POOL_FULL 必须携带分类错误 CarrierDialError::PoolFull"
+        );
+
+        let accepted = srv_task.await.unwrap();
+        let (_, rejected_srv_mux) = &accepted[1];
+        // 客户端 shutdown 后服务端第二条载体应在 1s 内检测到关闭
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if rejected_srv_mux.accept().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("被拒载体必须由客户端立即 shutdown 关闭");
+        m_ok.shutdown();
+    }
+
+    /// R1.4:`SessionCarrierDialer` 每次拨号独立验证对端 TLS 证书与 `announced_cert` 逐字节一致:
+    /// 匹配放行;不一致(MITM)返回 `CarrierDialError::CertMismatch` 且在发任何 `HELLO` 前立刻关停载体。
+    #[tokio::test]
+    async fn r1_4_session_carrier_dialer_verifies_announced_cert_and_rejects_mitm() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (legit_pem, legit_key) =
+            rh_transport::tls::auto_cert(&rh_transport::TlsServerOptions::default()).unwrap();
+        let legit_der = rh_transport::tls::leaf_der_pem(&legit_pem).unwrap();
+        let legit_acceptor = tokio_rustls::TlsAcceptor::from(
+            rh_transport::tls::server_config(&rh_transport::TlsServerOptions {
+                cert_pem: Some(legit_pem),
+                key_pem: Some(legit_key),
+                persist_prefix: None,
+            })
+            .unwrap(),
+        );
+        let (mitm_pem, mitm_key) =
+            rh_transport::tls::auto_cert(&rh_transport::TlsServerOptions::default()).unwrap();
+        let mitm_acceptor = tokio_rustls::TlsAcceptor::from(
+            rh_transport::tls::server_config(&rh_transport::TlsServerOptions {
+                cert_pem: Some(mitm_pem),
+                key_pem: Some(mitm_key),
+                persist_prefix: None,
+            })
+            .unwrap(),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let attach_hello = Hello {
+            client_id: "c-tls-dialer".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            hostname: "h".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            capabilities: Vec::new(),
+            session_id: Some("sid-tls".into()),
+            attach_auth: Some(attach_hmac(b"secret", "sid-tls")),
+        };
+        let payload = Arc::new(serde_json::to_vec(&attach_hello).unwrap());
+
+        let mitm_saw_hello = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mitm_saw_hello_c = mitm_saw_hello.clone();
+        let srv_task = tokio::spawn(async move {
+            // 连接 1:合法证书 → 收 HELLO 回 ok:true
+            let (sock1, _) = listener.accept().await.unwrap();
+            let tls1 = legit_acceptor.accept(sock1).await.unwrap();
+            let smux1 = rh_transport::wrap_stream_as_server(Box::new(tls1), true, 64);
+            let mut s1 = smux1.accept().await.unwrap();
+            let mut buf = bytes::BytesMut::with_capacity(512);
+            let (ty, _) = frame::read_frame(&mut s1, &mut buf).await.unwrap();
+            assert_eq!(ty, FrameType::HELLO);
+            let ack = rh_protocol::message::CarrierAttachAck {
+                ok: true,
+                error_code: None,
+                max_carriers: 4,
+            };
+            frame::write_frame(
+                &mut s1,
+                FrameType::CARRIER_ATTACH_ACK,
+                &serde_json::to_vec(&ack).unwrap(),
+            )
+            .await
+            .unwrap();
+            let _ = s1.shutdown().await;
+
+            // 连接 2:MITM 证书 → 客户端须在发任何 HELLO 前断开
+            let (sock2, _) = listener.accept().await.unwrap();
+            let tls2 = mitm_acceptor.accept(sock2).await.unwrap();
+            let smux2 = rh_transport::wrap_stream_as_server(Box::new(tls2), true, 64);
+            if let Ok(mut s2) = smux2.accept().await {
+                let mut b2 = bytes::BytesMut::with_capacity(256);
+                if frame::read_frame(&mut s2, &mut b2).await.is_ok() {
+                    mitm_saw_hello_c.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            smux1
+        });
+
+        let tls_opts = rh_transport::TlsClientOptions {
+            secret_verified: true,
+            ..Default::default()
+        };
+        let base_tcfg = rh_transport::ClientTransportConfig {
+            protocol: rh_transport::Protocol::Tls,
+            server_addr: addr,
+            multiplex: true,
+            tls: tls_opts,
+            proxy_url: None,
+            alpn: Vec::new(),
+            connect_timeout: Duration::from_secs(5),
+            peer_cert_sink: None,
+            peer_cert_sink_all: None,
+        };
+        let dialer = SessionCarrierDialer {
+            base_tcfg,
+            shards: 2,
+            attach_payload: payload,
+            announced_cert: Some(Arc::from(legit_der)),
+        };
+
+        let m_ok = dialer
+            .dial_and_attach()
+            .await
+            .expect("匹配 announced_cert 必须成功");
+        let err = match dialer.dial_and_attach().await {
+            Ok(_) => panic!("MITM 证书必须被拒绝"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<rh_transport::CarrierDialError>()),
+            Some(&rh_transport::CarrierDialError::CertMismatch),
+            "证书不匹配必须返回 CarrierDialError::CertMismatch"
+        );
+        let _keep_srv1 = srv_task.await.unwrap();
+        assert!(
+            !mitm_saw_hello.load(std::sync::atomic::Ordering::Acquire),
+            "MITM 证书被拒前不得发送任何 HELLO/attach_auth"
+        );
+        m_ok.shutdown();
+    }
+
+    /// R1.4:初始握手 K=2 TLS(secret_verified)下,若第 2 条附加载体证书被 MITM 篡改,
+    /// `verify_all_carrier_certs` 前移校验必须在发送任何 `HELLO{attach_auth}` 之前中止会话,
+    /// 服务端在被篡改的附加载体上不得收到任何流或 `attach_auth`。
+    #[tokio::test]
+    async fn r1_4_initial_mitm_extra_carrier_aborts_before_attach_auth() {
+        use base64::Engine as _;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let secret = "r1-4-mitm-secret";
+        let (legit_pem, legit_key) =
+            rh_transport::tls::auto_cert(&rh_transport::TlsServerOptions::default()).unwrap();
+        let legit_der = rh_transport::tls::leaf_der_pem(&legit_pem).unwrap();
+        let legit_acceptor = tokio_rustls::TlsAcceptor::from(
+            rh_transport::tls::server_config(&rh_transport::TlsServerOptions {
+                cert_pem: Some(legit_pem),
+                key_pem: Some(legit_key),
+                persist_prefix: None,
+            })
+            .unwrap(),
+        );
+        let (mitm_pem, mitm_key) =
+            rh_transport::tls::auto_cert(&rh_transport::TlsServerOptions::default()).unwrap();
+        let mitm_acceptor = tokio_rustls::TlsAcceptor::from(
+            rh_transport::tls::server_config(&rh_transport::TlsServerOptions {
+                cert_pem: Some(mitm_pem),
+                key_pem: Some(mitm_key),
+                persist_prefix: None,
+            })
+            .unwrap(),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mitm_received_attach = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mitm_received_attach_c = mitm_received_attach.clone();
+
+        let srv_task = tokio::spawn(async move {
+            // 并发接受 K=2 条 TLS 连接:先到的一条给真证书(若客户端挑它做控制流则完成握手),
+            // 另一条给 MITM 证书。由于两条并发拨号竞速,控制流可能落在任一条上:
+            // - 若控制流落在真证书连接:完成 HELLO/AUTH/SERVER_CERT,随后客户端校验 peer_cert_all
+            //   发现 MITM 附加载体并立刻中止,MITM 连接绝不会收到 HELLO{attach_auth};
+            // - 若控制流落在 MITM 连接:MITM 侧拿不出真 secret 加密的真证书(此处亦发真证书密文),
+            //   verify_server_cert 直接在控制流比对失败中止,两条均不发 attach_auth!
+            let (s1, _) = listener.accept().await.unwrap();
+            let (s2, _) = listener.accept().await.unwrap();
+
+            // 确定性栅栏:先完成真证书连接 s1 的 TLS 握手再放行 MITM 连接 s2 的 TLS 握手,
+            // 保证 connect_stream_pool 的 FuturesUnordered 必然先收集 s1 为 members[0](控制流载体),
+            // 从而 100% 稳定覆盖 `verify_all_carrier_certs` 前移校验拦截 MITM 附加载体的路径!
+            let legit_tls_done = Arc::new(tokio::sync::Notify::new());
+            let legit_tls_done_w = legit_tls_done.clone();
+
+            let secret_b = secret.as_bytes().to_vec();
+            let legit_der_c = legit_der.clone();
+            let h1 = tokio::spawn(async move {
+                let tls = legit_acceptor.accept(s1).await.unwrap();
+                legit_tls_done_w.notify_one();
+                let smux = rh_transport::wrap_stream_as_server(Box::new(tls), true, 64);
+                if let Ok(mut ctrl) = smux.accept().await {
+                    let mut buf = bytes::BytesMut::with_capacity(512);
+                    if let Ok((FrameType::HELLO, raw)) =
+                        frame::read_frame(&mut ctrl, &mut buf).await
+                    {
+                        let h: Hello = serde_json::from_slice(&raw).unwrap();
+                        if h.attach_auth.is_some() {
+                            return true;
+                        }
+                        // 正常控制握手
+                        let ch = rh_protocol::message::AuthChallenge { nonce: "n1".into() };
+                        let _ = frame::write_frame(
+                            &mut ctrl,
+                            FrameType::AUTH_CHALLENGE,
+                            &serde_json::to_vec(&ch).unwrap(),
+                        )
+                        .await;
+                        let _ = frame::read_frame(&mut ctrl, &mut buf).await;
+                        let ack = rh_protocol::message::HelloAck {
+                            ok: true,
+                            session_id: Some("sid-mitm-test".into()),
+                            error_code: None,
+                            heartbeat_interval_s: 30,
+                            server_version: env!("CARGO_PKG_VERSION").into(),
+                        };
+                        let _ = frame::write_frame(
+                            &mut ctrl,
+                            FrameType::HELLO_ACK,
+                            &serde_json::to_vec(&ack).unwrap(),
+                        )
+                        .await;
+                        let sealed =
+                            rh_protocol::certprov::seal_cert(&secret_b, [1u8; 12], &legit_der_c)
+                                .unwrap();
+                        let cert_msg = rh_protocol::message::ServerCert {
+                            nonce_b64: base64::engine::general_purpose::STANDARD
+                                .encode(sealed.nonce),
+                            cert_der_b64: base64::engine::general_purpose::STANDARD
+                                .encode(sealed.ciphertext),
+                        };
+                        let _ = frame::write_frame(
+                            &mut ctrl,
+                            FrameType::SERVER_CERT,
+                            &serde_json::to_vec(&cert_msg).unwrap(),
+                        )
+                        .await;
+                    }
+                }
+                // 保持 smux 存活一小会儿直至客户端断开
+                let _ = tokio::time::timeout(Duration::from_secs(2), smux.accept()).await;
+                false
+            });
+
+            let secret_b2 = secret.as_bytes().to_vec();
+            let legit_der_c2 = legit_der.clone();
+            let h2 = tokio::spawn(async move {
+                legit_tls_done.notified().await;
+                let tls = mitm_acceptor.accept(s2).await.unwrap();
+                let smux = rh_transport::wrap_stream_as_server(Box::new(tls), true, 64);
+                let res = tokio::time::timeout(Duration::from_secs(2), async {
+                    if let Ok(mut st) = smux.accept().await {
+                        let mut buf = bytes::BytesMut::with_capacity(512);
+                        if let Ok((FrameType::HELLO, raw)) =
+                            frame::read_frame(&mut st, &mut buf).await
+                        {
+                            if let Ok(h) = serde_json::from_slice::<Hello>(&raw) {
+                                if h.attach_auth.is_some() {
+                                    mitm_received_attach_c
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                    return;
+                                }
+                            }
+                            // 若控制流碰巧落到了 MITM 连接,同样跑完控制握手下发真证书密文,
+                            // 客户端 verify_server_cert 会因 seen != legit_der 立即拒绝
+                            let ch = rh_protocol::message::AuthChallenge { nonce: "n2".into() };
+                            let _ = frame::write_frame(
+                                &mut st,
+                                FrameType::AUTH_CHALLENGE,
+                                &serde_json::to_vec(&ch).unwrap(),
+                            )
+                            .await;
+                            let _ = frame::read_frame(&mut st, &mut buf).await;
+                            let ack = rh_protocol::message::HelloAck {
+                                ok: true,
+                                session_id: Some("sid-mitm-test".into()),
+                                error_code: None,
+                                heartbeat_interval_s: 30,
+                                server_version: env!("CARGO_PKG_VERSION").into(),
+                            };
+                            let _ = frame::write_frame(
+                                &mut st,
+                                FrameType::HELLO_ACK,
+                                &serde_json::to_vec(&ack).unwrap(),
+                            )
+                            .await;
+                            let sealed = rh_protocol::certprov::seal_cert(
+                                &secret_b2,
+                                [2u8; 12],
+                                &legit_der_c2,
+                            )
+                            .unwrap();
+                            let cert_msg = rh_protocol::message::ServerCert {
+                                nonce_b64: base64::engine::general_purpose::STANDARD
+                                    .encode(sealed.nonce),
+                                cert_der_b64: base64::engine::general_purpose::STANDARD
+                                    .encode(sealed.ciphertext),
+                            };
+                            let _ = frame::write_frame(
+                                &mut st,
+                                FrameType::SERVER_CERT,
+                                &serde_json::to_vec(&cert_msg).unwrap(),
+                            )
+                            .await;
+                            let _ = smux.accept().await;
+                        }
+                    }
+                })
+                .await;
+                let _ = res;
+            });
+
+            let legit_saw_attach = h1.await.unwrap();
+            h2.await.unwrap();
+            legit_saw_attach
+        });
+
+        let cfg = ClientConfig {
+            server_addr: addr.to_string(),
+            client_id: "c-mitm-test".into(),
+            secret: secret.into(),
+            protocol: "tls".into(),
+            mux_pool_size: Some(2),
+            ..Default::default()
+        };
+        let shutdown = CancellationToken::new();
+
+        let res = connect_and_run_inner(Arc::new(cfg), shutdown).await;
+        let err = res.expect_err("MITM 附加载体必须导致握手在发送 attach_auth 前中止");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("证书") || msg.contains("中间人"),
+            "错误必须指向证书不一致/中间人,实际: {msg}"
+        );
+
+        let legit_saw_attach = srv_task.await.unwrap();
+        assert!(
+            !mitm_received_attach.load(std::sync::atomic::Ordering::Acquire),
+            "MITM 附加载体绝不得收到任何 HELLO{{attach_auth}}"
+        );
+        assert!(
+            !legit_saw_attach,
+            "前移校验失败后也不应向任何附加载体发送 HELLO{{attach_auth}}"
+        );
+    }
+
+    /// R2.1:`run_loop` 监听 `control_blackhole_token`,即使当前正卡在 `control.write_all`
+    /// 写阻塞中,触发令牌后也必须在 500ms 内立刻跳出主循环(绝不等待 90s 看门狗或卡死在 `shutdown`)。
+    #[tokio::test]
+    async fn r2_1_run_loop_fast_reconnects_on_control_blackhole_even_when_write_blocked() {
+        /// 模拟真实 TCP 黑洞:写缓冲永远 Pending,poll_shutdown 也永远 Pending。
+        struct StalledControlIo;
+        impl tokio::io::AsyncRead for StalledControlIo {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+        impl tokio::io::AsyncWrite for StalledControlIo {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_acc = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            rh_transport::wrap_stream_as_server(Box::new(sock), true, 32)
+        });
+        let tcfg = rh_transport::ClientTransportConfig {
+            protocol: rh_transport::Protocol::Tcp,
+            server_addr: addr,
+            multiplex: true,
+            tls: rh_transport::TlsClientOptions::default(),
+            proxy_url: None,
+            alpn: Vec::new(),
+            connect_timeout: Duration::from_secs(5),
+            peer_cert_sink: None,
+            peer_cert_sink_all: None,
+        };
+        let m1 = rh_transport::dial_client_mux(&tcfg, 1).await.unwrap();
+        let _ks1 = srv_acc.await.unwrap();
+        let mux = rh_transport::Multiplexer::yamux_pool_client(vec![m1], None);
+        let blackhole_tok = mux
+            .control_blackhole_token()
+            .expect("YamuxPool 必须提供 control_blackhole_token");
+
+        let (send_tx, send_rx) = mpsc::channel::<bytes::Bytes>(8);
+        // 预先塞入一帧待写数据,让 run_loop 一进入循环就停在 `control.write_all(&bytes)` 上
+        send_tx
+            .send(bytes::Bytes::from_static(b"stalled-frame"))
+            .await
+            .unwrap();
+
+        let sess = Arc::new(ClientSession {
+            cfg: Arc::new(ClientConfig::default()),
+            session_id: "sid-bh".into(),
+            heartbeat_s: 30, // watchdog = 90s
+            send_tx,
+            cancel: CancellationToken::new(),
+            proxies: Mutex::new(HashMap::new()),
+            visitors: Mutex::new(HashMap::new()),
+            visitor_listeners: Mutex::new(HashMap::new()),
+            health_cancels: Mutex::new(HashMap::new()),
+            waiting: Mutex::new(HashMap::new()),
+            punched: Mutex::new(HashMap::new()),
+            nat_socks: Mutex::new(HashMap::new()),
+            punched_auth: Mutex::new(HashMap::new()),
+            sudp_deliver: Mutex::new(HashMap::new()),
+            entity_ops: EntityOpChain::new(),
+            mux: mux.clone(),
+            conn_counter: AtomicU64::new(0),
+        });
+
+        let shutdown = CancellationToken::new();
+        let loop_task = tokio::spawn(run_loop(
+            sess,
+            Box::new(StalledControlIo) as rh_transport::BoxedIo,
+            send_rx,
+            shutdown,
+            bytes::BytesMut::new(),
+        ));
+
+        // 等 run_loop 确实进入 StalledControlIo::poll_write
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!loop_task.is_finished());
+
+        let t0 = std::time::Instant::now();
+        blackhole_tok.cancel();
+        let outcome = tokio::time::timeout(Duration::from_millis(500), loop_task)
+            .await
+            .expect("触发 control_blackhole_token 后 run_loop 必须在 500ms 内跳出")
+            .unwrap();
+        assert!(
+            outcome.is_ok(),
+            "黑洞快重连应返回 Ok(()) 交外层普通退避重连"
+        );
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        mux.shutdown_all();
+    }
+
+    /// R2.4:`open_data_channel` 收到所属载体的 `drain_idle_cancel` 令牌取消后,
+    /// 必须立即显式 `stream.shutdown().await` 发 yamux FIN 并正常退出 `Ok(())`,
+    /// 服务端侧立即感知 `is_mux_stream_dead_or_closed == true`。
+    #[tokio::test]
+    async fn r2_4_open_data_channel_sends_fin_and_exits_on_drain_token_cancel() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_acc = tokio::spawn(async move {
+            let (sock1, _) = listener.accept().await.unwrap();
+            let sm1 = rh_transport::wrap_stream_as_server(Box::new(sock1), true, 32);
+            let (sock2, _) = listener.accept().await.unwrap();
+            let sm2 = rh_transport::wrap_stream_as_server(Box::new(sock2), true, 32);
+            (sm1, sm2)
+        });
+        let tcfg = rh_transport::ClientTransportConfig {
+            protocol: rh_transport::Protocol::Tcp,
+            server_addr: addr,
+            multiplex: true,
+            tls: rh_transport::TlsClientOptions::default(),
+            proxy_url: None,
+            alpn: Vec::new(),
+            connect_timeout: Duration::from_secs(5),
+            peer_cert_sink: None,
+            peer_cert_sink_all: None,
+        };
+        let m1 = rh_transport::dial_client_mux(&tcfg, 1).await.unwrap();
+        let m2 = rh_transport::dial_client_mux(&tcfg, 1).await.unwrap();
+        let (_ks1, srv2) = srv_acc.await.unwrap();
+
+        let mux = rh_transport::Multiplexer::yamux_pool_client(vec![m1, m2], None);
+        mux.isolate_control_carrier(1);
+        let mut rcfg = rh_transport::RuntimePoolConfig::new(2, 4);
+        rcfg.is_wan = true;
+        rcfg.rotate_enabled = true;
+        rcfg.timing.watch_tick = Duration::from_secs(3600);
+        mux.activate_runtime_pool(1, None, rcfg).await;
+
+        let (send_tx, _send_rx) = mpsc::channel::<bytes::Bytes>(8);
+        let sess = Arc::new(ClientSession {
+            cfg: Arc::new(ClientConfig::default()),
+            session_id: "sid-drain".into(),
+            heartbeat_s: 30,
+            send_tx,
+            cancel: CancellationToken::new(),
+            proxies: Mutex::new(HashMap::new()),
+            visitors: Mutex::new(HashMap::new()),
+            visitor_listeners: Mutex::new(HashMap::new()),
+            health_cancels: Mutex::new(HashMap::new()),
+            waiting: Mutex::new(HashMap::new()),
+            punched: Mutex::new(HashMap::new()),
+            nat_socks: Mutex::new(HashMap::new()),
+            punched_auth: Mutex::new(HashMap::new()),
+            sudp_deliver: Mutex::new(HashMap::new()),
+            entity_ops: EntityOpChain::new(),
+            mux: mux.clone(),
+            conn_counter: AtomicU64::new(0),
+        });
+        let spec: ProxySpec = serde_json::from_value(serde_json::json!({
+            "id": 77,
+            "name": "drain-tcp",
+            "kind": "tcp",
+            "client_id": "c-drain",
+            "target_host": "127.0.0.1",
+            "target_port": 80,
+            "bind_port": 0
+        }))
+        .unwrap();
+        sess.proxies.lock().await.insert(77, Arc::new(spec));
+
+        // 启动真实的 open_data_channel,在载体 #2 上开预热流并停在等待 START_FORWARD 处
+        let open_task = tokio::spawn(open_data_channel(
+            sess.clone(),
+            CreateDataChannel {
+                request_id: 1,
+                entity: ChannelEntity::Proxy { proxy_id: 77 },
+            },
+        ));
+
+        // 服务端在载体 #2 accept 到该预热流并读出 DATA_CHANNEL_HELLO(验证已进入等待 START_FORWARD)
+        let mut srv_stream = tokio::time::timeout(Duration::from_secs(2), srv2.accept())
+            .await
+            .expect("服务端应收到预热流")
+            .unwrap();
+        let mut rbuf = bytes::BytesMut::with_capacity(256);
+        let (ty, _) = frame::read_frame(&mut srv_stream, &mut rbuf).await.unwrap();
+        assert_eq!(ty, FrameType::DATA_CHANNEL_HELLO);
+        assert!(!rh_transport::is_mux_stream_dead_or_closed(&srv_stream));
+
+        // 获取同载体 #2 的 drain_idle_cancel 令牌并取消之(模拟 sweep_draining_members 触发冲刷)
+        let probe_stream = mux.open_stream_for_pooled(77).await.unwrap();
+        assert_eq!(rh_transport::mux_stream_carrier_id(&probe_stream), 2);
+        let drain_tok = rh_transport::mux_stream_drain_token(&probe_stream)
+            .expect("WAN 启用轮换时必须返回 Some(drain_tok)");
+        drop(probe_stream);
+        drain_tok.cancel();
+
+        // open_data_channel 必须迅速退出 Ok(()),且服务端流立即可观测到 is_mux_stream_dead_or_closed == true
+        let res = tokio::time::timeout(Duration::from_secs(2), open_task)
+            .await
+            .expect("取消 drain_tok 后 open_data_channel 必须迅速退出")
+            .unwrap();
+        assert!(res.is_ok());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if rh_transport::is_mux_stream_dead_or_closed(&srv_stream) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("服务端流必须即时感知客户端发送的 yamux FIN");
+        mux.shutdown_all();
+    }
+
+    /// R3.4:缩放时间环回端到端集成测试（50ms tick / 200ms TTL）：
+    /// 真实拉起 `connect_and_run_inner`（客户端完整握手 + `SessionCarrierDialer` + `open_data_channel` +
+    /// `forward::handle_start_forward`）对端多载体聚合 RHTP 服务端（`YamuxMultiplexerPool::new_server` +
+    /// `attach_carrier_with_cap` + `is_mux_stream_dead_or_closed` 死流过滤 + 单次重试）与本地 TCP 回显目标，
+    /// 在持续并发短连接流量下完成 >= 2 次真实 Make-Before-Break 载体轮换，验证：
+    /// 1) >= 2 次真实轮换（新载体经 `HELLO{attach_auth}` + `CARRIER_ATTACH_ACK` 接入）；
+    /// 2) 全部并发短连接请求 0 失败；
+    /// 3) 旧载体排空关闭、两端存活载体数稳定回归 2（0 泄漏）。
+    #[tokio::test]
+    async fn r3_4_scaled_loopback_real_client_rotation_zero_failure_and_zero_leak() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // 串行锁保护进程级 TEST_RUNTIME_POOL_OVERRIDE 测试钩子,杜绝未来并行测试互踩
+        let _override_guard = TEST_RUNTIME_POOL_OVERRIDE_LOCK.lock().await;
+
+        // 1) 本地 TCP 回显目标服务
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        let echo_shutdown = CancellationToken::new();
+        let echo_sd = echo_shutdown.clone();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = echo_sd.cancelled() => break,
+                    res = echo_listener.accept() => {
+                        let Ok((mut s, _)) = res else { break };
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 256];
+                            if let Ok(n) = s.read(&mut buf).await {
+                                if n > 0 {
+                                    let _ = s.write_all(&buf[..n]).await;
+                                }
+                            }
+                            let _ = s.shutdown().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        // 2) 多载体 RHTP 环回服务端（支持首载体握手 + 附加载体报到 + 预热流池 + 死流过滤 + 单次重试）
+        let srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_listener.local_addr().unwrap();
+        let secret = "r3-4-loopback-secret";
+        let sid = "sid-r3-4-rot".to_string();
+
+        let attach_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attach_count_s = attach_count.clone();
+        let srv_pool_slot: Arc<tokio::sync::OnceCell<Arc<rh_transport::YamuxMultiplexerPool>>> =
+            Arc::new(tokio::sync::OnceCell::new());
+        let srv_pool_acc = srv_pool_slot.clone();
+
+        // 服务端控制发帧通道与数据通道交付槽（按 request_id 派发）
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<(FrameType, Vec<u8>)>(64);
+        let ready_channels: Arc<
+            tokio::sync::Mutex<std::collections::VecDeque<rh_transport::BoxedIo>>,
+        > = Arc::new(tokio::sync::Mutex::new(std::collections::VecDeque::new()));
+        let ready_notify = Arc::new(tokio::sync::Notify::new());
+        let ready_channels_s = ready_channels.clone();
+        let ready_notify_s = ready_notify.clone();
+        let srv_shutdown = CancellationToken::new();
+        let srv_sd = srv_shutdown.clone();
+        let sid_s = sid.clone();
+        let secret_s = secret.to_string();
+
+        let srv_task = tokio::spawn(async move {
+            // 接受首载体（控制载体）
+            let (sock0, _) = srv_listener.accept().await.unwrap();
+            let smux0 = rh_transport::YamuxMultiplexer::new_server_for_test(Box::new(sock0), 128);
+            let pool = Arc::new(rh_transport::YamuxMultiplexerPool::new_server(vec![smux0]));
+            let _ = srv_pool_acc.set(pool.clone());
+
+            // 后台持续接受附加载体（含初始第 2 条与后续 Make-Before-Break 轮换载体）
+            let pool_for_acc = pool.clone();
+            let sd_acc = srv_sd.clone();
+            let expected_auth = attach_hmac(secret_s.as_bytes(), &sid_s);
+            let sid_acc = sid_s.clone();
+            let acc_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = sd_acc.cancelled() => break,
+                        res = srv_listener.accept() => {
+                            let Ok((sock, _)) = res else { break };
+                            let pool_c = pool_for_acc.clone();
+                            let auth_c = expected_auth.clone();
+                            let sid_c = sid_acc.clone();
+                            let cnt_c = attach_count_s.clone();
+                            tokio::spawn(async move {
+                                let smux = rh_transport::YamuxMultiplexer::new_server_for_test(Box::new(sock), 128);
+                                let Ok(mut s0) = smux.accept_stream().await else { return };
+                                let mut buf = bytes::BytesMut::with_capacity(512);
+                                let Ok((FrameType::HELLO, raw)) = frame::read_frame(&mut s0, &mut buf).await else { return };
+                                let Ok(h) = serde_json::from_slice::<Hello>(&raw) else { return };
+                                let ok = h.session_id.as_deref() == Some(sid_c.as_str())
+                                    && h.attach_auth.as_deref() == Some(auth_c.as_str());
+                                let ack = rh_protocol::message::CarrierAttachAck {
+                                    ok,
+                                    error_code: if ok { None } else { Some("AUTH_FAILED".into()) },
+                                    max_carriers: 8,
+                                };
+                                let _ = frame::write_frame(
+                                    &mut s0,
+                                    FrameType::CARRIER_ATTACH_ACK,
+                                    &serde_json::to_vec(&ack).unwrap(),
+                                ).await;
+                                let _ = s0.shutdown().await;
+                                if ok {
+                                    pool_c.attach_carrier(smux).await;
+                                    cnt_c.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                } else {
+                                    smux.shutdown();
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+
+            // 接受控制流并完成握手 + 下发 1 条 TCP 代理规则
+            let mut ctrl = pool.accept_stream().await.unwrap();
+            let mut cbuf = bytes::BytesMut::with_capacity(512);
+            let (ty, _) = frame::read_frame(&mut ctrl, &mut cbuf).await.unwrap();
+            assert_eq!(ty, FrameType::HELLO);
+            let ch = rh_protocol::message::AuthChallenge {
+                nonce: "r3-4-nonce".into(),
+            };
+            frame::write_frame(
+                &mut ctrl,
+                FrameType::AUTH_CHALLENGE,
+                &serde_json::to_vec(&ch).unwrap(),
+            )
+            .await
+            .unwrap();
+            let (ty2, _) = frame::read_frame(&mut ctrl, &mut cbuf).await.unwrap();
+            assert_eq!(ty2, FrameType::AUTH_RESPONSE);
+            let ack = rh_protocol::message::HelloAck {
+                ok: true,
+                session_id: Some(sid_s.clone()),
+                error_code: None,
+                heartbeat_interval_s: 30,
+                server_version: env!("CARGO_PKG_VERSION").into(),
+            };
+            frame::write_frame(
+                &mut ctrl,
+                FrameType::HELLO_ACK,
+                &serde_json::to_vec(&ack).unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let spec: ProxySpec = serde_json::from_value(serde_json::json!({
+                "id": 501,
+                "name": "r3-4-echo",
+                "kind": "tcp",
+                "client_id": "c-r3-4",
+                "target_host": "127.0.0.1",
+                "target_port": echo_port,
+                "bind_port": 0
+            }))
+            .unwrap();
+            let sync_msg = ServerMessage::ServiceSync(rh_protocol::message::ServiceSync {
+                revision: 1,
+                entities: vec![rh_protocol::message::SyncEntity::Proxy(Box::new(spec))],
+            });
+            frame::write_frame(
+                &mut ctrl,
+                FrameType::SERVICE_SYNC,
+                &serde_json::to_vec(&sync_msg).unwrap(),
+            )
+            .await
+            .unwrap();
+
+            // 后台接收客户端新建的数据通道(DATA_CHANNEL_HELLO)放入 ready 池
+            let pool_data = pool.clone();
+            let sd_data = srv_sd.clone();
+            let data_acc = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = sd_data.cancelled() => break,
+                        res = pool_data.accept_stream() => {
+                            let Ok(mut st) = res else { break };
+                            let rc = ready_channels_s.clone();
+                            let rn = ready_notify_s.clone();
+                            tokio::spawn(async move {
+                                let mut b = bytes::BytesMut::with_capacity(256);
+                                if let Ok((FrameType::DATA_CHANNEL_HELLO, _)) = frame::read_frame(&mut st, &mut b).await {
+                                    // R1.2:入池前过滤已死/已关闭流
+                                    if !rh_transport::is_mux_stream_dead_or_closed(&st) {
+                                        rc.lock().await.push_back(st);
+                                        rn.notify_one();
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+
+            // 控制面收发循环
+            let mut rbuf = bytes::BytesMut::with_capacity(512);
+            loop {
+                tokio::select! {
+                    _ = srv_sd.cancelled() => break,
+                    Some((ft, pl)) = ctrl_rx.recv() => {
+                        if frame::write_frame(&mut ctrl, ft, &pl).await.is_err() {
+                            break;
+                        }
+                    }
+                    r = frame::read_frame(&mut ctrl, &mut rbuf) => {
+                        if r.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            acc_task.abort();
+            data_acc.abort();
+            pool.shutdown();
+        });
+
+        // 3) 配置测试覆盖:缩放时间(50ms tick / 200ms TTL / 60ms settle / 50ms flush / 50ms cooldown)
+        //    强制模拟 WAN 轮换策略(因环回 RTT < 15ms,通过 test-only 钩子开启 WAN 轮换与缩放时钟)
+        //    同时捕获客户端侧 `Arc<Multiplexer>` 以便在结束时断言两端均无载体泄漏!
+        let cli_mux_slot: Arc<tokio::sync::OnceCell<Arc<rh_transport::Multiplexer>>> =
+            Arc::new(tokio::sync::OnceCell::new());
+        let cli_mux_capture = cli_mux_slot.clone();
+        set_test_runtime_pool_override(Box::new(move |rcfg, mux| {
+            let _ = cli_mux_capture.set(mux.clone());
+            rcfg.is_wan = true;
+            rcfg.rotate_enabled = true;
+            rcfg.elastic = false;
+            rcfg.rotate_min_lifetime = Duration::from_millis(200);
+            rcfg.rotate_max_lifetime = Duration::from_millis(200);
+            rcfg.rotate_min_streams = 0;
+            rcfg.rotate_max_streams = 0;
+            rcfg.timing.watch_tick = Duration::from_millis(50);
+            rcfg.timing.drain_settle_grace = Duration::from_millis(60);
+            rcfg.timing.idle_fin_flush_grace = Duration::from_millis(50);
+            rcfg.timing.rotate_cooldown = Duration::from_millis(50);
+        }));
+
+        let cfg = Arc::new(ClientConfig {
+            server_addr: srv_addr.to_string(),
+            protocol: "tcp".into(),
+            multiplex: true,
+            mux_pool_size: Some(2),
+            client_id: "c-r3-4".into(),
+            secret: secret.into(),
+            ..Default::default()
+        });
+        let cli_shutdown = CancellationToken::new();
+        let cli_sd = cli_shutdown.clone();
+        let cli_task = tokio::spawn(async move { connect_and_run_inner(cfg, cli_sd).await });
+
+        // 等待初始附加载体报到完成(attach_count >= 1)
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if attach_count.load(std::sync::atomic::Ordering::Acquire) >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("初始附加载体应完成报到");
+
+        // 4) 持续发并发短连接请求(边压流量、边在 ready_channels 维持 2 条预热空闲流跨轮换边界,
+        //    确定性触发 open_data_channel drain_idle_cancel FIN 冲刷 + 死流过滤,并经历 >= 2 次 Make-Before-Break 轮换)
+        let req_id = Arc::new(AtomicU64::new(1));
+        let prewarm_idle = |count: usize,
+                            ctrl_tx: mpsc::Sender<(FrameType, Vec<u8>)>,
+                            req_id: Arc<AtomicU64>| async move {
+            for _ in 0..count {
+                let rid = req_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let msg = ServerMessage::CreateDataChannel(CreateDataChannel {
+                    request_id: rid,
+                    entity: ChannelEntity::Proxy { proxy_id: 501 },
+                });
+                let _ = ctrl_tx
+                    .send((
+                        FrameType::CREATE_DATA_CHANNEL,
+                        serde_json::to_vec(&msg).unwrap(),
+                    ))
+                    .await;
+            }
+        };
+        // 先预热 2 条常驻空闲流
+        prewarm_idle(2, ctrl_tx.clone(), req_id.clone()).await;
+        let send_one_echo =
+            |idx: u64,
+             ctrl_tx: mpsc::Sender<(FrameType, Vec<u8>)>,
+             ready: Arc<tokio::sync::Mutex<std::collections::VecDeque<rh_transport::BoxedIo>>>,
+             notify: Arc<tokio::sync::Notify>,
+             req_id: Arc<AtomicU64>| async move {
+                let fwd_payload = serde_json::to_vec(&StartForward {
+                    proxy_id: 501,
+                    user_src: format!("127.0.0.1:{}", 12000 + (idx % 1000)),
+                    target_host: String::new(),
+                    target_port: 0,
+                    flags: 0,
+                    proxy_proto: Default::default(),
+                    proxy_name: "r3-4-echo".into(),
+                    xtcp_auth: String::new(),
+                })
+                .unwrap();
+
+                // 同 R1.2 服务端逻辑:弹出时过滤死流 + START_FORWARD 失败单次重试
+                for attempt in 0..2 {
+                    let mut ch_opt = None;
+                    {
+                        let mut q = ready.lock().await;
+                        while let Some(c) = q.pop_front() {
+                            if !rh_transport::is_mux_stream_dead_or_closed(&c) {
+                                ch_opt = Some(c);
+                                break;
+                            }
+                        }
+                    }
+                    let mut ch = match ch_opt {
+                        Some(c) => c,
+                        None => {
+                            let rid = req_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let msg = ServerMessage::CreateDataChannel(CreateDataChannel {
+                                request_id: rid,
+                                entity: ChannelEntity::Proxy { proxy_id: 501 },
+                            });
+                            ctrl_tx
+                                .send((
+                                    FrameType::CREATE_DATA_CHANNEL,
+                                    serde_json::to_vec(&msg).unwrap(),
+                                ))
+                                .await
+                                .unwrap();
+                            tokio::time::timeout(Duration::from_secs(2), async {
+                                loop {
+                                    let notified = notify.notified();
+                                    {
+                                        let mut q = ready.lock().await;
+                                        while let Some(c) = q.pop_front() {
+                                            if !rh_transport::is_mux_stream_dead_or_closed(&c) {
+                                                return c;
+                                            }
+                                        }
+                                    }
+                                    notified.await;
+                                }
+                            })
+                            .await
+                            .expect("应获取到健康数据通道")
+                        }
+                    };
+                    if frame::write_frame(&mut ch, FrameType::START_FORWARD, &fwd_payload)
+                        .await
+                        .is_err()
+                    {
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Err(format!("req {idx}: START_FORWARD failed twice"));
+                    }
+                    let msg = format!("ping-{idx:04}");
+                    if ch.write_all(msg.as_bytes()).await.is_err() {
+                        return Err(format!("req {idx}: write payload failed"));
+                    }
+                    let mut resp = vec![0u8; msg.len()];
+                    if let Err(e) = ch.read_exact(&mut resp).await {
+                        return Err(format!("req {idx}: read echo failed: {e}"));
+                    }
+                    if resp != msg.as_bytes() {
+                        return Err(format!("req {idx}: echo mismatch"));
+                    }
+                    let _ = ch.shutdown().await;
+                    return Ok(());
+                }
+                Err(format!("req {idx}: exhausted retries"))
+            };
+
+        // 并发批次驱动流量直到完成 >= 2 次真实轮换(初始 1 次 + 轮换 >= 2 次 => attach_count >= 3)
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let mut total_ok = 0usize;
+        let mut seq = 0u64;
+        while std::time::Instant::now() < deadline {
+            let mut batch = Vec::new();
+            for _ in 0..4 {
+                seq += 1;
+                batch.push(tokio::spawn(send_one_echo(
+                    seq,
+                    ctrl_tx.clone(),
+                    ready_channels.clone(),
+                    ready_notify.clone(),
+                    req_id.clone(),
+                )));
+            }
+            for h in batch {
+                h.await.unwrap().expect("轮换期间并发短连接请求必须 0 失败");
+                total_ok += 1;
+            }
+            // 每次批次结束后补 2 条常驻预热空闲流跨越下一次轮换边界,确保触发 drain_idle_cancel FIN 冲刷
+            prewarm_idle(2, ctrl_tx.clone(), req_id.clone()).await;
+            if attach_count.load(std::sync::atomic::Ordering::Acquire) >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let total_attaches = attach_count.load(std::sync::atomic::Ordering::Acquire);
+        assert!(
+            total_attaches >= 3,
+            "应在持续流量下完成至少 2 次真实 Make-Before-Break 轮换(总报到 >= 3),实际 {total_attaches}"
+        );
+        assert!(total_ok >= 12);
+
+        // 5) 静置片刻等待旧 Draining 载体完全排空关闭,验证服务端与客户端**两端**存活载体均收敛回 2(0 泄漏)
+        let srv_pool = srv_pool_slot.get().expect("srv pool initialized");
+        let cli_mux = cli_mux_slot.get().expect("cli mux captured");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let srv_live = srv_pool.live_carriers().await;
+                let cli_live = cli_mux.live_member_ids().await.len();
+                if srv_live == 2 && cli_live == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("旧载体排空关闭后客户端与服务端两端存活载体必须均回归 2(0 泄漏)");
+
+        cli_shutdown.cancel();
+        srv_shutdown.cancel();
+        echo_shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), echo_task).await;
     }
 }

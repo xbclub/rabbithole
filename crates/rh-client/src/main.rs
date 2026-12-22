@@ -203,6 +203,7 @@ async fn async_main() -> anyhow::Result<()> {
     // 无限退避且每轮报同一条看不出原因的错。这里只查形状不做 DNS:
     // 域名解析失败仍走 session error 重连(服务端域名/IP 随时可能恢复)。
     cfg.validate_server_addr()?;
+    cfg.validate()?;
 
     let cfg = Arc::new(cfg);
     dnsquery::set_server(cfg.dns_server.clone());

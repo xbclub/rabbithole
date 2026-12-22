@@ -14,8 +14,8 @@ pub mod copy;
 pub mod kcp;
 pub mod mux;
 pub use mux::{
-    wrap_stream_as_client, wrap_stream_as_server, PoolRedial, YamuxMultiplexer,
-    YamuxMultiplexerPool, MUX_STREAMS_UNLIMITED,
+    wrap_stream_as_client, wrap_stream_as_server, PoolRedial, PoolTimingConfig, RuntimePoolConfig,
+    YamuxMultiplexer, YamuxMultiplexerPool, MUX_STREAMS_UNLIMITED,
 };
 pub mod proxy_dial;
 pub mod quic;
@@ -23,8 +23,13 @@ pub mod quic;
 pub mod splice;
 pub mod tcp;
 pub use tcp::{
-    bind_tcp_listener_addr, bind_tcp_listener_host, configure_user_tcp, DEFAULT_TCP_LISTEN_BACKLOG,
-    USER_TCP_KEEPALIVE_INTERVAL, USER_TCP_KEEPALIVE_TIME,
+    bind_tcp_listener_addr, bind_tcp_listener_host, configure_user_tcp, dial_client_mux,
+    DEFAULT_TCP_LISTEN_BACKLOG, USER_TCP_KEEPALIVE_INTERVAL, USER_TCP_KEEPALIVE_TIME,
+};
+pub mod tcp_probe;
+pub use tcp_probe::{
+    evaluate_carrier_health, CarrierHealthState, HealthEvalOutcome, TcpHealthSource,
+    TcpInfoSnapshot,
 };
 pub mod tls;
 pub mod udp_batch;
@@ -173,14 +178,72 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Io for T {
 
 pub type BoxedIo = Box<dyn Io>;
 
-/// 读取多载体 yamux 流的所属物理载体身份(0 = 非池或单载体流)。
+/// 运行期多载体池拨号与附加载体报到的分类错误(R1.4 / R2.3):
+/// 供 `SessionCarrierDialer` 包装进 `io::Error` 返回,并由上层调度器通过
+/// `io::Error::get_ref().and_then(|e| e.downcast_ref::<CarrierDialError>())`
+/// 精确区分服务端名额已满(`PoolFull`)、证书不一致(`CertMismatch`)、其他服务端拒绝与瞬态网络错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CarrierDialError {
+    /// 服务端 `CARRIER_ATTACH_ACK` 返回 `ok: false, error_code: Some("POOL_FULL")`。
+    PoolFull,
+    /// 新建载体的 TLS 叶子证书与控制面下发的 `announced_cert` 不一致。
+    CertMismatch,
+    /// 服务端返回非 `POOL_FULL` 的显式拒绝错误码。
+    Rejected(Option<String>),
+    /// 写帧失败、读帧超时/EOF 或非法 ACK 载荷等瞬态错误。
+    Transient(String),
+}
+
+impl std::fmt::Display for CarrierDialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PoolFull => write!(f, "carrier attach rejected: POOL_FULL"),
+            Self::CertMismatch => write!(f, "session carrier cert mismatch"),
+            Self::Rejected(code) => write!(f, "carrier attach rejected: {code:?}"),
+            Self::Transient(msg) => write!(f, "carrier attach transient error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CarrierDialError {}
+
+/// 读取多载体 yamux 流的所属物理载体身份(0 = 非池或单载体流;递归穿透 PrependedIo)。
 pub fn mux_stream_carrier_id(io: &BoxedIo) -> u64 {
     let dynio: &dyn Io = &**io;
-    dynio
-        .as_any()
-        .downcast_ref::<mux::RhMuxStream>()
-        .map(|s| s.carrier_id())
-        .unwrap_or(0)
+    if let Some(s) = dynio.as_any().downcast_ref::<mux::RhMuxStream>() {
+        return s.carrier_id();
+    }
+    if let Some(p) = dynio.as_any().downcast_ref::<PrependedIo>() {
+        return mux_stream_carrier_id(p.inner_ref());
+    }
+    0
+}
+
+/// 检查底层多路复用流或其所属物理载体是否已关闭/死亡(O(1) 零 syscall;递归穿透 PrependedIo)。
+/// 非 yamux 流(裸 TCP / QUIC / KCP)恒返回 `false`。
+pub fn is_mux_stream_dead_or_closed(io: &BoxedIo) -> bool {
+    let dynio: &dyn Io = &**io;
+    if let Some(s) = dynio.as_any().downcast_ref::<mux::RhMuxStream>() {
+        return s.is_dead_or_closed();
+    }
+    if let Some(p) = dynio.as_any().downcast_ref::<PrependedIo>() {
+        return is_mux_stream_dead_or_closed(p.inner_ref());
+    }
+    false
+}
+
+/// 克隆该 yamux 流所属池载体的空闲预热流排空取消令牌(R2.4;递归穿透 PrependedIo)。
+/// 仅当运行期启用了轮换或弹性扩缩容时返回 `Some(CancellationToken)`;
+/// LAN 关闭轮换与弹性时恒返回 `None`,热路径零额外锁/原子开销。
+pub fn mux_stream_drain_token(io: &BoxedIo) -> Option<tokio_util::sync::CancellationToken> {
+    let dynio: &dyn Io = &**io;
+    if let Some(s) = dynio.as_any().downcast_ref::<mux::RhMuxStream>() {
+        return s.drain_cancel_token();
+    }
+    if let Some(p) = dynio.as_any().downcast_ref::<PrependedIo>() {
+        return mux_stream_drain_token(p.inner_ref());
+    }
+    None
 }
 
 /// 将预热池 yamux 流的租约从空闲态转为活跃转发态(幂等;非池流为空操作)。
@@ -534,6 +597,11 @@ impl PrependedIo {
             }
             Err(_) => unreachable!("as_any 已确认具体类型为 PrependedIo"),
         }
+    }
+
+    /// 供同 crate 探活/反射路径递归只读探测内层流使用。
+    pub(crate) fn inner_ref(&self) -> &BoxedIo {
+        &self.inner
     }
 
     /// 供同 crate 拆半/偷半路径递归探测内层流使用。
@@ -1206,6 +1274,7 @@ impl Multiplexer {
     ///
     /// 非池变体返回 `None`(与 [`Self::attach_yamux_carrier_with_cap`] 同口径:
     /// 调用方据此走 `NOT_POOLED` 拒绝路径,不涉及载体交接)。
+    #[allow(clippy::result_large_err)]
     pub async fn attach_yamux_carrier_with_cap_gated(
         &self,
         mux: mux::YamuxMultiplexer,
@@ -1384,6 +1453,30 @@ impl Multiplexer {
     pub fn isolate_control_carrier(&self, member_id: u64) {
         if let MultiplexerInner::YamuxPool(p) = &self.inner {
             p.isolate_control_carrier(member_id);
+        }
+    }
+
+    /// 客户端:获取控制宿主载体黑洞快重连取消令牌(R2.1,电平触发、永不丢唤醒)。
+    /// 非池变体返回 `None`。
+    pub fn control_blackhole_token(&self) -> Option<tokio_util::sync::CancellationToken> {
+        match &self.inner {
+            MultiplexerInner::YamuxPool(p) => Some(p.control_blackhole_token()),
+            _ => None,
+        }
+    }
+
+    /// 客户端:握手收敛完成后激活运行期多载体池(R1.4):无条件锁定 `control_host_id`、
+    /// 安装池级认证重拨器(递增 `redial_epoch`)、释放 `active_prefix` 并登记
+    /// `desired_active_k` / `server_cap`。非池变体为空操作。
+    pub async fn activate_runtime_pool(
+        &self,
+        control_member_id: u64,
+        dialer: Option<mux::PoolRedial>,
+        cfg: mux::RuntimePoolConfig,
+    ) {
+        if let MultiplexerInner::YamuxPool(p) = &self.inner {
+            p.activate_runtime_pool(control_member_id, dialer, cfg)
+                .await;
         }
     }
 

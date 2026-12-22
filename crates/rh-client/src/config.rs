@@ -17,6 +17,47 @@ pub struct ResolvedServer {
     pub host: Option<String>,
 }
 
+/// 广域网多载体池自愈轮换与弹性扩缩容配置（`[carrier_pool]`，R3.3）。
+/// 缺省即启用最优默认值；未配置本段的旧版 `client.toml` 100% 向前兼容。
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct CarrierPoolConfig {
+    /// 是否启用 Linux `TCP_INFO` 1s 健康探针、劣化避让与控制宿主黑洞 3s 快重连。
+    pub health_probe: bool,
+    /// 是否在 WAN 模式下启用定时/流数防老化轮换（Routine Make-Before-Break）。
+    pub rotate_enabled: bool,
+    /// 定时轮换随机 TTL 下界（秒）；与 `rotate_max_secs` 同为 `0` 表示关闭定时轮换。
+    pub rotate_min_secs: u64,
+    /// 定时轮换随机 TTL 上界（秒）。
+    pub rotate_max_secs: u64,
+    /// 累计业务流数轮换随机下界；与 `rotate_max_streams` 同为 `0` 表示关闭流数轮换。
+    pub rotate_min_streams: u64,
+    /// 累计业务流数轮换随机上界。
+    pub rotate_max_streams: u64,
+    /// 是否在 WAN 自动模式下启用按需弹性扩缩容（默认起步 `K_init=2`，上限 `min(4, effective_cap)`）。
+    pub elastic: bool,
+    /// WAN 弹性最小活跃载体数覆盖（显式设置须在 `2..=8`；`None` 默认 WAN 自动 `2`）。
+    pub min_carriers: Option<usize>,
+    /// WAN 弹性最大活跃载体数覆盖（显式设置须在 `2..=8`；`None` 默认 WAN 自动 `min(4, effective_cap)`）。
+    pub max_carriers: Option<usize>,
+}
+
+impl Default for CarrierPoolConfig {
+    fn default() -> Self {
+        Self {
+            health_probe: true,
+            rotate_enabled: true,
+            rotate_min_secs: 1800,
+            rotate_max_secs: 3600,
+            rotate_min_streams: 8000,
+            rotate_max_streams: 12000,
+            elastic: true,
+            min_carriers: None,
+            max_carriers: None,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ClientConfig {
@@ -28,13 +69,14 @@ pub struct ClientConfig {
     /// 数据面中继模式:splice(Linux 零拷贝,默认)| copy(用户态拷贝)。
     /// 仅对两端均裸 TCP(本地目标 + 裸模式明文载体)生效,其余自动回落。
     pub relay_mode: String,
-    /// 多载体池规模(round-10)。三态语义:
+    /// 多载体池规模(round-10 / R3.1)。三态语义:
     /// - `None`(默认):自动定容 = 协议基线(TCP 系 2 / QUIC,KCP 1)+ RTT 自适应
-    ///   (>=15ms 广域网抬到 4)→ 按 LAN/WAN 硬件上限收敛 → 服务端 `max_carriers`,
+    ///   (LAN `<15ms` 静态双载体 K=2;WAN `>=15ms` 默认弹性起步 K_init=2,按需扩至
+    ///   `min(4, effective_cap)` 并在空闲后缩回)→ 按本地与服务端 `max_carriers` 收敛,
     ///   最终钳制 [1,8];
     /// - `Some(1)`:强制单载体(不建池);
-    /// - `Some(n)`:显式期望 n,不再被本地硬件上限钳死,只受 [1,8] 与服务端
-    ///   `max_carriers` 约束。
+    /// - `Some(n)`:显式固定 n,不再被本地硬件上限钳死,只受 [1,8] 与服务端
+    ///   `max_carriers` 约束(跳过 RTT 探测,关闭弹性扩缩与 WAN 定时轮换)。
     ///
     /// QUIC/KCP 自带多路复用,忽略本参数(恒单载体);`multiplex=false`
     /// 同样恒单载体。`RH_MUX_POOL_SIZE` 覆盖写为 `Some(n)`。
@@ -58,6 +100,8 @@ pub struct ClientConfig {
     /// 自定义 DNS 服务器(host:port);空 = 系统解析。
     pub dns_server: Option<String>,
     pub log_level: String,
+    /// 广域网多载体池自愈轮换与弹性扩缩容配置（可选，缺省使用最优默认值）。
+    pub carrier_pool: CarrierPoolConfig,
 }
 
 /// 手写 `Debug`:**遮蔽 `secret` 与 `proxy_url`(可能含口令)**。
@@ -85,6 +129,7 @@ impl std::fmt::Debug for ClientConfig {
             .field("stun_server", &self.stun_server)
             .field("dns_server", &self.dns_server)
             .field("log_level", &self.log_level)
+            .field("carrier_pool", &self.carrier_pool)
             .finish()
     }
 }
@@ -109,6 +154,7 @@ impl Default for ClientConfig {
             dns_server: None,
             alpn: Vec::new(),
             log_level: "info".into(),
+            carrier_pool: CarrierPoolConfig::default(),
         }
     }
 }
@@ -164,6 +210,88 @@ impl ClientConfig {
             return Ok(());
         }
         Self::split_host_port(&self.server_addr).map(|_| ())
+    }
+
+    /// 校验客户端全路径配置合法性（在 `main.rs` 启动阶段于 `validate_server_addr` 后统一执行，
+    /// 覆盖 TOML 文件、纯环境变量与 CLI 覆盖，杜绝静默假开关，R3.3）。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let cp = &self.carrier_pool;
+        // 时长轮换区间：(0, 0) 合法（禁用）；单边为 0 或 min > max 报错
+        match (cp.rotate_min_secs, cp.rotate_max_secs) {
+            (0, 0) => {}
+            (0, _) | (_, 0) => anyhow::bail!(
+                "carrier_pool 配置非法:rotate_min_secs ({}) 与 rotate_max_secs ({}) 不可单边为 0(禁用定时轮换请同设为 0)",
+                cp.rotate_min_secs,
+                cp.rotate_max_secs
+            ),
+            (min, max) if min > max => anyhow::bail!(
+                "carrier_pool 配置非法:rotate_min_secs ({min}) 不得大于 rotate_max_secs ({max})"
+            ),
+            _ => {}
+        }
+        // 流数轮换区间：(0, 0) 合法（禁用）；单边为 0 或 min > max 报错
+        match (cp.rotate_min_streams, cp.rotate_max_streams) {
+            (0, 0) => {}
+            (0, _) | (_, 0) => anyhow::bail!(
+                "carrier_pool 配置非法:rotate_min_streams ({}) 与 rotate_max_streams ({}) 不可单边为 0(禁用流数轮换请同设为 0)",
+                cp.rotate_min_streams,
+                cp.rotate_max_streams
+            ),
+            (min, max) if min > max => anyhow::bail!(
+                "carrier_pool 配置非法:rotate_min_streams ({min}) 不得大于 rotate_max_streams ({max})"
+            ),
+            _ => {}
+        }
+        // 弹性上下界：显式设置须严格位于 2..=8
+        if let Some(min) = cp.min_carriers {
+            if !(2..=8).contains(&min) {
+                anyhow::bail!(
+                    "carrier_pool.min_carriers ({min}) 非法:必须在 2..=8 之间(固定单载体请设 mux_pool_size = 1)"
+                );
+            }
+        }
+        if let Some(max) = cp.max_carriers {
+            if !(2..=8).contains(&max) {
+                anyhow::bail!(
+                    "carrier_pool.max_carriers ({max}) 非法:必须在 2..=8 之间(固定单载体请设 mux_pool_size = 1)"
+                );
+            }
+        }
+        if let (Some(min), Some(max)) = (cp.min_carriers, cp.max_carriers) {
+            if min > max {
+                anyhow::bail!(
+                    "carrier_pool 配置非法:min_carriers ({min}) 不得大于 max_carriers ({max})"
+                );
+            }
+        }
+        // 冲突提示：显式固定 mux_pool_size、非 TCP/非 multiplex 或 elastic=false 时提示显式上下界不生效
+        let has_explicit_bounds = cp.min_carriers.is_some() || cp.max_carriers.is_some();
+        if self.mux_pool_size.is_some() && has_explicit_bounds {
+            tracing::warn!(
+                mux_pool_size = ?self.mux_pool_size,
+                min_carriers = ?cp.min_carriers,
+                max_carriers = ?cp.max_carriers,
+                "mux_pool_size fixes carrier count, skips RTT probe, and disables elastic scaling & WAN timed rotation; carrier_pool.min_carriers/max_carriers are ignored"
+            );
+        } else if has_explicit_bounds && !cp.elastic {
+            tracing::warn!(
+                min_carriers = ?cp.min_carriers,
+                max_carriers = ?cp.max_carriers,
+                "carrier_pool.elastic is false: explicit min_carriers/max_carriers are ignored"
+            );
+        } else if has_explicit_bounds
+            && (!self.multiplex
+                || Protocol::parse(&self.protocol).is_some_and(|p| !p.is_tcp_based()))
+        {
+            tracing::warn!(
+                protocol = %self.protocol,
+                multiplex = self.multiplex,
+                min_carriers = ?cp.min_carriers,
+                max_carriers = ?cp.max_carriers,
+                "single-carrier protocol or multiplex=false: carrier_pool.min_carriers/max_carriers are ignored"
+            );
+        }
+        Ok(())
     }
 
     /// 拆 `host:port`。按最后一个 `:` 拆(域名不含 `:`,带括号 IPv6 已被
@@ -308,6 +436,16 @@ impl ClientConfig {
                 self.mux_pool_size = Some(n);
             }
         }
+        // R3.3:弹性与自愈载体池开关遵循既有的"环境变量覆盖配置文件"语义
+        if let Some(v) = s("RH_CARRIER_HEALTH_PROBE") {
+            self.carrier_pool.health_probe = parse_env_bool("RH_CARRIER_HEALTH_PROBE", &v)?;
+        }
+        if let Some(v) = s("RH_CARRIER_ROTATE") {
+            self.carrier_pool.rotate_enabled = parse_env_bool("RH_CARRIER_ROTATE", &v)?;
+        }
+        if let Some(v) = s("RH_CARRIER_ELASTIC") {
+            self.carrier_pool.elastic = parse_env_bool("RH_CARRIER_ELASTIC", &v)?;
+        }
         Ok(())
     }
 }
@@ -324,9 +462,10 @@ pub(crate) fn detect_hardware_cap() -> usize {
 }
 
 /// 广域网(RTT >= 15ms)自动载体上限:广域网多载体的核心收益是独立 TCP
-/// 拥塞窗口与规避单连接丢包队头阻塞,与网卡 RX 队列数无关;且每载体分片
-/// Worker 已由 `shard_workers_for_k` 压至 `max(1, 4/K)`(总 Worker 恒 ≈4),
-/// 不会随 K 线性膨胀。仅对单核极小机器收紧到 2,2 核及以上放行至 4。
+/// 拥塞窗口与规避单连接丢包队头阻塞,与网卡 RX 队列数无关;每载体分片
+/// Worker 按 `shard_workers_for_k`(round-74:K>1 恒 `clamp(2, 4)`)保持
+/// 稳定不随 K 线性膨胀,且 WAN 弹性模式下以 K_init=2 起步按需扩至上限。
+/// 仅对单核极小机器收紧到 2,2 核及以上放行至 4。
 pub(crate) fn detect_wan_cap() -> usize {
     detect_wan_cap_with(
         std::thread::available_parallelism()
@@ -451,6 +590,9 @@ mod tests {
         "RH_MULTIPLEX",
         "RH_TLS_INSECURE",
         "RH_MUX_POOL_SIZE",
+        "RH_CARRIER_HEALTH_PROBE",
+        "RH_CARRIER_ROTATE",
+        "RH_CARRIER_ELASTIC",
     ];
 
     /// 单测试函数串行执行:std::env 是进程级全局,避免并行测试互相踩。
@@ -543,6 +685,32 @@ mod tests {
         std::env::set_var("RH_MULTIPLEX", "maybe");
         let err = c.apply_env().unwrap_err().to_string();
         assert!(err.contains("RH_MULTIPLEX"), "err: {err}");
+        std::env::remove_var("RH_MULTIPLEX");
+
+        // R3.3: RH_CARRIER_* 遵循"环境变量覆盖配置文件"语义
+        let mut cp_file: ClientConfig = toml::from_str(
+            r#"
+server_addr = "127.0.0.1:7100"
+client_id = "c"
+secret = "s"
+[carrier_pool]
+health_probe = true
+rotate_enabled = true
+elastic = true
+"#,
+        )
+        .unwrap();
+        std::env::set_var("RH_CARRIER_HEALTH_PROBE", "0");
+        std::env::set_var("RH_CARRIER_ROTATE", "false");
+        std::env::set_var("RH_CARRIER_ELASTIC", "off");
+        cp_file.apply_env().unwrap();
+        assert!(!cp_file.carrier_pool.health_probe);
+        assert!(!cp_file.carrier_pool.rotate_enabled);
+        assert!(!cp_file.carrier_pool.elastic);
+        // 非法 RH_CARRIER_ELASTIC 立即报错并带变量名
+        std::env::set_var("RH_CARRIER_ELASTIC", "abc");
+        let err_cp = cp_file.apply_env().unwrap_err().to_string();
+        assert!(err_cp.contains("RH_CARRIER_ELASTIC"), "err: {err_cp}");
 
         for k in ENV_KEYS {
             std::env::remove_var(k);
@@ -958,5 +1126,131 @@ mod server_addr_tests {
         };
         let t = cfg_with("203.0.113.10:7100").transport_cfg(&ip).unwrap();
         assert_eq!(t.tls.server_name, None);
+    }
+
+    /// R3.3:旧版无 `[carrier_pool]` TOML 100% 向前兼容;全路径 `validate()` 严格拦截非法区间与越界值。
+    #[test]
+    fn r3_3_carrier_pool_config_compat_and_strict_validation() {
+        // 1) 无 [carrier_pool] 旧配置 → 全最优默认值且校验通过
+        let legacy: ClientConfig = toml::from_str(
+            r#"
+server_addr = "203.0.113.10:7100"
+client_id = "cid"
+secret = "super-secret-token-xyz"
+"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.carrier_pool, CarrierPoolConfig::default());
+        legacy.validate().unwrap();
+        // Debug 输出含 carrier_pool 且遮蔽 secret
+        let dbg = format!("{legacy:?}");
+        assert!(dbg.contains("carrier_pool"));
+        assert!(!dbg.contains("super-secret-token-xyz"));
+
+        // 2) 双 0 时长/流数合法(禁用对应轮换)
+        let mut ok_zero = legacy.clone();
+        ok_zero.carrier_pool.rotate_min_secs = 0;
+        ok_zero.carrier_pool.rotate_max_secs = 0;
+        ok_zero.carrier_pool.rotate_min_streams = 0;
+        ok_zero.carrier_pool.rotate_max_streams = 0;
+        ok_zero.carrier_pool.min_carriers = Some(2);
+        ok_zero.carrier_pool.max_carriers = Some(4);
+        ok_zero.validate().unwrap();
+
+        // 3) 非法值全部被 validate() 拒绝
+        let mut bad_cases: Vec<(&str, ClientConfig)> = Vec::new();
+        for bad_min in [0usize, 1, 9] {
+            let mut c = legacy.clone();
+            c.carrier_pool.min_carriers = Some(bad_min);
+            bad_cases.push(("min_carriers out of 2..=8", c));
+        }
+        for bad_max in [0usize, 1, 9] {
+            let mut c = legacy.clone();
+            c.carrier_pool.max_carriers = Some(bad_max);
+            bad_cases.push(("max_carriers out of 2..=8", c));
+        }
+        {
+            let mut c = legacy.clone();
+            c.carrier_pool.min_carriers = Some(4);
+            c.carrier_pool.max_carriers = Some(3);
+            bad_cases.push(("min_carriers > max_carriers", c));
+        }
+        {
+            let mut c = legacy.clone();
+            c.carrier_pool.rotate_min_secs = 0;
+            c.carrier_pool.rotate_max_secs = 10;
+            bad_cases.push(("one-sided zero rotate_secs", c));
+        }
+        {
+            let mut c = legacy.clone();
+            c.carrier_pool.rotate_min_secs = 100;
+            c.carrier_pool.rotate_max_secs = 50;
+            bad_cases.push(("rotate_min_secs > rotate_max_secs", c));
+        }
+        {
+            let mut c = legacy.clone();
+            c.carrier_pool.rotate_min_streams = 100;
+            c.carrier_pool.rotate_max_streams = 0;
+            bad_cases.push(("one-sided zero rotate_streams", c));
+        }
+        {
+            let mut c = legacy.clone();
+            c.carrier_pool.rotate_min_streams = 5000;
+            c.carrier_pool.rotate_max_streams = 1000;
+            bad_cases.push(("rotate_min_streams > rotate_max_streams", c));
+        }
+        for (label, c) in bad_cases {
+            assert!(
+                c.validate().is_err(),
+                "{label} 必须被 ClientConfig::validate() 拒绝"
+            );
+        }
+    }
+
+    /// R3.4:`deploy/client.example.toml` 取消注释 `[carrier_pool]` 示例段后可通过解析与 `validate()`。
+    #[test]
+    fn r3_4_client_example_toml_with_carrier_pool_uncommented_validates() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/client.example.toml");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        // 原样可加载校验
+        let base: ClientConfig = toml::from_str(&raw).expect("client.example.toml must parse");
+        base.validate_server_addr().unwrap();
+        base.validate().unwrap();
+
+        // 取消注释 `[carrier_pool]` 示例段后同样通过解析与全量校验
+        let mut uncommented = String::with_capacity(raw.len());
+        let mut in_cp = false;
+        for line in raw.lines() {
+            let trimmed = line.trim_start();
+            if trimmed == "# [carrier_pool]" {
+                in_cp = true;
+                uncommented.push_str("[carrier_pool]\n");
+                continue;
+            }
+            if in_cp {
+                if let Some(rest) = trimmed.strip_prefix("# ") {
+                    if rest.contains('=') {
+                        uncommented.push_str(rest);
+                        uncommented.push('\n');
+                        continue;
+                    }
+                }
+                in_cp = false;
+            }
+            uncommented.push_str(line);
+            uncommented.push('\n');
+        }
+        let parsed: ClientConfig =
+            toml::from_str(&uncommented).expect("uncommented [carrier_pool] must parse");
+        parsed.validate_server_addr().unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.carrier_pool.min_carriers, Some(2));
+        assert_eq!(parsed.carrier_pool.max_carriers, Some(4));
+        assert_eq!(parsed.carrier_pool.rotate_min_secs, 1800);
+        assert_eq!(parsed.carrier_pool.rotate_max_secs, 3600);
+        assert_eq!(parsed.carrier_pool.rotate_min_streams, 8000);
+        assert_eq!(parsed.carrier_pool.rotate_max_streams, 12000);
     }
 }

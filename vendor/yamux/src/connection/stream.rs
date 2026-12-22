@@ -238,6 +238,12 @@ impl Stream {
         matches!(self.shared().state(), State::Closed)
     }
 
+    /// Whether this stream is still bidirectionally open (`State::Open`).
+    /// Any half-close (`SendClosed` / `RecvClosed`) or terminal `Closed` returns `false`.
+    pub fn is_open(&self) -> bool {
+        matches!(self.shared().state(), State::Open { .. })
+    }
+
     /// Whether we are still waiting for the remote to acknowledge this stream.
     pub fn is_pending_ack(&self) -> bool {
         self.shared().is_pending_ack()
