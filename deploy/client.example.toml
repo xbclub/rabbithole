@@ -9,10 +9,11 @@ multiplex = true
 #   缺省(不写)  = 自动:按实测 RTT 区分局域网(LAN)与广域网(WAN):
 #                  LAN (RTT < 15ms)  → 保持静态双载体 K=2(1~2 核或单 RX 队列受本地硬件上限约束为 K=1,10GbE 零回退,控制流不隔离)
 #                  WAN (RTT >= 15ms) → 默认启用弹性自愈池:
-#                    - 起步 K_init = 2(1 条专职控制载体 + 1 条数据载体,从 K=2 起立即隔离控制面)
-#                    - 并发(>= 8 活跃流/数据载体持续 2s)或弱网(重传 >= 3% 持续 5s / RTO 持续 2s)
-#                      时自动按需扩容至 min(4, effective_cap, server_max_carriers)
-#                    - 全健康且空闲 5 分钟后自动优雅缩回 min_carriers(默认 2)
+#                    - 起步 K_init = 3(>=2 核:1 条专职控制载体 + 2 条数据载体,开局即具备热路径避让与 2 载体并发;
+#                      1 核小 VPS 维持 K = 2:1 控 + 1 数;从 K=2 起立即隔离控制面)
+#                    - 并发(>= 2 活跃流/数据载体持续 2s)或弱网(重传 >= 3% 持续 5s / RTO 持续 2s)
+#                      时自动按需扩容至 min(4, effective_cap, server_max_carriers)(成功冷却 4s,默认 K=3→4 仅需 2s 一步到位)
+#                    - 全健康且每剩余数据载体 <= 1 流持续 5 分钟后自动优雅缩回 min_carriers(>=2 核默认 3 / 1 核为 2)
 #                    - Linux 下自动采集 TCP_INFO 避让劣化载体,并对老化/劣化载体执行 Make-Before-Break 平滑轮换
 #   mux_pool_size = 1  = 强制单载体(严格等价旧路径,不建池)
 #   mux_pool_size = n  = 显式固定为 n(不再被本地硬件上限钳死,仅受 [1,8] 与服务端 max_carriers 约束;
@@ -55,8 +56,8 @@ log_level = "info"
 # rotate_max_secs = 3600        # 随机 TTL 上界(秒)
 # rotate_min_streams = 8000     # 累计业务流数轮换下界;与 rotate_max_streams 同设为 0 可关闭流数轮换
 # rotate_max_streams = 12000    # 累计业务流数轮换上界
-# elastic = true                # WAN 按需弹性扩缩容(起步 2,上限 min(4, effective_cap))
-# min_carriers = 2              # WAN 弹性最小载体数(2..=8)
+# elastic = true                # WAN 按需弹性扩缩容(>=2 核起步 3、1 核为 2,上限 min(4, effective_cap))
+# min_carriers = 3              # WAN 弹性最小载体数(2..=8;缺省 >=2 核默认 3 / 1 核为 2,可显式设 2 极致省连接)
 # max_carriers = 4              # WAN 弹性最大载体数(2..=8)
 
 # 规则(转发/访问器)由服务端集中下发,客户端配置文件不再声明规则;

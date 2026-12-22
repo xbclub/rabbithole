@@ -1,6 +1,6 @@
 # 多载体池自动定容与弹性自愈（现役规格）
 
-启用 `multiplex = true` 的 `tcp` / `tls` / `ws` / `wss` 客户端在建连时会决定物理载体池的初始规模与运行期弹性边界（详见工程方案 [`elastic-carrier-pool-plan.md`](elastic-carrier-pool-plan.md)）。**`K` 按链路 RTT 区分 LAN 与 WAN**——LAN 保持静态双载体 `K=2`（10GbE 零回退），WAN 默认启用**弹性自愈载体池**（`K_init = 2` 起步、按需扩至 `4`、健康空闲 5 分钟后优雅缩回 `2`，配合 Linux `TCP_INFO` 健康避让与 Make-Before-Break 平滑轮换）。
+启用 `multiplex = true` 的 `tcp` / `tls` / `ws` / `wss` 客户端在建连时会决定物理载体池的初始规模与运行期弹性边界（详见工程方案 [`elastic-carrier-pool-plan.md`](elastic-carrier-pool-plan.md) 与 `v0.9.1` 方案 2 修订 [`wan-elastic-threshold-tuning-plan.md`](wan-elastic-threshold-tuning-plan.md)）。**`K` 按链路 RTT 区分 LAN 与 WAN**——LAN 保持静态双载体 `K=2`（10GbE 零回退），WAN 默认启用**弹性自愈载体池**（≥2 核 `K_init = 3` 起步、1 核维持 `K = 2`，按需扩至 `4`，全健康且每剩余数据载体 `≤ 1` 流持续 5 分钟后优雅缩回 `min_k`，配合 Linux `TCP_INFO` 健康避让与 Make-Before-Break 平滑轮换）。
 
 ## 1. 定容优先级与计算规则
 
@@ -10,7 +10,9 @@
 2. **RTT 自适应（自动路径）**：`carriers_for_rtt()`
    - **LAN（`RTT < 15ms`，`rtt_k < 4`）**：`K = max(rtt_k, 协议基线 2).min(lan_cap).clamp(1, 8)`，保持静态（不开启弹性扩缩与定时轮换，≥3 核机器恒为 `K=2`，10GbE 零回退）。
    - **WAN（`RTT >= 15ms`，`rtt_k >= 4`）**：有效本地上限 `effective_cap = max(wan_cap, lan_cap)`（1 核 → `2`，2 核及以上 → `4`），`auto_max = min(4, effective_cap)`：
-     - `carrier_pool.elastic = true`（默认）：`initial_k = min_k`（默认 **`2`**，即 1 控制 + 1 数据），`max_k = auto_max`（默认 **`4`**）；运行期按并发（`≥ 8` 活跃流/数据载体持续 2s）或弱网（重传 `≥ 3%` 持续 5s / RTO 持续 2s）异步扩容至 `max_k`，全健康且每剩余载体 `≤ 2` 流持续 5 分钟后单步缩回 `min_k`；
+     - `carrier_pool.elastic = true`（默认）：
+       - **起步与上下界**：≥2 核 `initial_k = min_k` 默认 **`3`**（1 控制 + 2 数据，开局即具备 2 载体并发与热路径避让），1 核维持 **`2`**（1 控制 + 1 数据），`max_k = auto_max` 默认 **`4`**。若仅显式设置 `max_carriers = 2` 而未设 `min_carriers`，默认下界会被 `max_carriers` 钳制为 `2`；如需极致省连接也可显式配置 `min_carriers = 2` 下探回双载体起步。
+       - **按需扩容与迟滞缩容**：运行期按并发（`≥ 2` 活跃流/数据载体持续 2s，成功冷却 `4s`，默认 `K=3→4` 仅需 2s 一步到位）或弱网（重传 `≥ 3%` 持续 5s / RTO 持续 2s）异步扩容至 `max_k`；全健康且每剩余数据载体 `≤ 1` 流持续 5 分钟后单步缩回 `min_k`。注：已建立的活跃 yamux 流不做迁移，冷启动 `t=0` 同时建完的 4 条持久长流首轮分散在初始 2 条数据载体上，`t=2s` 扩出的第 3 条数据载体由后续新流全量利用。
      - `carrier_pool.elastic = false`（或 `RH_CARRIER_ELASTIC=0`）：一键回退为静态 WAN `initial_k = min_k = max_k = auto_max`。
 3. **协议基线兜底**：`default_carriers()` 对所有 TCP 系协议返回 **`2`**（QUIC / KCP 恒为 `1`）。
 4. **服务端上限二次约束**：报到应答回写 `max_carriers`（默认 `8`，钳制 `[1, 8]`），收敛后 `effective_min_k = min_k.min(server_cap).max(1)`、`effective_max_k = max_k.min(server_cap).max(effective_min_k)`、`effective_elastic = elastic && effective_max_k > effective_min_k`。
@@ -36,6 +38,6 @@
 
 ### 兼容性与回滚须知
 
-- **向前兼容**：不含 `[carrier_pool]` 段的旧版 `client.toml` 升级后自动加载最优默认参数（WAN 弹性 `2..4` + 轮换 + Linux `TCP_INFO` 健康探针，LAN 保持静态 `K=2` 零回退）。
+- **向前兼容**：不含 `[carrier_pool]` 段的旧版 `client.toml` 升级后自动加载最优默认参数（WAN 弹性 `3..4`（1 核 `2`） + 轮换 + Linux `TCP_INFO` 健康探针，LAN 保持静态 `K=2` 零回退）。
 - **运行期回退**：新版二进制上只需设置 `carrier_pool.elastic = false` 或环境变量 `RH_CARRIER_ELASTIC=0` 即可一键退回静态 WAN `K=4`；设 `RH_CARRIER_HEALTH_PROBE=0` / `RH_CARRIER_ROTATE=0` 可独立关闭对应子功能。
 - **二进制降级回滚（`<= v0.8.16`）**：因 `ClientConfig` 顶层启用了 `#[serde(deny_unknown_fields)]`，若已在 `client.toml` 中显式写入 `[carrier_pool]` 段且后续需要降级回滚到 `<= v0.8.16` 二进制，启动旧版二进制前**必须先删除或注释 `[carrier_pool]` 段**，否则旧版会在启动解析配置时报错退出。

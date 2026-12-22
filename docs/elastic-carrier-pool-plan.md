@@ -14,6 +14,7 @@
 1. **消除“半死/劣化”TCP 载体长尾卡顿**：在不等待 TCP Keepalive / Yamux Ping 超时断连的前提下，基于 Linux 内核 `TCP_INFO`（直连 TCP 系协议 `tcp/tls/ws/wss` 通用，代理转发见 §1.2 已知限制）快速识别本端发送方向的高重传/RTO 停滞载体：热路径零 syscall 自动避让，WAN 弹性模式下 2–5s 内经弱网扩容（信号 B）拉出新载体分流，单条劣化载体在 5s（Degraded）或 2–5s 连续严重 RTO 退避后（Emergency）执行 **Make-Before-Break** 无损平滑替换；控制宿主自身遭遇持续黑洞时 3s 触发会话级快速重连而非苦等 90s 看门狗。
 2. **对抗运营商长连接静默限速（QoS Aging）**：在 WAN 自动模式下引入带随机抖动的定时/流数轮换（`[30m, 60m]` + `[8000, 12000]` 真实业务流），并严格执行“纯空闲（`streams_served == 0`，不含控制流与报到流）不轮换”的克制原则。
 3. **WAN 按需弹性扩缩容**：将 WAN 自动模式从 `v0.8.16` 的静态 `K=4` 演进为 `K_init=2`（`1 控制 + 1 数据` 强制隔离）起步，按并发流（`≥ 8 流/载体 持续 2s`）或弱网重传/RTO 压力（`≥ 3% 持续 5s` 或 `RTO 持续 2s`，哪怕仅 1 条 STCP 流）弹性扩至 `K_max=4`，全数据载体健康且空闲 5 分钟后平滑缩回 `K_min=2`。
+   > **v0.9.1 方案 2 修订**：详见 [`wan-elastic-threshold-tuning-plan.md`](wan-elastic-threshold-tuning-plan.md)——WAN ≥2 核默认起步调整为 `K_init = 3`（1 控制 + 2 数据，1 核维持 `2`，`min_carriers = 2` 仍可显式下探），并发扩容门槛下调为 `d * 2`（成功冷却 `4s`），缩容门槛收紧为 `d - 1` 严格迟滞死区。
 4. **修补三处前置结构性隐患**：
    - 服务端 `TcpPool`（`crates/rh-server/src/state.rs:908`）在弹出与入池两处执行载体级 + 流级双探活过滤，客户端排空前主动对剩余空闲预热流发 yamux FIN 冲刷，服务端全部 5 处转发入口（TCP 代理 `data.rs:213` + `vhost.rs` 4 处）统一 `START_FORWARD` 写失败限时（≤2s）单次重试，将载体轮换/缩容/掉线导致的死流竞态窗口收窄至极限（仅剩分布式物理不可消除的 ½RTT 瞬态）；
    - 服务端 `YamuxMultiplexerPool::forward_tasks`（`crates/rh-transport/src/mux.rs:2790`）在追加新句柄前惰性回收已退出的 `JoinHandle`，防止长期定时轮换与扩缩容引发无界内存增长；
@@ -312,6 +313,7 @@
 ### 组 3：WAN 弹性扩缩容、配置与运维文档（`R3.*`）
 
 #### `R3.1` WAN `K_init = 2`（1 控制 + 1 数据隔离）定容策略（严守 `shard_workers_for_k` 不变量）
+> **v0.9.1 方案 2 修订**：默认起步由 `2` 调整为 ≥2 核 `K_init = 3`（1 控制 + 2 数据，1 核维持 `2`，且 `min_carriers = None` 时受显式 `max_carriers` 钳制），详见 [`wan-elastic-threshold-tuning-plan.md`](wan-elastic-threshold-tuning-plan.md) `R1.1`。
 - **端到端落点**：
   - `rh-client`：`crates/rh-client/src/session.rs:507-620,980-1015,1295-1345`（`PoolSizingPlan`、`resolve_auto_plan`、`connect_and_run_inner` 控制隔离门控与日志）。
   - `rh-transport`：无需修改 `shard_workers_for_k`（`mux.rs:2183-2225` 保持 round-74 不变量不变：`K > 1` 时每载体恒为 `auto_shard_workers(None).clamp(2, 4)`，不随 `K` 缩减）。
@@ -343,6 +345,7 @@
   - `tests/e2e.sh` 与 `tests/e2e-transports.sh` 的 `pool sizing` 断言零回归。
 
 #### `R3.2` WAN 按需弹性扩缩容状态机（并发 + 弱网重传/RTO 双驱动扩容 + 5min 迟滞缩容）
+> **v0.9.1 方案 2 修订**：信号 A 并发扩容门槛由 `d * 8` 下调至 `d * 2`，成功冷却由 `10s` 调整为 `4s`（失败退避维持 `30s`），缩容门槛由 `(d - 1) * 2` 收紧至 `d - 1` 严格迟滞死区，详见 [`wan-elastic-threshold-tuning-plan.md`](wan-elastic-threshold-tuning-plan.md) `R1.2`/`R1.3`。
 - **端到端落点**：
   - `rh-transport`：`crates/rh-transport/src/mux.rs`（`ElasticPolicy`、`health_watch` 1s 拍扩缩判定、`try_scale_up` 异步 spawn 任务、`try_scale_down`）。
   - DB / Server / API / UI / CLI / i18n：`N/A`。
@@ -447,6 +450,8 @@
 ---
 
 ## 五、施工后实网与性能验证计划（非本阶段执行）
+> **v0.9.1 方案 2 实测基准与门控**：基于 `v0.9.0` 三机 WAN 30ms 实测发现的 4 流冷启动吞吐回退，`v0.9.1` 方案 2 的完整 WAN 30ms + LAN 10GbE 基准门控定义于 [`wan-elastic-threshold-tuning-plan.md`](wan-elastic-threshold-tuning-plan.md) §五。
+
 1. **CI 全平台验证**：推送 `main` 后确认 `test + clippy (linux)`、`编译检查 (windows)`、`cli (go)` 全绿。
 2. **Linux `tc netem` 弱网验证**：
    - 对单条数据载体注入 5% 丢包 / 单流黑洞，验证 2–5s 内信号 B 自动扩容分流、劣化载体平滑 Make-Before-Break 替换，存量长连接零断开、新连接延迟恢复基线；

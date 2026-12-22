@@ -142,7 +142,7 @@ SCode=$(curl -s -X POST "http://127.0.0.1:$API_PORT/api/services" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])' 2>/dev/null || echo "err")
 [ "$SCode" = "0" ]; check $? "创建 TCP 代理（pool_size=4）"
 
-# 3) 启动真实 rh-client（debug-only RH_TEST_CARRIER_TIMING=fast：WAN 弹性 K_init=2 + 50ms tick / 200ms TTL）
+# 3) 启动真实 rh-client（debug-only RH_TEST_CARRIER_TIMING=fast：显式锁定 min/max=2 + 50ms tick / 200ms TTL）
 cat > "$WORK/client.toml" <<EOF
 server_addr = "127.0.0.1:$CTL_PORT"
 protocol = "tcp"
@@ -150,12 +150,16 @@ multiplex = true
 client_id = "$CLIENT_ID"
 secret = "$SECRET"
 log_level = "info"
+
+[carrier_pool]
+min_carriers = 2
+max_carriers = 2
 EOF
 
 RH_TEST_CARRIER_TIMING=fast "$CLIENT" --config "$WORK/client.toml" >"$WORK/client.log" 2>&1 &
 CLI_PID=$!; PIDS+=($CLI_PID)
 
-# 等待客户端完成多载体激活且代理端口可通
+# 等待客户端完成多载体激活且硬断言显式 min/max=2 下探收敛生效
 READY=0
 for _ in $(seq 1 40); do
   if grep -q "pool sizing" "$WORK/client.log" 2>/dev/null; then
@@ -164,7 +168,23 @@ for _ in $(seq 1 40); do
   fi
   sleep 0.1
 done
-[ "$READY" = "1" ]; check $? "真实 rh-client 完成 WAN 弹性多载体池激活"
+SIZING_LINES=$(grep "pool sizing" "$WORK/client.log" 2>/dev/null | python3 -c 'import re,sys; print(re.sub(r"\x1b\[[0-9;]*m", "", sys.stdin.read()), end="")' || true)
+SIZING_OK=0
+if [ "$READY" = "1" ] && [ -n "$SIZING_LINES" ]; then
+  SIZING_OK=1
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    if ! (printf '%s\n' "$line" | grep -q "initial_k=2" \
+      && printf '%s\n' "$line" | grep -q "min_k=2" \
+      && printf '%s\n' "$line" | grep -q "max_k=2" \
+      && printf '%s\n' "$line" | grep -q "elastic=false"); then
+      SIZING_OK=0
+      break
+    fi
+  done <<< "$SIZING_LINES"
+fi
+[ "$SIZING_OK" = "1" ]
+check $? "真实 rh-client 完成 WAN 轮换多载体池激活（显式 min/max=2）"
 
 # 4) 持续并发短连接 + 跨轮换边界预热流验证
 python3 - "$PROXY_PORT" "$WORK/client.log" <<'PY'

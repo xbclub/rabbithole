@@ -2796,7 +2796,9 @@ pub struct PoolTimingConfig {
     pub dial_fail_backoff: Duration,
     /// `redial_loop` 连续 16 次耗尽后的欠额自愈巡检冷却期(生产 60s)。
     pub deficit_exhaust_cooldown: Duration,
-    /// 弹性扩容成功后冷却期(生产 10s,R3.2)。
+    /// 弹性扩容成功后冷却期(生产 4s,R3.2 / v0.9.1)。
+    /// 注:冷却自 `redial().await` 完成后起算,须严格 `> 3s`(推荐 `>= 4s`),以比信号 B RTO
+    /// 第 2 拍扩容到第 5 拍 Degraded 轮换的 3 拍窗口多留 ~1s 调度漂移安全裕量,防 Step 4 抢跑二次扩容。
     pub scale_up_cooldown: Duration,
     /// 弹性扩/缩容后缩容冷却期(生产 60s,R3.2)。
     pub scale_down_cooldown: Duration,
@@ -2816,7 +2818,7 @@ impl Default for PoolTimingConfig {
             emergency_cooldown: Duration::from_secs(5),
             dial_fail_backoff: Duration::from_secs(30),
             deficit_exhaust_cooldown: Duration::from_secs(60),
-            scale_up_cooldown: Duration::from_secs(10),
+            scale_up_cooldown: Duration::from_secs(4),
             scale_down_cooldown: Duration::from_secs(60),
             scale_down_idle_window: Duration::from_secs(300),
         }
@@ -3159,7 +3161,7 @@ struct PoolInner {
     scale_up_cooldown_until_ms: AtomicU64,
     /// 弹性缩容冷却截止时间(相对 `started_at` 毫秒偏移,R3.2)。
     scale_down_cooldown_until_ms: AtomicU64,
-    /// 信号 A 高并发连续拍数(`total_active_forwarding >= d * 8`,R3.2)。
+    /// 信号 A 高并发连续拍数(`total_active_forwarding >= d * 2`,R3.2 / v0.9.1)。
     high_load_streak: AtomicU32,
     /// 缩容全健康低负载持续窗口起点(相对 `started_at` 毫秒偏移;0 = 未在窗口内,R3.2)。
     scale_down_idle_since_ms: AtomicU64,
@@ -4583,7 +4585,7 @@ async fn run_health_watch_tick(inner: &Arc<PoolInner>, do_1s_tick: bool) {
     let _ = try_schedule_scale_down(inner, &policy, &timing).await;
 }
 
-/// R3.2 第 4 步:WAN 弹性扩容判定(信号 A 并发 ≥ d*8 持续 2s;信号 B 单数据载体有活跃流且
+/// R3.2 第 4 步:WAN 弹性扩容判定(信号 A 并发 ≥ d*2 持续 2s;信号 B 单数据载体有活跃流且
 /// 重传 ≥ 3% 持续 5s 或 RTO 持续 2s)。成功命中后持 `TopologyInflightGuard` 异步 `tokio::spawn`
 /// 拨号,绝不阻塞 `health_watch` 主循环。
 async fn try_schedule_scale_up(inner: &Arc<PoolInner>, policy: &RuntimePoolConfig) -> bool {
@@ -4626,7 +4628,7 @@ async fn try_schedule_scale_up(inner: &Arc<PoolInner>, policy: &RuntimePoolConfi
     };
 
     // 每 1s 拍维护信号 A 并发持续计数(即使处于冷却期也准确追踪连续状态)
-    let high_streak = if d_len >= 1 && total_active_fwd >= d_len.saturating_mul(8) {
+    let high_streak = if d_len >= 1 && total_active_fwd >= d_len.saturating_mul(2) {
         inner
             .high_load_streak
             .fetch_add(1, Ordering::Relaxed)
@@ -4751,9 +4753,9 @@ async fn scale_up_one_carrier(
     }
 }
 
-/// R3.2 第 6 步:WAN 弹性缩容判定(全数据载体健康 `penalty==0` 且总活跃流 ≤ `(d-1)*2`
+/// R3.2 第 6 步:WAN 弹性缩容判定(全数据载体健康 `penalty==0` 且总活跃流 ≤ `d-1`
 /// 连续满足 `scale_down_idle_window` 5 分钟,距上次扩/缩 ≥ 60s,每次单步缩 1 条,
-/// 绝不缩掉 `control_host_id` 或最后 1 条数据载体)。
+/// 绝不缩掉 `control_host_id` 或最后 1 条数据载体;按鸽巢原理选出的最小负载受害者必为 0 流空闲载体)。
 async fn try_schedule_scale_down(
     inner: &Arc<PoolInner>,
     policy: &RuntimePoolConfig,
@@ -4792,8 +4794,9 @@ async fn try_schedule_scale_down(
         (active_k, d_len, draining_count, all_healthy, total_fwd)
     };
 
-    // 必须保留至少 min_k 条活跃载体且至少 1 条数据载体(d > 1 才允许缩 1 条)
-    let idle_threshold = d_len.saturating_sub(1).saturating_mul(2);
+    // 必须保留至少 min_k 条活跃载体且至少 1 条数据载体(d > 1 才允许缩 1 条);
+    // 严格迟滞死区:down(d+1) = d < 2d = up(d),杜绝 N=2/4 周期震荡。
+    let idle_threshold = d_len.saturating_sub(1);
     if active_k <= policy.min_k || d_len <= 1 || !all_healthy || total_active_fwd > idle_threshold {
         inner.scale_down_idle_since_ms.store(0, Ordering::Release);
         return false;
@@ -4861,7 +4864,7 @@ async fn try_schedule_scale_down(
                     victim = Some((af, m.created_at, m.clone()));
                 }
             }
-            let thresh_now = data_now.saturating_sub(1).saturating_mul(2);
+            let thresh_now = data_now.saturating_sub(1);
             if active_now > policy.min_k
                 && data_now > 1
                 && draining_now < policy.max_draining
@@ -11148,8 +11151,8 @@ mod carrier_balance_tests {
         pool_deg.shutdown();
     }
 
-    /// R3.2:WAN 弹性扩缩容全场景验证:
-    /// 1) 信号 A(并发):d=1 时 7 流不扩、8 流持续 2 拍扩至 K=3、16 流持续 2 拍扩至 K=4、达 max_k 停止;
+    /// R3.2 / v0.9.1:WAN 弹性扩缩容全场景验证:
+    /// 1) 信号 A(并发):d=1 时 1 流不扩、2 流持续 2 拍扩至 K=3;d=2 时 3 流不扩、4 流持续 2 拍扩至 K=4、达 max_k 停止;
     /// 2) 信号 B(弱网):1 活跃流 + 2% 重传不扩、3% 重传持续 5 拍扩、RTO(retransmits=1)持续 2 拍扩、`health_probe=false` 不扩;
     /// 3) 缩容:全健康低负载持续空闲窗口后单步缩回 min_k=2,绝不缩掉控制宿主或最后 1 条数据载体;
     /// 4) 扩容到 K=3 后杀死 1 条载体,`redial_loop` 读同一 `desired_active_k=3` 补回 K=3。
@@ -11230,17 +11233,15 @@ mod carrier_balance_tests {
         cfg.timing.scale_down_idle_window = Duration::from_millis(40);
         pool.activate_runtime_pool(1, Some(dialer), cfg).await;
 
-        // d=1 时 7 条流:连续 3 拍不得扩容
+        // d=1 时 1 条流:连续 3 拍不得扩容
         let mut streams = Vec::new();
-        for _ in 0..7 {
-            streams.push(pool.open_stream_for(1).await.unwrap());
-        }
+        streams.push(pool.open_stream_for(1).await.unwrap());
         for _ in 0..3 {
             run_health_watch_tick(&pool.inner, true).await;
         }
-        assert_eq!(pool.live_carriers().await, 2, "7 流(< 8)不得扩容");
+        assert_eq!(pool.live_carriers().await, 2, "d=1 时 1 流(< 2)不得扩容");
 
-        // 第 8 条流:第 1 拍不扩,第 2 拍扩至 K=3
+        // 第 2 条流:第 1 拍不扩,第 2 拍扩至 K=3
         streams.push(pool.open_stream_for(1).await.unwrap());
         run_health_watch_tick(&pool.inner, true).await;
         assert_eq!(
@@ -11258,7 +11259,7 @@ mod carrier_balance_tests {
             }
         })
         .await
-        .expect("d=1 8 流持续 2 拍必须扩至 K=3");
+        .expect("d=1 2 流持续 2 拍必须扩至 K=3");
         assert_eq!(pool.inner.desired_active_k.load(Ordering::Acquire), 3);
 
         // 场景 4:扩容到 K=3 后杀死 1 条数据载体,redial_loop 必须按 desired_active_k=3 补回 K=3
@@ -11278,12 +11279,21 @@ mod carrier_balance_tests {
         .await
         .expect("扩容到 K=3 后杀死 1 条载体,redial_loop 必须补回 K=3");
 
-        // d=2 时加到 16 流持续 2 拍 → 扩至 K=4(max_k),再开流也不超过 4
-        while streams.len() < 16 {
-            streams.push(pool.open_stream_for(1).await.unwrap());
-        }
+        // d=2 时加到 3 流:连续 3 拍不得扩容;加到 4 流持续 2 拍 → 扩至 K=4(max_k),再开流也不超过 4
+        streams.push(pool.open_stream_for(1).await.unwrap());
         tokio::time::sleep(Duration::from_millis(5)).await;
+        for _ in 0..3 {
+            run_health_watch_tick(&pool.inner, true).await;
+        }
+        assert_eq!(pool.live_carriers().await, 3, "d=2 时 3 流(< 4)不得扩容");
+
+        streams.push(pool.open_stream_for(1).await.unwrap());
         run_health_watch_tick(&pool.inner, true).await;
+        assert_eq!(
+            pool.live_carriers().await,
+            3,
+            "d=2 4 流仅持续 1 拍不得立即扩容"
+        );
         run_health_watch_tick(&pool.inner, true).await;
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -11294,7 +11304,7 @@ mod carrier_balance_tests {
             }
         })
         .await
-        .expect("d=2 16 流持续 2 拍必须扩至 K=4");
+        .expect("d=2 4 流持续 2 拍必须扩至 K=4");
         for _ in 0..8 {
             streams.push(pool.open_stream_for(1).await.unwrap());
         }
@@ -11517,5 +11527,572 @@ mod carrier_balance_tests {
         );
         drop(st_off);
         pool_off.shutdown();
+    }
+
+    /// R1.2 / R1.3 / R1.4:验证生产默认时序(`scale_up_cooldown=4s`, `dial_fail_backoff=30s`),
+    /// `idle_pooled` 预热流不污染信号 A,全边界严格迟滞死区(N=2/3/4 零震荡、鸽巢受害者 af==0),
+    /// 以及拨号失败严格走 `dial_fail_backoff`(非 `scale_up_cooldown`)。
+    #[tokio::test]
+    async fn r3_2_elastic_hysteresis_deadband_no_oscillation_and_idle_pooled_ignored() {
+        let def = PoolTimingConfig::default();
+        assert_eq!(def.scale_up_cooldown, Duration::from_secs(4));
+        assert_eq!(def.dial_fail_backoff, Duration::from_secs(30));
+
+        let keep_srv = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let make_pair = |keep: &Arc<std::sync::Mutex<Vec<YamuxMultiplexer>>>| {
+            let (c, s) = tokio::io::duplex(128 * 1024);
+            keep.lock().unwrap().push(YamuxMultiplexer::new(
+                Box::new(s),
+                yamux::Mode::Server,
+                128,
+                1,
+            ));
+            YamuxMultiplexer::new_with_probe(
+                Box::new(c),
+                yamux::Mode::Client,
+                128,
+                1,
+                Some(ControllableProbe::new(Some(snap_healthy(20_000)))),
+            )
+        };
+        let ks_dial = keep_srv.clone();
+        let ok_dialer: PoolRedial = Arc::new(move || {
+            let ks = ks_dial.clone();
+            Box::pin(async move {
+                let (c, s) = tokio::io::duplex(128 * 1024);
+                ks.lock().unwrap().push(YamuxMultiplexer::new(
+                    Box::new(s),
+                    yamux::Mode::Server,
+                    128,
+                    1,
+                ));
+                Ok(YamuxMultiplexer::new_with_probe(
+                    Box::new(c),
+                    yamux::Mode::Client,
+                    128,
+                    1,
+                    Some(ControllableProbe::new(Some(snap_healthy(20_000)))),
+                ))
+            })
+        });
+
+        // 1) idle_pooled=4 + active_forwarding=1 不得触发扩容 + K∈[2,4] 全边界死区无震荡
+        let pool = YamuxMultiplexerPool::new_client(
+            vec![make_pair(&keep_srv), make_pair(&keep_srv)],
+            None,
+        );
+        pool.isolate_control_carrier(1);
+        let mut cfg = RuntimePoolConfig::new(2, 8);
+        cfg.is_wan = true;
+        cfg.rotate_enabled = false;
+        cfg.elastic = true;
+        cfg.min_k = 2;
+        cfg.max_k = 4;
+        cfg.timing = fast_timing();
+        cfg.timing.scale_up_cooldown = Duration::from_millis(1);
+        cfg.timing.scale_down_cooldown = Duration::from_millis(1);
+        cfg.timing.scale_down_idle_window = Duration::from_millis(30);
+        pool.activate_runtime_pool(1, Some(ok_dialer.clone()), cfg)
+            .await;
+
+        let mut pooled_idle = Vec::new();
+        for _ in 0..4 {
+            pooled_idle.push(pool.open_stream_for_pooled(1).await.unwrap());
+        }
+        let mut active = vec![pool.open_stream_for(1).await.unwrap()];
+        {
+            let ms = pool.inner.members.read().await;
+            let data_m = ms.iter().find(|m| m.id != 1).expect("data carrier");
+            assert_eq!(
+                data_m.idle_pooled(),
+                4,
+                "前置条件:预热流应计入 data carrier 的 idle_pooled"
+            );
+            assert_eq!(
+                data_m.active_forwarding(),
+                1,
+                "前置条件:活跃流应计入 data carrier 的 active_forwarding"
+            );
+        }
+        for _ in 0..5 {
+            run_health_watch_tick(&pool.inner, true).await;
+        }
+        assert_eq!(
+            pool.live_carriers().await,
+            2,
+            "idle_pooled=4 + active_forwarding=1 绝不得触发信号 A 扩容"
+        );
+        drop(pooled_idle);
+
+        // N=2 → 扩至 K=3;随后在 K=3(d=2) 下保持 N=2 超过 2×空闲窗口:不得缩回 K=2 也不得再扩
+        active.push(pool.open_stream_for(1).await.unwrap());
+        run_health_watch_tick(&pool.inner, true).await;
+        run_health_watch_tick(&pool.inner, true).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pool.live_carriers().await != 3
+                || pool.inner.topology_inflight.load(Ordering::Acquire)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("N=2 必须扩至 K=3");
+        for _ in 0..3 {
+            run_health_watch_tick(&pool.inner, true).await;
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            run_health_watch_tick(&pool.inner, true).await;
+            assert_eq!(pool.inner.desired_active_k.load(Ordering::Acquire), 3);
+            assert_eq!(pool.live_carriers().await, 3, "K=3 保持 N=2 严禁震荡缩回");
+        }
+
+        // 扩至 K=4(N=4),随后降至 N=3 在 K=4(d=3) 超过 2×窗口:严禁缩容
+        active.push(pool.open_stream_for(1).await.unwrap());
+        active.push(pool.open_stream_for(1).await.unwrap());
+        run_health_watch_tick(&pool.inner, true).await;
+        run_health_watch_tick(&pool.inner, true).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pool.live_carriers().await != 4
+                || pool.inner.topology_inflight.load(Ordering::Acquire)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("N=4 必须扩至 K=4");
+        active.pop(); // N=3
+        for _ in 0..2 {
+            run_health_watch_tick(&pool.inner, true).await;
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            run_health_watch_tick(&pool.inner, true).await;
+            assert_eq!(pool.inner.desired_active_k.load(Ordering::Acquire), 4);
+            assert_eq!(
+                pool.live_carriers().await,
+                4,
+                "K=4(d=3) 下 N=3 在迟滞死区内不得缩容"
+            );
+        }
+
+        // 降至 N=2(<= d-1 = 2):满窗口后单步缩回 K=3,且按鸽巢原理被选受害者 active_forwarding == 0
+        active.pop(); // N=2
+        run_health_watch_tick(&pool.inner, true).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        run_health_watch_tick(&pool.inner, true).await;
+        assert_eq!(pool.inner.desired_active_k.load(Ordering::Acquire), 3);
+        {
+            let ms = pool.inner.members.read().await;
+            let draining: Vec<_> = ms.iter().filter(|m| m.is_draining()).collect();
+            assert_eq!(draining.len(), 1);
+            assert_eq!(
+                draining[0].active_forwarding(),
+                0,
+                "鸽巢原理:d=3 承载 N=2 时缩容受害者必为 0 流空闲载体"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        run_health_watch_tick(&pool.inner, false).await;
+        assert_eq!(pool.live_carriers().await, 3);
+        // 继续保持 N=2 超过 2×窗口:稳定停在 K=3(不缩回 K=2 也不回扩 K=4)
+        for _ in 0..2 {
+            run_health_watch_tick(&pool.inner, true).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            run_health_watch_tick(&pool.inner, true).await;
+            assert_eq!(pool.inner.desired_active_k.load(Ordering::Acquire), 3);
+            assert_eq!(pool.live_carriers().await, 3);
+        }
+
+        // 降至 N=1(<= d-1 = 1):满窗口后单步缩回 K=2(min_k),控制宿主=1 始终存活
+        active.pop(); // N=1
+        run_health_watch_tick(&pool.inner, true).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        run_health_watch_tick(&pool.inner, true).await;
+        assert_eq!(pool.inner.desired_active_k.load(Ordering::Acquire), 2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        run_health_watch_tick(&pool.inner, false).await;
+        let ids = pool.live_member_ids().await;
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&1));
+        drop(active);
+        pool.shutdown();
+
+        // 2) 默认方案 2 K∈[3,4]:N=3 不扩,N=4 一步 2 拍扩至 K=4,N=2 缩回 min_k=3 止步
+        let pool3 = YamuxMultiplexerPool::new_client(
+            vec![
+                make_pair(&keep_srv),
+                make_pair(&keep_srv),
+                make_pair(&keep_srv),
+            ],
+            None,
+        );
+        pool3.isolate_control_carrier(1);
+        let mut cfg3 = RuntimePoolConfig::new(3, 8);
+        cfg3.is_wan = true;
+        cfg3.rotate_enabled = false;
+        cfg3.elastic = true;
+        cfg3.min_k = 3;
+        cfg3.max_k = 4;
+        cfg3.timing = fast_timing();
+        cfg3.timing.scale_up_cooldown = Duration::from_millis(1);
+        cfg3.timing.scale_down_cooldown = Duration::from_millis(1);
+        cfg3.timing.scale_down_idle_window = Duration::from_millis(30);
+        pool3.activate_runtime_pool(1, Some(ok_dialer), cfg3).await;
+        let mut s3 = Vec::new();
+        for _ in 0..3 {
+            s3.push(pool3.open_stream_for(1).await.unwrap());
+        }
+        for _ in 0..3 {
+            run_health_watch_tick(&pool3.inner, true).await;
+        }
+        assert_eq!(pool3.live_carriers().await, 3, "K_init=3(d=2) 下 3 流不扩");
+        s3.push(pool3.open_stream_for(1).await.unwrap());
+        run_health_watch_tick(&pool3.inner, true).await;
+        run_health_watch_tick(&pool3.inner, true).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pool3.live_carriers().await != 4
+                || pool3.inner.topology_inflight.load(Ordering::Acquire)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("K_init=3 下 4 流持续 2 拍必须一步扩至 K=4");
+        s3.truncate(2); // N=2 → 缩回 min_k=3 后不再继续缩
+        run_health_watch_tick(&pool3.inner, true).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        run_health_watch_tick(&pool3.inner, true).await;
+        assert_eq!(pool3.inner.desired_active_k.load(Ordering::Acquire), 3);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        run_health_watch_tick(&pool3.inner, false).await;
+        assert_eq!(pool3.live_carriers().await, 3);
+        assert!(
+            pool3.live_member_ids().await.contains(&1),
+            "缩容回 min_k=3 后控制宿主=1 必须始终存活"
+        );
+        s3.clear();
+        run_health_watch_tick(&pool3.inner, true).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        run_health_watch_tick(&pool3.inner, true).await;
+        assert_eq!(
+            pool3.inner.desired_active_k.load(Ordering::Acquire),
+            3,
+            "已达 min_k=3 后即使空闲也不得再缩"
+        );
+        pool3.shutdown();
+
+        // 3) 失败退避独立验证:显式拉开 scale_up_cooldown=10ms 与 dial_fail_backoff=500ms 差值
+        let dial_calls = Arc::new(AtomicUsize::new(0));
+        let dc_c = dial_calls.clone();
+        let fail_dialer: PoolRedial = Arc::new(move || {
+            let dc = dc_c.clone();
+            Box::pin(async move {
+                dc.fetch_add(1, Ordering::AcqRel);
+                Err(std::io::Error::other("simulated dial failure"))
+            })
+        });
+        let pool_f = YamuxMultiplexerPool::new_client(
+            vec![make_pair(&keep_srv), make_pair(&keep_srv)],
+            None,
+        );
+        pool_f.isolate_control_carrier(1);
+        let mut cfg_f = RuntimePoolConfig::new(2, 8);
+        cfg_f.is_wan = true;
+        cfg_f.rotate_enabled = false;
+        cfg_f.elastic = true;
+        cfg_f.min_k = 2;
+        cfg_f.max_k = 4;
+        cfg_f.timing = fast_timing();
+        cfg_f.timing.scale_up_cooldown = Duration::from_millis(10);
+        cfg_f.timing.dial_fail_backoff = Duration::from_millis(500);
+        pool_f
+            .activate_runtime_pool(1, Some(fail_dialer), cfg_f)
+            .await;
+        let _f1 = pool_f.open_stream_for(1).await.unwrap();
+        let _f2 = pool_f.open_stream_for(1).await.unwrap();
+        run_health_watch_tick(&pool_f.inner, true).await;
+        run_health_watch_tick(&pool_f.inner, true).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while dial_calls.load(Ordering::Acquire) < 1
+                || pool_f.inner.topology_inflight.load(Ordering::Acquire)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("首次失败拨号应完成");
+        // 跨过 scale_up_cooldown(10ms) 但仍在 dial_fail_backoff(500ms) 内:不得重试
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        for _ in 0..3 {
+            run_health_watch_tick(&pool_f.inner, true).await;
+        }
+        assert_eq!(
+            dial_calls.load(Ordering::Acquire),
+            1,
+            "失败拨号必须受 dial_fail_backoff(500ms) 拦阻而非 scale_up_cooldown(10ms)"
+        );
+        pool_f.shutdown();
+    }
+
+    /// R1.2 / R1.4:信号 B 与 `4s` 冷却两类耦合回归验证:
+    /// (i) 持续 3.5% 中度重传(`raw_penalty=1`, `degraded_streak=0`)在冷却期满后步进扩至 max_k,
+    ///     且 `penalty==1` 期间受 `all_healthy` 保护不缩容;
+    /// (ii) 前置拓扑 `initial_k=2, min_k=2, max_k=4, server_cap=8`(确保第 5 拍时 `active_k=3 < max_k`),
+    ///      持续单次 RTO(`retransmits=1`, `penalty=2`, `degraded_streak` 递进至 5)按比例缩放并留裕量
+    ///      (`20ms/拍`, `scale_up_cooldown=120ms > 3×20ms`,留 60ms 调度裕量)推进:第 2 拍首次扩容至 K=3 后,
+    ///      第 5 拍由 Degraded 轮换接管将劣化载体置 Draining,Step 4 不抢跑二次扩容。
+    #[tokio::test]
+    async fn r3_2_signal_b_retrans_and_rto_cooldown_coupling() {
+        let keep_srv = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let make_dialer = |keep: Arc<std::sync::Mutex<Vec<YamuxMultiplexer>>>| -> PoolRedial {
+            Arc::new(move || {
+                let ks = keep.clone();
+                Box::pin(async move {
+                    let (c, s) = tokio::io::duplex(64 * 1024);
+                    ks.lock().unwrap().push(YamuxMultiplexer::new(
+                        Box::new(s),
+                        yamux::Mode::Server,
+                        64,
+                        1,
+                    ));
+                    Ok(YamuxMultiplexer::new_with_probe(
+                        Box::new(c),
+                        yamux::Mode::Client,
+                        64,
+                        1,
+                        Some(ControllableProbe::new(Some(snap_healthy(20_000)))),
+                    ))
+                })
+            })
+        };
+
+        // ── (i) 3.5% 中度重传(raw_penalty=1, degraded_streak=0):步进扩至 max_k 且不缩容 ──
+        let p_mid = ControllableProbe::new(Some(crate::tcp_probe::TcpInfoSnapshot {
+            rtt_us: 20_000,
+            total_retrans: 0,
+            data_segs_out: 200,
+            state: 1,
+            ..Default::default()
+        }));
+        let (c1, s1) = tokio::io::duplex(64 * 1024);
+        let (c2, s2) = tokio::io::duplex(64 * 1024);
+        keep_srv.lock().unwrap().push(YamuxMultiplexer::new(
+            Box::new(s1),
+            yamux::Mode::Server,
+            64,
+            1,
+        ));
+        keep_srv.lock().unwrap().push(YamuxMultiplexer::new(
+            Box::new(s2),
+            yamux::Mode::Server,
+            64,
+            1,
+        ));
+        let pool_mid = YamuxMultiplexerPool::new_client(
+            vec![
+                YamuxMultiplexer::new_with_probe(
+                    Box::new(c1),
+                    yamux::Mode::Client,
+                    64,
+                    1,
+                    Some(ControllableProbe::new(Some(snap_healthy(20_000)))),
+                ),
+                YamuxMultiplexer::new_with_probe(
+                    Box::new(c2),
+                    yamux::Mode::Client,
+                    64,
+                    1,
+                    Some(p_mid.clone()),
+                ),
+            ],
+            None,
+        );
+        pool_mid.isolate_control_carrier(1);
+        let mut cfg_mid = RuntimePoolConfig::new(2, 8);
+        cfg_mid.is_wan = true;
+        cfg_mid.rotate_enabled = false;
+        cfg_mid.elastic = true;
+        cfg_mid.min_k = 2;
+        cfg_mid.max_k = 4;
+        cfg_mid.timing = fast_timing();
+        cfg_mid.timing.scale_up_cooldown = Duration::from_millis(15);
+        cfg_mid.timing.scale_down_cooldown = Duration::from_millis(1);
+        cfg_mid.timing.scale_down_idle_window = Duration::from_millis(20);
+        pool_mid
+            .activate_runtime_pool(1, Some(make_dialer(keep_srv.clone())), cfg_mid)
+            .await;
+        let _st_mid = pool_mid.open_stream_for(1).await.unwrap();
+        run_health_watch_tick(&pool_mid.inner, true).await; // 基线拍
+        let (mut segs, mut retr) = (200u32, 0u32);
+        // 5 拍 3.5%(7/200) → 第 5 拍扩至 K=3
+        for _ in 0..5 {
+            segs += 200;
+            retr += 7;
+            p_mid.set(Some(crate::tcp_probe::TcpInfoSnapshot {
+                rtt_us: 20_000,
+                total_retrans: retr,
+                data_segs_out: segs,
+                state: 1,
+                ..Default::default()
+            }));
+            run_health_watch_tick(&pool_mid.inner, true).await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pool_mid.live_carriers().await != 3
+                || pool_mid.inner.topology_inflight.load(Ordering::Acquire)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("3.5% 重传持续 5 拍应扩至 K=3");
+        // 等冷却满后继续 1 拍 3.5% → 步进扩至 max_k=4
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        segs += 200;
+        retr += 7;
+        p_mid.set(Some(crate::tcp_probe::TcpInfoSnapshot {
+            rtt_us: 20_000,
+            total_retrans: retr,
+            data_segs_out: segs,
+            state: 1,
+            ..Default::default()
+        }));
+        run_health_watch_tick(&pool_mid.inner, true).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pool_mid.live_carriers().await != 4
+                || pool_mid.inner.topology_inflight.load(Ordering::Acquire)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("持续 3.5% 重传冷却后应步进扩至 max_k=4");
+        // penalty==1 期间即使仅 1 流且真实跨过完整 scale_down_idle_window(20ms) 两拍,
+        // 仍受 all_healthy 保护不得启表、不得缩容
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            segs += 200;
+            retr += 7;
+            p_mid.set(Some(crate::tcp_probe::TcpInfoSnapshot {
+                rtt_us: 20_000,
+                total_retrans: retr,
+                data_segs_out: segs,
+                state: 1,
+                ..Default::default()
+            }));
+            run_health_watch_tick(&pool_mid.inner, true).await;
+            assert_eq!(
+                pool_mid
+                    .inner
+                    .scale_down_idle_since_ms
+                    .load(Ordering::Acquire),
+                0,
+                "penalty==1 期间 all_healthy==false,不得启动空闲缩容计时"
+            );
+            assert_eq!(pool_mid.inner.desired_active_k.load(Ordering::Acquire), 4);
+        }
+        pool_mid.shutdown();
+
+        // ── (ii) 单次 RTO(retransmits=1, penalty=2):第 2 拍扩容后第 5 拍由 Degraded 轮换接管,不抢跑二次扩容 ──
+        let p_rto = ControllableProbe::new(Some(snap_healthy(20_000)));
+        let (cr1, sr1) = tokio::io::duplex(64 * 1024);
+        let (cr2, sr2) = tokio::io::duplex(64 * 1024);
+        keep_srv.lock().unwrap().push(YamuxMultiplexer::new(
+            Box::new(sr1),
+            yamux::Mode::Server,
+            64,
+            1,
+        ));
+        keep_srv.lock().unwrap().push(YamuxMultiplexer::new(
+            Box::new(sr2),
+            yamux::Mode::Server,
+            64,
+            1,
+        ));
+        let pool_rto = YamuxMultiplexerPool::new_client(
+            vec![
+                YamuxMultiplexer::new_with_probe(
+                    Box::new(cr1),
+                    yamux::Mode::Client,
+                    64,
+                    1,
+                    Some(ControllableProbe::new(Some(snap_healthy(20_000)))),
+                ),
+                YamuxMultiplexer::new_with_probe(
+                    Box::new(cr2),
+                    yamux::Mode::Client,
+                    64,
+                    1,
+                    Some(p_rto.clone()),
+                ),
+            ],
+            None,
+        );
+        pool_rto.isolate_control_carrier(1);
+        let mut cfg_rto = RuntimePoolConfig::new(2, 8);
+        cfg_rto.is_wan = true;
+        cfg_rto.rotate_enabled = false;
+        cfg_rto.elastic = true;
+        cfg_rto.min_k = 2;
+        cfg_rto.max_k = 4; // 确保第 5 拍 active_k=3 < max_k=4,真实测试冷却拦截而非撞顶
+        cfg_rto.timing = fast_timing();
+        cfg_rto.timing.scale_up_cooldown = Duration::from_millis(120); // 对应生产 4s(> 3 拍 60ms,留 60ms 调度裕量)
+        cfg_rto.timing.rotate_cooldown = Duration::from_millis(1);
+        pool_rto
+            .activate_runtime_pool(1, Some(make_dialer(keep_srv.clone())), cfg_rto)
+            .await;
+        let _st_rto = pool_rto.open_stream_for(1).await.unwrap();
+        run_health_watch_tick(&pool_rto.inner, true).await; // 基线拍
+
+        // 注入持续 retransmits=1(penalty=2,非 Emergency),每拍真实推进 20ms
+        p_rto.set(Some(crate::tcp_probe::TcpInfoSnapshot {
+            rtt_us: 20_000,
+            retransmits: 1,
+            state: 1,
+            ..Default::default()
+        }));
+        // 第 1 拍:rto_streak=1, degraded_streak=1
+        run_health_watch_tick(&pool_rto.inner, true).await;
+        assert_eq!(pool_rto.inner.desired_active_k.load(Ordering::Acquire), 2);
+        // 第 2 拍:rto_streak=2 → 触发信号 B 首次扩容至 K=3(并设 120ms 冷却)
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        run_health_watch_tick(&pool_rto.inner, true).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pool_rto.live_carriers().await != 3
+                || pool_rto.inner.topology_inflight.load(Ordering::Acquire)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("RTO 第 2 拍必须触发首次扩容至 K=3");
+        assert_eq!(pool_rto.inner.desired_active_k.load(Ordering::Acquire), 3);
+
+        // 第 3、4、5 拍(每拍 20ms,累计 ~60ms < 120ms 冷却):
+        // 第 5 拍 degraded_streak==5,Step 4 必须被冷却拦截并由 Step 5 Degraded 轮换将 member_id=2 置 Draining
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            run_health_watch_tick(&pool_rto.inner, true).await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let is_draining = pool_rto
+                    .inner
+                    .members
+                    .read()
+                    .await
+                    .iter()
+                    .any(|m| m.id == 2 && m.is_draining());
+                if is_draining {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("第 5 拍必须由 Degraded 轮换接管将劣化载体 member_id=2 置 Draining");
+        assert_eq!(
+            pool_rto.inner.desired_active_k.load(Ordering::Acquire),
+            3,
+            "冷却覆盖第 5 拍时 Step 4 绝不得抢跑二次扩容至 4"
+        );
+        pool_rto.shutdown();
     }
 }

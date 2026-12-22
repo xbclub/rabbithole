@@ -502,7 +502,7 @@ impl ClientSession {
 /// (round-77),最后协议基线。服务端上限在报到后收敛,K 恒在 [1,8]。
 ///
 /// round-77:自动路径改为按**实测 RTT** 决定 K(而不是恒 1)。依据是
-/// R3.1 多载体池结构化定容计划（区分 LAN 静态双载体与 WAN 弹性自愈起步 `K_init=2`）。
+/// R3.1 多载体池结构化定容计划（区分 LAN 静态双载体与 WAN 弹性自愈起步：≥2 核 `K_init=3`、1 核 `2`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PoolSizingPlan {
     pub initial_k: usize,
@@ -632,7 +632,7 @@ pub(crate) async fn initial_k_for_async(
 /// - QUIC/KCP 与非 multiplex：恒 `1/1/1`, `is_wan=false, elastic=false`（跳过 RTT 探针）；
 /// - 显式 `mux_pool_size = Some(n)`：固定 `K = n.clamp(1, 8)`, `is_wan=false, elastic=false`（跳过 RTT 探针）；
 /// - 自动路径（`None`）：探测 RTT，LAN（`rtt_k < 4`）保持静态 `K`；WAN（`rtt_k >= 4`）在
-///   `carrier_pool.elastic == true` 时以 `min_k`（默认 `2`，1 控制 + 1 数据）起步并弹性扩至 `max_k`（默认 `min(4, effective_cap)`）。
+///   `carrier_pool.elastic == true` 时以 `min_k`（≥2 核默认 `3`，1 控制 + 2 数据；1 核为 `2`，1 控制 + 1 数据；显式 `max_carriers` 可钳制默认下界）起步并弹性扩至 `max_k`（默认 `min(4, effective_cap)`）。
 pub(crate) async fn sizing_plan_for_with_caps(
     cfg: &ClientConfig,
     protocol: rh_transport::Protocol,
@@ -702,9 +702,13 @@ pub(crate) fn resolve_auto_plan(
     let effective_cap = wan_cap.max(lan_cap);
     let auto_max = 4usize.min(effective_cap).clamp(1, 8);
     if cp.elastic {
+        let default_min = 3usize.min(effective_cap);
         let min_k = cp
             .min_carriers
-            .unwrap_or_else(|| 2usize.min(effective_cap))
+            .unwrap_or_else(|| match cp.max_carriers {
+                Some(explicit_max) => default_min.min(explicit_max),
+                None => default_min,
+            })
             .clamp(1, 8);
         let max_k = cp
             .max_carriers
@@ -1026,7 +1030,7 @@ fn compare_announced_cert(
 /// 校验**每一条**载体的对端证书都与下发证书一致。
 ///
 /// 修前只校验控制载体:`connect_pool` 为 K 条载体各做一次独立 TLS 握手
-/// (默认 K=2),而 `peer_cert_sink` 是 `OnceLock` 只留首次写入 —— 附加载体
+/// (LAN 默认 K=2, WAN ≥2 核默认 K_init=3),而 `peer_cert_sink` 是 `OnceLock` 只留首次写入 —— 附加载体
 /// 的证书无人比对。中间人可**只截断附加载体**,控制流照常工作、不会察觉,
 /// 而落到该载体上的数据已明文可读。
 ///
@@ -1481,7 +1485,7 @@ async fn connect_and_run_inner(
         // ★并发报到。
         //
         // 修前逐条 `open_stream_tagged` → 写 HELLO → 等 ACK(最多 2s),
-        // K 条载体串行累加。`initial_k` 默认 2,但 RTT ≥ 15ms 时可达 4;
+        // K 条载体串行累加。`initial_k` 在 LAN 默认 2、WAN ≥2 核默认 3,显式配置可达 8;
         // 一条卡住就拖住后续所有载体,进而拖住整个会话建立 —— 这是
         // **连接建立路径**,直接决定重连速度。
         //
@@ -2863,7 +2867,7 @@ mod sizing_tests {
         );
         assert!(!lan_8c.control_isolated(2), "LAN K=2 绝不隔离控制载体");
 
-        // 2) WAN (rtt_k >= 4) + elastic=true: 起步 K_init=2 (1 控制 + 1 数据立即隔离)
+        // 2) WAN (rtt_k >= 4) + elastic=true: 1 核 K=2 (1 控制 + 1 数据), ≥2 核默认 K_init=3 (1 控制 + 2 数据)
         // 1 核(lan_cap=1, wan_cap=2): min=2, max=2, elastic=false, K=2 仍隔离控制载体
         let wan_1c = resolve_auto_plan(4, 2, 1, 2, &cp_elastic);
         assert_eq!(
@@ -2879,7 +2883,7 @@ mod sizing_tests {
         );
         assert!(wan_1c.control_isolated(2), "1 核 WAN K=2 必须隔离控制载体");
         assert!(!wan_1c.control_isolated(1));
-        // 2 核(lan_cap=1, wan_cap=4): 起步 2, 弹性 2..=4
+        // 2 核(lan_cap=1, wan_cap=4): 起步 3 (1 控 + 2 数), 弹性 3..=4
         let wan_2c = resolve_auto_plan(4, 2, 1, 4, &cp_elastic);
         assert_eq!(
             (
@@ -2890,10 +2894,11 @@ mod sizing_tests {
                 wan_2c.is_wan,
                 wan_2c.elastic
             ),
-            (2, 2, 4, 4, true, true)
+            (3, 3, 4, 4, true, true)
         );
+        assert!(wan_2c.control_isolated(3));
         assert!(wan_2c.control_isolated(2));
-        // 8 核(lan_cap=7, wan_cap=4): 起步 2, 弹性 2..=4(effective_cap=7)
+        // 8 核(lan_cap=7, wan_cap=4): 起步 3 (1 控 + 2 数), 弹性 3..=4(effective_cap=7)
         let wan_8c = resolve_auto_plan(4, 2, 7, 4, &cp_elastic);
         assert_eq!(
             (
@@ -2904,13 +2909,14 @@ mod sizing_tests {
                 wan_8c.is_wan,
                 wan_8c.elastic
             ),
-            (2, 2, 4, 7, true, true)
+            (3, 3, 4, 7, true, true)
         );
-        // 服务端 cap 二次约束矩阵(server_cap=1/2/3/8)
+        // 服务端 cap 二次约束矩阵(server_cap=1/2/3/4/8)
         assert_eq!(wan_8c.effective_bounds(1), (1, 1, false));
         assert_eq!(wan_8c.effective_bounds(2), (2, 2, false));
-        assert_eq!(wan_8c.effective_bounds(3), (2, 3, true));
-        assert_eq!(wan_8c.effective_bounds(8), (2, 4, true));
+        assert_eq!(wan_8c.effective_bounds(3), (3, 3, false));
+        assert_eq!(wan_8c.effective_bounds(4), (3, 4, true));
+        assert_eq!(wan_8c.effective_bounds(8), (3, 4, true));
 
         // 3) WAN + elastic=false: 一键回退静态 WAN K=auto_max
         let wan_static_2c = resolve_auto_plan(4, 2, 1, 4, &cp_static);
@@ -2925,7 +2931,75 @@ mod sizing_tests {
             (4, 4, 4, true, false)
         );
 
-        // 3b) WAN + 显式 min_carriers / max_carriers 覆盖矩阵(R3.1)
+        // 3b) WAN + 显式 min_carriers / max_carriers 覆盖与显式上限钳制矩阵(R3.1 / v0.9.1 方案 2)
+        // 仅设 max_carriers=2 时必须钳制默认 min_k=3 → 2,绝不反向抬升用户显式上限
+        let cp_max2 = crate::config::CarrierPoolConfig {
+            min_carriers: None,
+            max_carriers: Some(2),
+            ..Default::default()
+        };
+        let p_max2 = resolve_auto_plan(4, 2, 7, 4, &cp_max2);
+        assert_eq!(
+            (
+                p_max2.initial_k,
+                p_max2.min_k,
+                p_max2.max_k,
+                p_max2.is_wan,
+                p_max2.elastic
+            ),
+            (2, 2, 2, true, false)
+        );
+        // 仅设 max_carriers=3 时收敛为固定 3
+        let cp_max3 = crate::config::CarrierPoolConfig {
+            min_carriers: None,
+            max_carriers: Some(3),
+            ..Default::default()
+        };
+        let p_max3 = resolve_auto_plan(4, 2, 7, 4, &cp_max3);
+        assert_eq!(
+            (
+                p_max3.initial_k,
+                p_max3.min_k,
+                p_max3.max_k,
+                p_max3.is_wan,
+                p_max3.elastic
+            ),
+            (3, 3, 3, true, false)
+        );
+        // 仅设 max_carriers=4 → (3, 3, 4, true, true)
+        let cp_max4 = crate::config::CarrierPoolConfig {
+            min_carriers: None,
+            max_carriers: Some(4),
+            ..Default::default()
+        };
+        let p_max4 = resolve_auto_plan(4, 2, 7, 4, &cp_max4);
+        assert_eq!(
+            (
+                p_max4.initial_k,
+                p_max4.min_k,
+                p_max4.max_k,
+                p_max4.is_wan,
+                p_max4.elastic
+            ),
+            (3, 3, 4, true, true)
+        );
+        // 显式 min_carriers=2 下探省连接 → (2, 2, 4, true, true)
+        let cp_min2 = crate::config::CarrierPoolConfig {
+            min_carriers: Some(2),
+            max_carriers: None,
+            ..Default::default()
+        };
+        let p_min2 = resolve_auto_plan(4, 2, 7, 4, &cp_min2);
+        assert_eq!(
+            (
+                p_min2.initial_k,
+                p_min2.min_k,
+                p_min2.max_k,
+                p_min2.is_wan,
+                p_min2.elastic
+            ),
+            (2, 2, 4, true, true)
+        );
         let cp_min3_max4 = crate::config::CarrierPoolConfig {
             min_carriers: Some(3),
             max_carriers: Some(4),
@@ -2957,16 +3031,16 @@ mod sizing_tests {
             max_carriers: Some(6),
             ..Default::default()
         };
-        let p_2_6 = resolve_auto_plan(4, 2, 7, 4, &cp_max6);
+        let p_3_6 = resolve_auto_plan(4, 2, 7, 4, &cp_max6);
         assert_eq!(
             (
-                p_2_6.initial_k,
-                p_2_6.min_k,
-                p_2_6.max_k,
-                p_2_6.is_wan,
-                p_2_6.elastic
+                p_3_6.initial_k,
+                p_3_6.min_k,
+                p_3_6.max_k,
+                p_3_6.is_wan,
+                p_3_6.elastic
             ),
-            (2, 2, 6, true, true)
+            (3, 3, 6, true, true)
         );
 
         // 4) 显式 mux_pool_size=3: is_wan=false, elastic=false, final_k=3 仍隔离控制载体, final_k=2 不隔离
@@ -2997,12 +3071,12 @@ mod sizing_tests {
         cfg_off.carrier_pool.rotate_max_secs = 900;
         cfg_off.carrier_pool.rotate_min_streams = 1000;
         cfg_off.carrier_pool.rotate_max_streams = 2000;
-        let rcfg = build_runtime_pool_config(&cfg_off, false, &wan_8c, 2, 8);
+        let rcfg = build_runtime_pool_config(&cfg_off, false, &wan_8c, 3, 8);
         assert!(rcfg.is_wan);
         assert!(!rcfg.health_probe);
         assert!(!rcfg.rotate_enabled);
         assert!(rcfg.elastic);
-        assert_eq!((rcfg.min_k, rcfg.max_k), (2, 4));
+        assert_eq!((rcfg.min_k, rcfg.max_k), (3, 4));
         assert_eq!(rcfg.rotate_min_lifetime, Duration::from_secs(600));
         assert_eq!(rcfg.rotate_max_lifetime, Duration::from_secs(900));
         assert_eq!(
@@ -3011,7 +3085,7 @@ mod sizing_tests {
         );
         // proxy_url 启用时即使 health_probe=true 也强制关闭探针
         let cfg_on = ClientConfig::default();
-        let rcfg_proxy = build_runtime_pool_config(&cfg_on, true, &wan_8c, 2, 8);
+        let rcfg_proxy = build_runtime_pool_config(&cfg_on, true, &wan_8c, 3, 8);
         assert!(!rcfg_proxy.health_probe);
         assert!(rcfg_proxy.rotate_enabled);
     }

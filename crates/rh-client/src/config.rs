@@ -34,9 +34,9 @@ pub struct CarrierPoolConfig {
     pub rotate_min_streams: u64,
     /// 累计业务流数轮换随机上界。
     pub rotate_max_streams: u64,
-    /// 是否在 WAN 自动模式下启用按需弹性扩缩容（默认起步 `K_init=2`，上限 `min(4, effective_cap)`）。
+    /// 是否在 WAN 自动模式下启用按需弹性扩缩容（≥2 核默认起步 `K_init=3`、1 核起步 `2`，上限 `min(4, effective_cap)`）。
     pub elastic: bool,
-    /// WAN 弹性最小活跃载体数覆盖（显式设置须在 `2..=8`；`None` 默认 WAN 自动 `2`）。
+    /// WAN 弹性最小活跃载体数覆盖（显式设置须在 `2..=8`；`None` 时 ≥2 核默认 `3`、1 核为 `2`，且受显式 `max_carriers` 钳制；可显式设 `2` 极致省连接）。
     pub min_carriers: Option<usize>,
     /// WAN 弹性最大活跃载体数覆盖（显式设置须在 `2..=8`；`None` 默认 WAN 自动 `min(4, effective_cap)`）。
     pub max_carriers: Option<usize>,
@@ -71,7 +71,7 @@ pub struct ClientConfig {
     pub relay_mode: String,
     /// 多载体池规模(round-10 / R3.1)。三态语义:
     /// - `None`(默认):自动定容 = 协议基线(TCP 系 2 / QUIC,KCP 1)+ RTT 自适应
-    ///   (LAN `<15ms` 静态双载体 K=2;WAN `>=15ms` 默认弹性起步 K_init=2,按需扩至
+    ///   (LAN `<15ms` 静态双载体 K=2;WAN `>=15ms` 默认弹性起步 ≥2 核 K_init=3、1 核 K=2,按需扩至
     ///   `min(4, effective_cap)` 并在空闲后缩回)→ 按本地与服务端 `max_carriers` 收敛,
     ///   最终钳制 [1,8];
     /// - `Some(1)`:强制单载体(不建池);
@@ -464,7 +464,7 @@ pub(crate) fn detect_hardware_cap() -> usize {
 /// 广域网(RTT >= 15ms)自动载体上限:广域网多载体的核心收益是独立 TCP
 /// 拥塞窗口与规避单连接丢包队头阻塞,与网卡 RX 队列数无关;每载体分片
 /// Worker 按 `shard_workers_for_k`(round-74:K>1 恒 `clamp(2, 4)`)保持
-/// 稳定不随 K 线性膨胀,且 WAN 弹性模式下以 K_init=2 起步按需扩至上限。
+/// 稳定不随 K 线性膨胀,且 WAN 弹性模式下 ≥2 核以 K_init=3(1 核以 2)起步按需扩至上限。
 /// 仅对单核极小机器收紧到 2,2 核及以上放行至 4。
 pub(crate) fn detect_wan_cap() -> usize {
     detect_wan_cap_with(
@@ -1246,7 +1246,7 @@ secret = "super-secret-token-xyz"
             toml::from_str(&uncommented).expect("uncommented [carrier_pool] must parse");
         parsed.validate_server_addr().unwrap();
         parsed.validate().unwrap();
-        assert_eq!(parsed.carrier_pool.min_carriers, Some(2));
+        assert_eq!(parsed.carrier_pool.min_carriers, Some(3));
         assert_eq!(parsed.carrier_pool.max_carriers, Some(4));
         assert_eq!(parsed.carrier_pool.rotate_min_secs, 1800);
         assert_eq!(parsed.carrier_pool.rotate_max_secs, 3600);
