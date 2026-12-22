@@ -76,16 +76,52 @@
 
 ### 流水线会做什么
 
-`console`(前端产物,供 rust-embed 内嵌)→ `build`(6 平台矩阵并行)→
+`console`(前端产物,供 rust-embed 内嵌)→ `build`(Linux/Windows 4 平台矩阵并行)→
 `cli`(rhctl 六平台,Go 交叉编译,单 ubuntu runner,不碰 Rust 矩阵)→
-`docker`(ghcr.io 多架构镜像)→ `release`(GitHub Release + 附件)。
+`docker`(ghcr.io 多架构镜像)→ `release`(GitHub Release + 附件先行发布)→
+`build-macos`(单台 `macos-latest` 异步编译 `aarch64` + `x86_64` 并 `gh release upload --clobber` 追加,不阻塞主发版)。
 
-平台:`x86_64`/`aarch64` × `linux-gnu`/`apple-darwin`/`pc-windows-msvc`
+平台:`x86_64`/`aarch64` × `linux-musl`/`apple-darwin`/`pc-windows-msvc`
 (2026-11-04 定论回 musl:cross-gnu/zig 与 cross-musl 实测等价或更差,原生构建钉 GLIBC_2.38 不可发,完整证据链见 benchmark/README;基准拉产物用 `-p "*x86_64-unknown-linux-musl*"`),
 每个带 `.sha256`。Windows 目标编译较慢(约 10 分钟,其余 2~3 分钟);
 rhctl 归档命名是 `rhctl-<版本>-<os>-<arch>`(Go 生态惯例,非 Rust 三元组),
 版本号由流水线 `-ldflags` 从 git 标签注入 —— **不需要第三处版本登记位**
 (只改 Cargo.toml 与 console/package.json 的约定不变)。
+
+### GitHub Actions 抢不到 macOS runner 时的本地兜底编译
+
+如果 `build-macos` job 因 GitHub Actions 的 `macos-latest` 容量受限而排队超时/取消(抢不到机器),待主 `release` job 建好 Release 后,直接在本地 macOS 编译 `aarch64-apple-darwin` + `x86_64-apple-darwin` 并追加上传,**完成后清理 `target/` 释放空间**:
+
+```bash
+# 1) 确保前端产物与当前版本一致(rust-embed 构建期内嵌)
+(cd console && pnpm install --frozen-lockfile && pnpm build)
+
+# 2) 本地编译双架构并打包 .tar.gz + .sha256
+TAG=vX.Y.Z
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+rm -rf /tmp/rh-macos-release && mkdir -p /tmp/rh-macos-release
+for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+  cargo build --release --target "$TARGET" -p rh-server -p rh-client
+  STAGE="rabbithole-${TAG}-${TARGET}"
+  mkdir -p "/tmp/rh-macos-release/$STAGE"
+  cp "target/${TARGET}/release/rh-server" "target/${TARGET}/release/rh-client" \
+     deploy/server.example.toml deploy/client.example.toml \
+     "/tmp/rh-macos-release/$STAGE/"
+  tar -czf "/tmp/rh-macos-release/${STAGE}.tar.gz" -C /tmp/rh-macos-release "$STAGE"
+  (cd /tmp/rh-macos-release && shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+done
+
+# 3) 追加上传到流水线已建好的 Release
+gh release upload "$TAG" \
+  "/tmp/rh-macos-release/rabbithole-${TAG}-aarch64-apple-darwin.tar.gz" \
+  "/tmp/rh-macos-release/rabbithole-${TAG}-aarch64-apple-darwin.tar.gz.sha256" \
+  "/tmp/rh-macos-release/rabbithole-${TAG}-x86_64-apple-darwin.tar.gz" \
+  "/tmp/rh-macos-release/rabbithole-${TAG}-x86_64-apple-darwin.tar.gz.sha256" \
+  --clobber
+
+# 4) 上传完成后清理临时目录与 target(避免占用磁盘空间)
+rm -rf /tmp/rh-macos-release target
+```
 
 ### 踩过的坑
 
@@ -115,7 +151,7 @@ rhctl 归档命名是 `rhctl-<版本>-<os>-<arch>`(Go 生态惯例,非 Rust 三�
 
 ### 不要做的事
 
-- 不要手动 `gh release create` —— 让流水线建,手建会缺产物。
+- 不要手动 `gh release create` —— 让流水线建,手建会缺产物(仅在 Actions 抢不到 macOS runner 时按上节用 `gh release upload` 补传 macOS 归档)。
 - 不要在标签上直接改代码(标签指向的提交一变,产物就与源码不一致)。
 - 不要跳过第 6 步 —— 自动生成的说明只有一行链接,对使用者没有信息量。
 
