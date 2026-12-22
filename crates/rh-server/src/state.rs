@@ -308,8 +308,10 @@ impl AppState {
             .entry(client_id.to_string())
             .or_insert(0);
         *e = e.wrapping_add(1);
-        // 键现在是 (client_id, visitor_id),按 client_id 前缀逐条摘除
-        self.visitor_cache.retain(|(cid, _), _| cid != client_id);
+        // 键是 (owner_client_id, visitor_id),既要清属主条目,也要清
+        // 指向该目标客户端的跨客户端条目,避免过期缓存长期驻留。
+        self.visitor_cache
+            .retain(|(cid, _), v| cid != client_id && v.target_client != client_id);
     }
 
     /// C1:读取客户端本地配置版本(0 = 从未变更)。
@@ -391,9 +393,10 @@ impl AppState {
             self.client_locks.retain(|k, _| live.contains(k.as_str()));
             self.client_cfg_gen.retain(|k, _| live.contains(k.as_str()));
             // visitor_cache 一并清:同 id 客户端删除重建后 gen 从 0 重新
-            // 起算,旧条目(gen=0 时缓存的)可能误命中。
-            self.visitor_cache
-                .retain(|(cid, _), _| live.contains(cid.as_str()));
+            // 起算,旧条目(含跨客户端指向该目标的条目)可能误命中。
+            self.visitor_cache.retain(|(cid, _), v| {
+                live.contains(cid.as_str()) && live.contains(v.target_client.as_str())
+            });
         }
     }
 

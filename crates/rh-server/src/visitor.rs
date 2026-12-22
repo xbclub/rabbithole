@@ -25,15 +25,25 @@ pub async fn on_user_connect(state: &Arc<AppState>, sess: &Arc<Session>, u: User
     // **控制读循环**里(visitor 连接建立速率一高就把控制面拖住)。配置只在
     // revision 变化时更新,缓存命中即为最新。
     let cache_key = (sess.client_id.clone(), u.visitor_id);
-    // R2:双 gen 复核 —— 访问器属主与目标客户端任一配置变更都失效
-    let resolve = match state.visitor_cache.get(&cache_key) {
-        Some(c)
-            if c.gen == state.cfg_gen(&sess.client_id)
-                && c.target_gen == state.cfg_gen(&c.target_client) =>
+    // R2:双 gen 复核 —— 访问器属主与目标客户端任一配置变更都失效。
+    // ★必须先结束 `visitor_cache.get()` 返回的 `DashMap` 分片读锁守卫,
+    // 再进入 miss 分支做 SQLite `.await` 与 `visitor_cache.insert()`。
+    // 若直接写成 `match state.visitor_cache.get(&cache_key) { Some(c) if ... => ..., _ => { ... insert(...) } }`,
+    // Rust 会把 `Option<Ref>` 保持到整个 `match` 结束,在缓存条目存在但
+    // `target_gen` 过期时(跨客户端 STCP 典型场景)带着读锁对同一分片申请
+    // 写锁,必然触发同线程自锁,进而卡死全部 Tokio worker 与 SIGTERM 退出。
+    let cached = state.visitor_cache.get(&cache_key).and_then(|c| {
+        if c.gen == state.cfg_gen(&sess.client_id)
+            && c.target_gen == state.cfg_gen(&c.target_client)
         {
-            c.clone()
+            Some(c.clone())
+        } else {
+            None
         }
-        _ => {
+    });
+    let resolve = match cached {
+        Some(c) => c,
+        None => {
             // R4:seqlock 校验半边 —— 先捕获 gen,DB 读之后再复核;期间
             // 任何 bump_cfg_gen(属主或目标客户端)都令本次放弃入缓存
             //(结果照常返回,只是不缓存)。修前 gen 在 DB 读之后才读,
@@ -1358,5 +1368,148 @@ mod tests {
             assert_eq!(psess.data_conn_count.load(Ordering::Relaxed), 0);
             assert_eq!(vsess.data_conn_count.load(Ordering::Relaxed), 0);
         }
+    }
+
+    /// 回归(2026-12-22 生产死锁):`visitor_cache` 已有条目但 `target_gen`
+    /// 过期时,`on_user_connect` 必须先释放 DashMap 分片读锁再查库并
+    /// `insert` 刷新缓存,绝不可带着读锁对同一分片加写锁导致自锁。
+    #[tokio::test]
+    async fn stale_target_gen_cache_miss_does_not_deadlock() {
+        let state = state().await;
+        state
+            .db
+            .create_client("visitor-c", "visitor", &"1".repeat(64), "")
+            .await
+            .unwrap();
+        state
+            .db
+            .create_client("target-c", "target", &"2".repeat(64), "")
+            .await
+            .unwrap();
+
+        let pspec = tcp_spec();
+        let (pid, _) = state
+            .db
+            .insert_proxy_bump("target-c", &pspec, false, "console")
+            .await
+            .unwrap();
+        let mut pspec_saved = pspec.clone();
+        pspec_saved.id = pid as u64;
+
+        let vspec: VisitorSpec = serde_json::from_value(serde_json::json!({
+            "name": "v-tw",
+            "kind": "stcp",
+            "enabled": true,
+            "bind_addr": "127.0.0.1",
+            "bind_port": 6000,
+            "target_proxy_name": pspec_saved.name,
+            "secret_key": "",
+        }))
+        .unwrap();
+        let vid = state
+            .db
+            .insert_visitor("visitor-c", "target-c", &vspec)
+            .await
+            .unwrap() as u64;
+        let mut vspec_saved = vspec.clone();
+        vspec_saved.id = vid;
+
+        // 模拟目标客户端配置版本已推进(gen=1),但 visitor_cache 中仍滞留
+        // 旧条目(target_gen=0):直接验证 on_user_connect 的 miss+insert 路径
+        // 不会因持有分片读锁而自锁。
+        state.client_cfg_gen.insert("target-c".to_string(), 1);
+        let cache_key = ("visitor-c".to_string(), vid);
+        state.visitor_cache.insert(
+            cache_key.clone(),
+            Arc::new(VisitorResolution {
+                gen: 0,
+                target_gen: 0,
+                visitor_id: vid,
+                target_client: "target-c".to_string(),
+                vspec: vspec_saved,
+                pspec: pspec_saved,
+            }),
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let vsess = Arc::new(Session::new(
+            "visitor-c".to_string(),
+            "vsid-stale".to_string(),
+            1,
+            tokio_util::sync::CancellationToken::new(),
+            tx,
+        ));
+        let uc = UserConnect {
+            visitor_id: vid,
+            user_conn_id: 1,
+            src_addr: "127.0.0.1:12345".to_string(),
+            udp: false,
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), on_user_connect(&state, &vsess, uc))
+            .await
+            .expect("过期 visitor_cache 刷新不得触发 DashMap 读写锁自锁");
+
+        let refreshed = state
+            .visitor_cache
+            .get(&cache_key)
+            .expect("刷新后的条目应回填进 visitor_cache");
+        assert_eq!(
+            refreshed.target_gen, 1,
+            "缓存条目必须更新为最新的 target_gen"
+        );
+    }
+
+    /// 回归:`bump_cfg_gen(target_client)` 应一并剔除指向该目标客户端的
+    /// 跨客户端 visitor_cache 条目,减少过期缓存驻留。
+    #[tokio::test]
+    async fn bump_cfg_gen_evicts_target_client_visitor_cache() {
+        let state = state().await;
+        let pspec = tcp_spec();
+        let vspec: VisitorSpec = serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "name": "v-cross",
+            "kind": "stcp",
+            "enabled": true,
+            "bind_addr": "127.0.0.1",
+            "bind_port": 6001,
+            "target_proxy_name": pspec.name,
+            "secret_key": "",
+        }))
+        .unwrap();
+        let cross_key = ("visitor-c".to_string(), 7u64);
+        let other_key = ("visitor-c".to_string(), 8u64);
+        state.visitor_cache.insert(
+            cross_key.clone(),
+            Arc::new(VisitorResolution {
+                gen: 0,
+                target_gen: 0,
+                visitor_id: 7,
+                target_client: "target-c".to_string(),
+                vspec: vspec.clone(),
+                pspec: pspec.clone(),
+            }),
+        );
+        state.visitor_cache.insert(
+            other_key.clone(),
+            Arc::new(VisitorResolution {
+                gen: 0,
+                target_gen: 0,
+                visitor_id: 8,
+                target_client: "other-c".to_string(),
+                vspec,
+                pspec,
+            }),
+        );
+
+        state.bump_cfg_gen("target-c");
+        assert!(
+            state.visitor_cache.get(&cross_key).is_none(),
+            "指向 target-c 的跨客户端缓存条目应被剔除"
+        );
+        assert!(
+            state.visitor_cache.get(&other_key).is_some(),
+            "指向其它目标客户端的缓存条目应保留"
+        );
     }
 }

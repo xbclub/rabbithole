@@ -509,10 +509,11 @@ async fn initial_k_for(
     protocol: rh_transport::Protocol,
     server_addr: std::net::SocketAddr,
 ) -> (usize, usize) {
-    initial_k_for_async(
+    initial_k_for_with_caps(
         cfg,
         protocol,
         crate::config::detect_hardware_cap(),
+        crate::config::detect_wan_cap(),
         server_addr,
     )
     .await
@@ -526,43 +527,77 @@ async fn initial_k_for(
 /// `server_addr` 由调用方传入(域名已解析):修前此处自己
 /// `cfg.server_addr.parse::<SocketAddr>()`,域名走 `Err` 分支**静默**退回
 /// 协议基线,RTT 探测被跳过、载体数无声退化且无任何日志(issue #2)。
+#[cfg(test)]
 pub(crate) async fn initial_k_for_async(
     cfg: &ClientConfig,
     protocol: rh_transport::Protocol,
     hardware_cap: usize,
     server_addr: std::net::SocketAddr,
 ) -> (usize, usize) {
+    initial_k_for_with_caps(
+        cfg,
+        protocol,
+        hardware_cap,
+        crate::config::detect_wan_cap(),
+        server_addr,
+    )
+    .await
+}
+
+/// LAN/WAN 上限分离的异步定容实现:
+/// - QUIC/KCP 与非 multiplex:直接返回 1(跳过 RTT 探针);
+/// - 显式 `mux_pool_size = Some(n)`:直接尊重用户配置(钳制 [1,8],不再被
+///   本地 `hardware_cap` 钳死,仍受服务端 `max_carriers` 最终收敛);
+/// - 自动路径(`None`):探测 RTT,低延迟(<15ms)受 `lan_cap`(RSS/CPU)约束,
+///   广域网(>=15ms, `rtt_k >= 4`)改按 `wan_cap.max(lan_cap)` 收敛,避免 1~2 核
+///   或单队列云 VPS 被锁死成单条 TCP 引发全局队头阻塞。
+pub(crate) async fn initial_k_for_with_caps(
+    cfg: &ClientConfig,
+    protocol: rh_transport::Protocol,
+    lan_cap: usize,
+    wan_cap: usize,
+    server_addr: std::net::SocketAddr,
+) -> (usize, usize) {
+    // 协议 gate **必须**在探测之前:quic/kcp 与非 multiplex 恒单载体,
+    // 探测结果会被调用方直接丢弃。
+    if !protocol.is_tcp_based() || !cfg.multiplex {
+        return (1, lan_cap);
+    }
+    // 显式配置最高优先:不探测 RTT,也不再被本地硬件上限钳死(只受 [1,8]
+    // 与服务端 max_carriers 约束),避免 1~2 核云 VPS 无法手动调优。
+    if let Some(n) = cfg.mux_pool_size {
+        return (n.clamp(1, 8), lan_cap);
+    }
     let proto_baseline = rh_transport::default_carriers(protocol);
-    let baseline = match cfg.mux_pool_size {
-        // 显式配置最高优先:不再探测 RTT(用户已明确表态)。
-        Some(_) => proto_baseline,
-        // 协议 gate **必须**在探测之前:quic/kcp 与非 multiplex 恒单载体,
-        // 探测结果会被调用方直接丢弃。修前 gate 在探测之后,这两类协议
-        // 照样白打一条 TCP(accept 完立刻断)。
-        //
-        // 这里直接返回 1(而非 proto_baseline):这两类场景下调用方的
-        // `if is_tcp_based() && multiplex { sized_k } else { 1 }` 会把值
-        // 压成 1,返回基线只会让本函数的输出与最终结果不一致(测试抓到过)。
-        None if !protocol.is_tcp_based() || !cfg.multiplex => 1,
-        None => {
-            // 探针走与真实拨号相同的路径(含 proxy_url);
-            // 结果按 (addr, proxy_url) 进程内缓存,重连复用。
-            let rtt_k = rh_transport::auto_carriers(
-                server_addr,
-                std::time::Duration::from_secs(2),
-                cfg.proxy_url.clone(),
-            )
-            .await;
-            // RTT 自适应给的是**下限意义上的建议**,不是上限:
-            // 低 RTT(<5ms)返回 1,但 2026-10-20 三机实测单载体在
-            // 2.1-2.2G 封顶且与流数无关(瓶颈是单 TCP 拥塞窗 + yamux
-            // 单 FlushTask 串行),K=2 可测提升 6-10%。故取两者较大者,
-            // 让协议基线抬高下限、RTT 仍能在高 BDP 下继续上调。
-            rtt_k.max(proto_baseline)
-        }
+    // 探针走与真实拨号相同的路径(含 proxy_url);
+    // 结果按 (addr, proxy_url) 进程内缓存,重连复用。
+    let rtt_k = rh_transport::auto_carriers(
+        server_addr,
+        std::time::Duration::from_secs(2),
+        cfg.proxy_url.clone(),
+    )
+    .await;
+    // RTT >= 15ms 时 carriers_for_rtt 返回 4(广域网高 BDP 档):
+    // 此时多载体的核心价值是独立拥塞窗口与抗丢包队头阻塞,与网卡 RX 队列
+    // 无关,改走 wan_cap(1 核=2, 2 核及以上=4),避免 2 核云 VPS 被压回 K=1。
+    resolve_auto_k(rtt_k, proto_baseline, lan_cap, wan_cap)
+}
+
+/// 自动路径纯计算:根据 RTT 档位区分 LAN(<15ms)与 WAN(>=15ms)有效上限。
+pub(crate) fn resolve_auto_k(
+    rtt_k: usize,
+    proto_baseline: usize,
+    lan_cap: usize,
+    wan_cap: usize,
+) -> (usize, usize) {
+    let is_wan = rtt_k >= 4;
+    let effective_cap = if is_wan {
+        wan_cap.max(lan_cap)
+    } else {
+        lan_cap
     };
-    let desired = cfg.mux_pool_size.unwrap_or(baseline);
-    (desired.min(hardware_cap).clamp(1, 8), hardware_cap)
+    let desired = rtt_k.max(proto_baseline);
+    (desired.min(effective_cap).clamp(1, 8), effective_cap)
 }
 
 /// 纯函数(可单测):硬件上限由调用方注入,测试不依赖跑测机器的核数与
@@ -570,7 +605,7 @@ pub(crate) async fn initial_k_for_async(
 /// 生产入口 [`initial_k_for`] 传入真实探测值。
 ///
 /// 本函数**不探测 RTT**(纯函数):只处理显式值与协议基线。RTT 自适应
-/// 由 [`initial_k_for_async`] 负责。仅供单测使用——生产路径已改走异步
+/// 由 [`initial_k_for_with_caps`] 负责。仅供单测使用——生产路径已改走异步
 /// 版本,故标 `cfg(test)` 避免 dead_code。
 #[cfg(test)]
 pub(crate) fn initial_k_for_with(
@@ -578,9 +613,17 @@ pub(crate) fn initial_k_for_with(
     protocol: rh_transport::Protocol,
     hardware_cap: usize,
 ) -> (usize, usize) {
+    if !protocol.is_tcp_based() || !cfg.multiplex {
+        return (1, hardware_cap);
+    }
+    if let Some(n) = cfg.mux_pool_size {
+        return (n.clamp(1, 8), hardware_cap);
+    }
     let protocol_baseline = rh_transport::default_carriers(protocol);
-    let desired = cfg.mux_pool_size.unwrap_or(protocol_baseline);
-    (desired.min(hardware_cap).clamp(1, 8), hardware_cap)
+    (
+        protocol_baseline.min(hardware_cap).clamp(1, 8),
+        hardware_cap,
+    )
 }
 
 /// 第三段收敛的纯函数(可单测):由成功报到载体的 `max_carriers` 计算
@@ -1274,6 +1317,13 @@ async fn connect_and_run_inner(
             "pool carriers converged"
         );
     }
+    // 广域网/大池(final_k >= 3):将控制流所在载体与数据流隔离,避免数据面
+    // 丢包/RTO 冻结堵塞心跳、USER_CONNECT 与 CreateDataChannel;LAN 双载体
+    // (final_k == 2)不隔离,保持 10GbE 双载体聚合吞吐零回退。
+    let control_isolated = final_k >= 3;
+    if control_isolated {
+        mux.isolate_control_carrier(control_member_id);
+    }
     // round-47:shard_workers 取自 mux 的**实际 spawn 值**(唯一来源),
     // 不再用本地公式重算。非 yamux 变体(裸模式/QUIC)没有分片 Worker,
     // 记为 0 以免日志缺字段。
@@ -1287,6 +1337,7 @@ async fn connect_and_run_inner(
         final_k,
         shard_workers,
         pooled = initial_k > 1,
+        control_isolated,
         "pool sizing"
     );
 
@@ -2336,23 +2387,66 @@ mod sizing_tests {
         assert_eq!(hw, 8);
     }
 
-    // 硬件上限仍能压住显式请求:1 核机器上必须退化为单载体。
+    // 显式请求不再被本地硬件上限钳死(只受 [1,8] 与服务端 max_carriers 约束),
+    // 确保 1~2 核云 VPS 上运维显式配置的 mux_pool_size 能生效。
     #[test]
-    fn hardware_cap_clamps_explicit_k() {
+    fn explicit_k_bypasses_hardware_cap_within_bounds() {
         let cfg = ClientConfig {
             mux_pool_size: Some(4),
             ..ClientConfig::default()
         };
         assert_eq!(
             initial_k_for_with(&cfg, rh_transport::Protocol::Tcp, 1).0,
-            1,
-            "硬件上限 1 时显式 K=4 必须被压到 1"
+            4,
+            "硬件上限 1 时显式 K=4 必须放行(不再被本地硬件上限压回 1)"
         );
         assert_eq!(
             initial_k_for_with(&cfg, rh_transport::Protocol::Tcp, 2).0,
-            2,
-            "硬件上限 2 时取 2"
+            4,
+            "硬件上限 2 时显式 K=4 必须放行"
         );
+        assert_eq!(
+            initial_k_for_with(&cfg, rh_transport::Protocol::Quic, 1).0,
+            1,
+            "QUIC 恒单载体,不受显式 K 影响"
+        );
+    }
+
+    /// 回归:广域网(RTT >= 15ms)自动路径按 `wan_cap` 收敛(1 核→2,2 核及以上→4),
+    /// 不再被 2 核云 VPS 的 `lan_cap=1` 锁死在单条 TCP 载体。
+    #[tokio::test]
+    async fn wan_rtt_bypasses_lan_hardware_cap_for_small_vps() {
+        // 用本机监听 + mock 慢 accept? 不必:直接测试 auto_carriers 命中
+        // 环回(RTT<5ms, LAN) 与显式/边界路径;WAN 曲线的阈值由
+        // carriers_for_rtt_thresholds 锁死,此处补测 LAN 2 核=1 与
+        // WAN 1 核=2 / 2 核=4 的有效上限决策。
+        let _g = K_LOCK.lock().await;
+        rh_transport::probe_cache_clear();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acc = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let cfg = ClientConfig::default();
+        // 环回 RTT < 5ms(LAN):2 核机(lan_cap=1, wan_cap=4)仍按 lan_cap 收敛到 1
+        let (k_lan, cap_lan) =
+            initial_k_for_with_caps(&cfg, rh_transport::Protocol::Tls, 1, 4, addr).await;
+        assert_eq!(k_lan, 1, "LAN 低延迟下 2 核仍遵循 lan_cap=1");
+        assert_eq!(cap_lan, 1);
+        acc.abort();
+
+        // 纯函数覆盖 LAN / WAN × 1核 / 2核 / 8核 矩阵:
+        // 1 核(lan_cap=1, wan_cap=2): LAN→1, WAN→2
+        assert_eq!(resolve_auto_k(1, 2, 1, 2), (1, 1));
+        assert_eq!(resolve_auto_k(2, 2, 1, 2), (1, 1));
+        assert_eq!(resolve_auto_k(4, 2, 1, 2), (2, 2));
+        // 2 核(lan_cap=1, wan_cap=4): LAN→1, WAN→4
+        assert_eq!(resolve_auto_k(1, 2, 1, 4), (1, 1));
+        assert_eq!(resolve_auto_k(2, 2, 1, 4), (1, 1));
+        assert_eq!(resolve_auto_k(4, 2, 1, 4), (4, 4));
+        // 8 核(lan_cap=7, wan_cap=4): LAN→2, WAN→4(有效上限仍为 7)
+        assert_eq!(resolve_auto_k(1, 2, 7, 4), (2, 7));
+        assert_eq!(resolve_auto_k(4, 2, 7, 4), (4, 7));
     }
 
     // 红线 1(round-73 回退):**全部六个协议**的默认基线都是 1。
@@ -2383,7 +2477,7 @@ mod sizing_tests {
         }
     }
 
-    // 红线 2:显式 Some(n) 压过基线;并仍受硬件上限与 [1,8] 钳制。
+    // 红线 2:显式 Some(n) 压过基线与本地硬件上限,只受 [1,8] 与服务端 max_carriers 钳制。
     #[test]
     fn explicit_value_overrides_baseline() {
         let cfg = ClientConfig {
@@ -2396,8 +2490,8 @@ mod sizing_tests {
         );
         assert_eq!(
             initial_k_for_with(&cfg, rh_transport::Protocol::Tcp, 2).0,
-            2,
-            "显式值仍受硬件上限钳制"
+            3,
+            "显式值不再被本地硬件上限钳死"
         );
 
         let cfg = ClientConfig {
@@ -2406,8 +2500,8 @@ mod sizing_tests {
         };
         assert_eq!(
             initial_k_for_with(&cfg, rh_transport::Protocol::Tcp, 4).0,
-            4,
-            "显式超大值受硬件上限钳制"
+            8,
+            "显式超大值只受全局上限 8 钳制"
         );
         assert_eq!(
             initial_k_for_with(&cfg, rh_transport::Protocol::Tcp, 64).0,

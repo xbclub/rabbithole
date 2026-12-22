@@ -1379,6 +1379,14 @@ impl Multiplexer {
         }
     }
 
+    /// 客户端:登记控制流专职载体 id,使后续带 `scope` 的数据流优先避开该载体
+    /// (仅在其余数据载体全灭时回落)。非池变体为空操作。
+    pub fn isolate_control_carrier(&self, member_id: u64) {
+        if let MultiplexerInner::YamuxPool(p) = &self.inner {
+            p.isolate_control_carrier(member_id);
+        }
+    }
+
     /// 客户端:按业务作用域(`scope`,如 `proxy_id`)从多载体池打开均衡的新流。
     /// 非池变体直接回落 [`Self::open_stream`]。
     pub async fn open_stream_for(&self, scope: u64) -> std::io::Result<BoxedIo> {

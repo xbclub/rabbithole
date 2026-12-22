@@ -29,12 +29,12 @@ pub struct ClientConfig {
     /// 仅对两端均裸 TCP(本地目标 + 裸模式明文载体)生效,其余自动回落。
     pub relay_mode: String,
     /// 多载体池规模(round-10)。三态语义:
-    /// - `None`(默认):自动定容 = 协议基线(**六个协议全部 1**,round-73)
-    ///   → 硬件上限 → 服务端 `max_carriers`,最终钳制 [1,8]。由于基线已
-    ///   回退为 1,**默认路径不建池**;
-    /// - `Some(1)`:强制单载体(与默认行为相同,但语义显式);
-    /// - `Some(n)`:显式期望 n(仍经硬件/服务端/8 钳制)——这是目前**唯一**
-    ///   能开到多载体的方式。
+    /// - `None`(默认):自动定容 = 协议基线(TCP 系 2 / QUIC,KCP 1)+ RTT 自适应
+    ///   (>=15ms 广域网抬到 4)→ 按 LAN/WAN 硬件上限收敛 → 服务端 `max_carriers`,
+    ///   最终钳制 [1,8];
+    /// - `Some(1)`:强制单载体(不建池);
+    /// - `Some(n)`:显式期望 n,不再被本地硬件上限钳死,只受 [1,8] 与服务端
+    ///   `max_carriers` 约束。
     ///
     /// QUIC/KCP 自带多路复用,忽略本参数(恒单载体);`multiplex=false`
     /// 同样恒单载体。`RH_MUX_POOL_SIZE` 覆盖写为 `Some(n)`。
@@ -323,6 +323,26 @@ pub(crate) fn detect_hardware_cap() -> usize {
     )
 }
 
+/// 广域网(RTT >= 15ms)自动载体上限:广域网多载体的核心收益是独立 TCP
+/// 拥塞窗口与规避单连接丢包队头阻塞,与网卡 RX 队列数无关;且每载体分片
+/// Worker 已由 `shard_workers_for_k` 压至 `max(1, 4/K)`(总 Worker 恒 ≈4),
+/// 不会随 K 线性膨胀。仅对单核极小机器收紧到 2,2 核及以上放行至 4。
+pub(crate) fn detect_wan_cap() -> usize {
+    detect_wan_cap_with(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4),
+    )
+}
+
+pub(crate) fn detect_wan_cap_with(cpus: usize) -> usize {
+    if cpus <= 1 {
+        2
+    } else {
+        4
+    }
+}
+
 /// 纯函数(可单测):cpu_cap = max(cpus-1, 1);能读到队列数时取
 /// `min(cpu_cap, queues)`,读不到(`None`)时上限由 CPU 决定。结果恒在
 /// [1,8],绝不返回 0(调用方拿它做 `.min()`,0 会误把 K 打到下限)。
@@ -469,7 +489,8 @@ mod tests {
         assert!(!c.multiplex);
         assert!(c.tls_insecure_skip_verify);
         assert_eq!(c.mux_pool_size, Some(4), "RH_MUX_POOL_SIZE 覆盖为显式值");
-        // 显式 4:生效的 K 必须是 4(硬件上限放大到 8 以免被钳)
+        // 显式 4:打开 multiplex 后生效的 K 必须是 4(multiplex=false 恒单载体)
+        c.multiplex = true;
         let (k, _cap) = crate::session::initial_k_for_with(&c, rh_transport::Protocol::Tcp, 8);
         assert_eq!(k, 4, "RH_MUX_POOL_SIZE=4 必须让生效 K=4");
 
@@ -653,6 +674,24 @@ secret = "s"
         assert_eq!(detect_hardware_cap_with(0, Some(0)), 1);
         assert_eq!(detect_hardware_cap_with(0, None), 1);
         assert_eq!(detect_hardware_cap_with(usize::MAX, Some(1)), 1);
+    }
+
+    #[test]
+    fn wan_cap_allows_multicarrier_on_small_vps() {
+        assert_eq!(detect_wan_cap_with(0), 2);
+        assert_eq!(
+            detect_wan_cap_with(1),
+            2,
+            "1 核广域网允许开到 K=2 抗队头阻塞"
+        );
+        assert_eq!(detect_wan_cap_with(2), 4, "2 核广域网放行 RTT 自适应 K=4");
+        assert_eq!(detect_wan_cap_with(4), 4);
+        assert_eq!(detect_wan_cap_with(8), 4);
+        assert_eq!(
+            detect_wan_cap_with(64),
+            4,
+            "广域网自动上限封 4(300ms 实测 K=8 更慢)"
+        );
     }
 
     // T-C3:注入路径探测。构造 sysfs 形态的临时目录树,验证"多网卡取

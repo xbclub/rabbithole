@@ -1502,13 +1502,10 @@ sleep 2
 CLIENT_PID=$!; PIDS+=($CLIENT_PID)
 wait_client_online "$CID"; check $? "池化客户端上线(mux_pool_size=3)"
 
-# 服务端聚合生效:1 首条 + (K-1) 条附加。K 不取自被测客户端日志:
-# 显式 mux_pool_size=3 按独立硬件上限钳制(§2.5)。initial_k 缺失或与
-# 独立期望不符 → FAIL;只有「显式 3 被硬件上限合法钳制到 1」才 SKIP
-# (钳制本身由 indep_hw_cap 独立证明)。
+# 服务端聚合生效:1 首条 + (K-1) 条附加。显式 mux_pool_size=3 不再被本地
+# 硬件上限钳死,只受 [1,8] 与服务端 max_carriers(默认 8)约束。
 POOL_HW_CAP=$(indep_hw_cap)
 POOL_EXPECT_K=3
-[ "$POOL_EXPECT_K" -gt "$POOL_HW_CAP" ] && POOL_EXPECT_K=$POOL_HW_CAP
 POOL_SIZING=""
 for _ in $(seq 1 20); do
   POOL_SIZING=$(sed -E 's/\x1b\[[0-9;]*m//g' "$WORK/client-pool.log" 2>/dev/null \

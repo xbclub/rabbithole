@@ -2759,6 +2759,14 @@ struct PoolInner {
     /// `active_prefix` 个成员中分派;`usize::MAX` = 不限(默认,零漂移)。
     /// 只影响客户端 open_stream;服务端 accept 合流不受影响。
     active_prefix: AtomicUsize,
+    /// 控制流专职载体成员 id(`u64::MAX` = 不隔离,默认)。
+    ///
+    /// 当客户端多载体池收敛到 `final_k >= 3`(例如广域网 `K=4`)时登记控制流
+    /// 所在的载体 id:业务数据流(`open_stream_for` / `open_stream_for_pooled`,
+    /// `scope.is_some()`)优先只在其余存活载体间轮转分派,避免数据面丢包/RTO
+    /// 或拥塞堵塞心跳、`USER_CONNECT` 与 `CreateDataChannel`;当其余数据载体
+    /// 全部死亡时自动回落到控制载体,绝不中断转发。
+    control_carrier_id: AtomicU64,
     /// 重拨补位目标数(round-10.1):成员表长度已达到该值时,`redial_loop`
     /// 在入表前丢弃本次拨号。`set_active_prefix` 同步设置(取未按当前表长
     /// 钳制的请求值);`usize::MAX` = 不限(默认,既有语义零漂移)。
@@ -2909,6 +2917,7 @@ impl YamuxMultiplexerPool {
             redialing: AtomicUsize::new(0),
             next_member_id,
             active_prefix: AtomicUsize::new(usize::MAX),
+            control_carrier_id: AtomicU64::new(u64::MAX),
             redial_target: AtomicUsize::new(usize::MAX),
             accept_tx: None,
             forward_tasks: std::sync::Mutex::new(Vec::new()),
@@ -2947,6 +2956,7 @@ impl YamuxMultiplexerPool {
             redialing: AtomicUsize::new(0),
             next_member_id,
             active_prefix: AtomicUsize::new(usize::MAX),
+            control_carrier_id: AtomicU64::new(u64::MAX),
             redial_target: AtomicUsize::new(usize::MAX),
             // round-9:tx 提升入 inner(attach_carrier 复用同一合流通道)
             accept_tx: Some(tx.clone()),
@@ -3135,6 +3145,14 @@ impl YamuxMultiplexerPool {
             .map(|(s, _id)| s)
     }
 
+    /// 登记控制流专职载体 id:后续带 `scope` 的业务数据流优先避开该载体,
+    /// 仅在其余数据载体全部死亡时回落。
+    pub fn isolate_control_carrier(&self, member_id: u64) {
+        self.inner
+            .control_carrier_id
+            .store(member_id, Ordering::Release);
+    }
+
     /// 打开一个流并返回其落点成员身份(round-10.1):报到循环据此精确摘除
     /// 失败的载体,不依赖易漂移的下标。语义与 open_stream 完全一致(同轮转/
     /// 同死亡重试),仅在成功返回时附带成员 id(非池/无成员时不可能出现)。
@@ -3160,15 +3178,26 @@ impl YamuxMultiplexerPool {
                     .load(Ordering::Acquire)
                     .min(ms.len());
                 let prefix = &ms[..limit];
-                let mut alive_count = 0usize;
+                let ctrl_id = if scope.is_some() {
+                    self.inner.control_carrier_id.load(Ordering::Acquire)
+                } else {
+                    u64::MAX
+                };
+                let mut alive_total = 0usize;
+                let mut alive_data = 0usize;
                 let mut any_dead = false;
                 for m in prefix {
                     if m.mux.is_dead() {
                         any_dead = true;
                     } else {
-                        alive_count += 1;
+                        alive_total += 1;
+                        if ctrl_id != u64::MAX && m.id != ctrl_id {
+                            alive_data += 1;
+                        }
                     }
                 }
+                let skip_ctrl = ctrl_id != u64::MAX && alive_data > 0;
+                let alive_count = if skip_ctrl { alive_data } else { alive_total };
                 let picked = if alive_count == 0 {
                     None
                 } else {
@@ -3195,7 +3224,7 @@ impl YamuxMultiplexerPool {
                     let mut seen_alive = 0usize;
                     // 第一段:alive_idx ∈ [start, alive_count)
                     for m in prefix {
-                        if m.mux.is_dead() {
+                        if m.mux.is_dead() || (skip_ctrl && m.id == ctrl_id) {
                             continue;
                         }
                         if seen_alive >= start {
@@ -3214,7 +3243,7 @@ impl YamuxMultiplexerPool {
                     if best_load > (0, 0) && start > 0 {
                         let mut seen2 = 0usize;
                         for m in prefix {
-                            if m.mux.is_dead() {
+                            if m.mux.is_dead() || (skip_ctrl && m.id == ctrl_id) {
                                 continue;
                             }
                             if seen2 >= start {
@@ -7783,5 +7812,63 @@ mod carrier_balance_tests {
         assert_eq!(srv_ids.iter().filter(|&&id| id == 2).count(), 2);
 
         drop(streams);
+    }
+
+    /// 控制流载体隔离:K>=3 时数据流(`open_stream_for` / `open_stream_for_pooled`)
+    /// 优先避开控制载体,仅在所有数据载体全部死亡时自动回落到控制载体。
+    #[tokio::test]
+    async fn isolate_control_carrier_skips_control_and_falls_back_when_data_carriers_die() {
+        let (pool, servers) = mk_pool_k(4);
+        let (_ctrl_stream, ctrl_id) = pool.open_stream_tagged().await.unwrap();
+        assert_eq!(ctrl_id, 1);
+        pool.isolate_control_carrier(ctrl_id);
+
+        // 1) 其余 3 条数据载体存活:6 条业务流全部避开 ctrl_id=1,均匀落在 2/3/4
+        let mut data_streams = Vec::new();
+        for _ in 0..6 {
+            data_streams.push(pool.open_stream_for(77).await.unwrap());
+        }
+        let ids: Vec<u64> = data_streams
+            .iter()
+            .map(crate::mux_stream_carrier_id)
+            .collect();
+        assert!(
+            !ids.contains(&ctrl_id),
+            "数据载体存活时业务流不得落到控制载体 {ctrl_id}: {ids:?}"
+        );
+        for cid in [2u64, 3, 4] {
+            assert_eq!(
+                ids.iter().filter(|&&x| x == cid).count(),
+                2,
+                "6 条业务流应在 3 条数据载体间均分为 2+2+2: {ids:?}"
+            );
+        }
+
+        // 2) 关停 3 条数据载体的对端并等其置死:业务流必须无缝回落到控制载体 1
+        let mut srv_iter = servers.into_iter();
+        let _keep_ctrl_srv = srv_iter.next().unwrap();
+        for data_srv in srv_iter {
+            data_srv.shutdown();
+        }
+        // 等待客户端侧观测到 3 条数据载体全部死亡
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if pool.live_carriers().await == 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("3 条数据载体应被探测为死亡");
+
+        let fallback = pool.open_stream_for(77).await.unwrap();
+        assert_eq!(
+            crate::mux_stream_carrier_id(&fallback),
+            ctrl_id,
+            "所有数据载体死亡时必须回落到控制载体"
+        );
+        drop(data_streams);
+        drop(fallback);
     }
 }
