@@ -12,7 +12,7 @@
 [![Rust](https://img.shields.io/badge/Rust-stable-orange?style=flat-square&logo=rust)](Cargo.toml)
 [![Docker](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker)](https://github.com/xbclub/rabbithole/pkgs/container/rabbithole-server)
 
-[快速开始](#-3-分钟快速开始) · [核心特性](#-核心特性) · [界面预览](#️-界面预览) · [性能实测](#-性能实测) · [CLI 与 AI 集成](#️-cli-与-ai-agent-集成) · [文档索引](#-文档索引)
+[快速开始](#-3-分钟快速开始) · [核心特性](#-核心特性) · [界面预览](#️-界面预览) · [性能实测](#-性能实测) · [高延迟优化](#-高延迟公网服务器优化建议) · [CLI 与 AI 集成](#️-cli-与-ai-agent-集成) · [文档索引](#-文档索引)
 
 <br />
 
@@ -227,6 +227,72 @@ RH_SERVER=<服务端地址:7100> RH_CLIENT_ID=<客户端ID> RH_SECRET=<密钥> .
   2. `quic` / `kcp` 控制面协议吞吐目前明显低于 TCP 系（历史扫描约为 TCP 系的 1/4），详见 [`benchmark/README.md`](benchmark/README.md)。
 
 </details>
+
+---
+
+## 🌍 高延迟公网服务器优化建议
+
+如果你的服务端和客户端之间延迟较高（例如跨省、跨境服务器，ping 延迟在 **30ms ~ 200ms**），可以参考下面这份简明指南。
+
+### 先看：你需要做这个优化吗？
+
+- **不需要**：日常 SSH、远程桌面、打开网页，或者服务器本身带宽在 200 Mbps 以内——**直接用默认配置就行，不用改任何东西**。RabbitHole 检测到公网延迟后已经会自动建立多条底层连接分摊流量，并会在单条线路丢包卡顿时自动切走。
+- **建议做**：你的跨境/长距离服务器带宽很大（例如 **500 Mbps / 1 Gbps 以上**），但发现**单个大文件下载或单个测速连接跑不满带宽**（例如 30ms 延迟下单连接卡在 ~750 Mbps）。
+
+> **为什么会这样？** 延迟变高后，数据在路上飞的时间变长，系统默认的“发送/接收缓存”太小，发完一圈就要原地干等回执，网卡和 CPU 其实都还闲着。把系统和 RabbitHole 两头的缓存一起调大，就能让单条连接一次在路上多跑一倍的数据。
+
+### 两步提速（服务端 + 客户端都要做）
+
+> ⚠️ **注意：下面两步必须同时做才有效。** 只调系统不调 RabbitHole，程序缓存装不下；只调 RabbitHole 不调系统，系统缓存照样会卡住。
+
+#### 第一步：放开 Linux 系统的 TCP 缓存上限（并开启 BBR）
+
+在**公网服务端**和**内网 Linux 客户端**分别执行：
+
+```bash
+cat <<'EOF' | sudo tee /etc/sysctl.d/99-rabbithole-wan.conf
+# 开启 BBR 拥塞控制，高延迟/轻微丢包下提速明显
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+
+# 将单条 TCP 连接的最大收发缓存提升到 16MB（默认通常只有 4~6MB）
+net.ipv4.tcp_rmem = 4096 131072 16777216
+net.ipv4.tcp_wmem = 4096 16384 16777216
+EOF
+
+sudo sysctl --system
+```
+
+#### 第二步：同步放开 RabbitHole 的流接收缓存到 16MB
+
+给**服务端**和**客户端**都加上环境变量 `RH_MUX_RECV_WINDOW=16777216`（默认是 6MB）：
+
+- **一键脚本安装（systemd）**：
+
+  ```bash
+  # 服务端执行（客户端把 rabbithole-server 换成 rabbithole-client）
+  sudo mkdir -p /etc/systemd/system/rabbithole-server.service.d
+  cat <<'EOF' | sudo tee /etc/systemd/system/rabbithole-server.service.d/wan.conf
+  [Service]
+  Environment="RH_MUX_RECV_WINDOW=16777216"
+  EOF
+  sudo systemctl daemon-reload && sudo systemctl restart rabbithole-server
+  ```
+
+- **Docker 部署**：在 `docker run` 或 `docker-compose.yml` 的服务端和客户端都加上一行 `-e RH_MUX_RECV_WINDOW=16777216` 后重启容器即可。
+
+### 实测效果参考（30ms 延迟环境）
+
+| 配置方式 | 单连接速度（上行 / 下行） | 16 并发连接（上行 / 下行） |
+| :--- | :---: | :---: |
+| 默认配置（不改任何参数） | 754 / 727 Mbps | 2095 / 1969 Mbps |
+| 只改 `RH_MUX_RECV_WINDOW=16M`（不改系统） | 736 / 738 Mbps（无变化） | 2182 / 1877 Mbps |
+| **系统 16M + `RH_MUX_RECV_WINDOW=16M`** | **1490 / 1492 Mbps（直接翻倍）** | **2712 / 2176 Mbps** |
+
+### 小贴士：低内存机器（≤ 1GB 内存）
+
+- 小内存 VPS **不要**调大 `RH_MUX_RECV_WINDOW`（保持默认 6MB 即可，避免高并发时占用过多内存）。
+- 如果你在海量空闲节点上想进一步减少常驻连接数，可以在客户端配置文件的 `[carrier_pool]` 下加上 `min_carriers = 2`（更多细节见 [`docs/multicarrier-autosizing.md`](docs/multicarrier-autosizing.md)）。
 
 ---
 
