@@ -72,6 +72,10 @@ impl Db {
                 "0005_api_keys",
                 include_str!("../../../migrations/0005_api_keys.sql"),
             ),
+            (
+                "0006_direct_tunnels",
+                include_str!("../../../migrations/0006_direct_tunnels.sql"),
+            ),
         ];
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)",
@@ -281,18 +285,48 @@ impl Db {
     }
 
     pub async fn get_client(&self, id: &str) -> Result<Option<ClientRow>> {
-        let row = sqlx::query("SELECT id, name, secret, enabled, remark, config_revision, created_at, last_online_at, client_version, hostname, os, rate_limit, max_conns, max_services, flow_limit FROM clients WHERE id = ?1")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT id, name, secret, enabled, remark, config_revision, created_at, last_online_at, client_version, hostname, os, rate_limit, max_conns, max_services, flow_limit, public_ipv4, public_ipv6, intranet_ip, listen_ip, port_range, port_alloc_mode, allow_private_egress FROM clients WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row.map(|r| ClientRow::from_row(&r)))
     }
 
     pub async fn list_clients(&self) -> Result<Vec<ClientRow>> {
-        let rows = sqlx::query("SELECT id, name, secret, enabled, remark, config_revision, created_at, last_online_at, client_version, hostname, os, rate_limit, max_conns, max_services, flow_limit FROM clients ORDER BY created_at")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT id, name, secret, enabled, remark, config_revision, created_at, last_online_at, client_version, hostname, os, rate_limit, max_conns, max_services, flow_limit, public_ipv4, public_ipv6, intranet_ip, listen_ip, port_range, port_alloc_mode, allow_private_egress FROM clients ORDER BY created_at",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.iter().map(ClientRow::from_row).collect())
+    }
+
+    /// Direct Tunnel 节点网络元数据更新（逐字段可空 = 不改）。
+    pub async fn update_client_network(&self, id: &str, u: &ClientNetworkUpdate) -> Result<()> {
+        sqlx::query(
+            "UPDATE clients SET \
+             public_ipv4 = COALESCE(?2, public_ipv4), \
+             public_ipv6 = COALESCE(?3, public_ipv6), \
+             intranet_ip = COALESCE(?4, intranet_ip), \
+             listen_ip = COALESCE(?5, listen_ip), \
+             port_range = COALESCE(?6, port_range), \
+             port_alloc_mode = COALESCE(?7, port_alloc_mode), \
+             allow_private_egress = COALESCE(?8, allow_private_egress) \
+             WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(u.public_ipv4.as_deref())
+        .bind(u.public_ipv6.as_deref())
+        .bind(u.intranet_ip.as_deref())
+        .bind(u.listen_ip.as_deref())
+        .bind(u.port_range.as_deref())
+        .bind(u.port_alloc_mode.as_deref())
+        .bind(u.allow_private_egress.map(|b| b as i64))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// 测试缝:关闭连接池,使后续查询返回错误(round-10.2 §2.4 覆盖
@@ -1018,6 +1052,25 @@ pub struct ClientRow {
     pub max_conns: i64,
     pub max_services: i64,
     pub flow_limit: i64,
+    /// Direct Tunnel 节点网络元数据与端口分配池。
+    pub public_ipv4: String,
+    pub public_ipv6: String,
+    pub intranet_ip: String,
+    pub listen_ip: String,
+    pub port_range: String,
+    pub port_alloc_mode: String,
+    pub allow_private_egress: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClientNetworkUpdate {
+    pub public_ipv4: Option<String>,
+    pub public_ipv6: Option<String>,
+    pub intranet_ip: Option<String>,
+    pub listen_ip: Option<String>,
+    pub port_range: Option<String>,
+    pub port_alloc_mode: Option<String>,
+    pub allow_private_egress: Option<bool>,
 }
 
 impl ClientRow {
@@ -1038,6 +1091,13 @@ impl ClientRow {
             max_conns: r.get(12),
             max_services: r.get(13),
             flow_limit: r.get(14),
+            public_ipv4: r.get(15),
+            public_ipv6: r.get(16),
+            intranet_ip: r.get(17),
+            listen_ip: r.get(18),
+            port_range: r.get(19),
+            port_alloc_mode: r.get(20),
+            allow_private_egress: r.get::<i64, _>(21) != 0,
         }
     }
 }
@@ -1168,6 +1228,1028 @@ impl Db {
             .await?;
         Ok(())
     }
+
+    // ---------- direct_tunnels / direct_tunnel_nodes / direct_tunnel_forwards ----------
+
+    async fn bump_clients_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        client_ids: &[String],
+    ) -> Result<Vec<(String, i64)>> {
+        let mut uniq: Vec<String> = client_ids.to_vec();
+        uniq.sort();
+        uniq.dedup();
+        let mut out = Vec::with_capacity(uniq.len());
+        for cid in uniq {
+            sqlx::query("UPDATE clients SET config_revision = config_revision + 1 WHERE id = ?1")
+                .bind(&cid)
+                .execute(&mut **tx)
+                .await?;
+            if let Some(rev) =
+                sqlx::query_scalar::<_, i64>("SELECT config_revision FROM clients WHERE id = ?1")
+                    .bind(&cid)
+                    .fetch_optional(&mut **tx)
+                    .await?
+            {
+                out.push((cid, rev));
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn create_direct_tunnel_with_nodes(
+        &self,
+        t: &NewDirectTunnel,
+        nodes: &[NewDirectTunnelNode],
+        bump_clients: &[String],
+    ) -> Result<(i64, Vec<(String, i64)>)> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        let r = sqlx::query(
+            "INSERT INTO direct_tunnels (name, enabled, protocol, ip_preference, use_compression, allow_private_targets, bandwidth_limit, runtime_status, runtime_message, remark, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?10)",
+        )
+        .bind(&t.name)
+        .bind(t.enabled as i64)
+        .bind(&t.protocol)
+        .bind(&t.ip_preference)
+        .bind(t.use_compression as i64)
+        .bind(t.allow_private_targets as i64)
+        .bind(&t.bandwidth_limit)
+        .bind(if t.enabled { "pending" } else { "stopped" })
+        .bind(&t.remark)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        let tid = r.last_insert_rowid();
+        for n in nodes {
+            sqlx::query(
+                "INSERT INTO direct_tunnel_nodes (tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+            )
+            .bind(tid)
+            .bind(&n.client_id)
+            .bind(&n.role)
+            .bind(n.hop_index)
+            .bind(n.listen_port as i64)
+            .bind(n.port_auto as i64)
+            .bind(&n.connect_ip)
+            .bind(&n.protocol)
+            .bind(&n.strategy)
+            .bind(&n.auth_secret)
+            .bind(&n.auth_secret_old)
+            .bind(n.auth_version.max(1))
+            .bind(n.priority)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let revs = Self::bump_clients_in_tx(&mut tx, bump_clients).await?;
+        tx.commit().await?;
+        Ok((tid, revs))
+    }
+
+    /// 原地 diff 更新隧道及节点集合：
+    /// - 保留 `(client_id, role, hop_index)` 匹配的既有节点 `id`、`auth_secret`、`auth_secret_old`、`auth_version`、`created_at`
+    ///   （确保下游中继监听与上游 PeerPool 零中断热更新，且不破坏 60s 轮换清理任务持有的 `node_id`）；
+    /// - 仅删除已移除节点、仅插入新增节点；
+    /// - 主表未命中（`rows_affected == 0`）时不推进 `config_revision`，返回 `(false, vec![])`。
+    pub async fn update_direct_tunnel_with_nodes(
+        &self,
+        tunnel_id: i64,
+        t: &NewDirectTunnel,
+        nodes: &[NewDirectTunnelNode],
+        bump_clients: &[String],
+    ) -> Result<(bool, Vec<(String, i64)>)> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        let r = sqlx::query(
+            "UPDATE direct_tunnels SET name=?2, enabled=?3, protocol=?4, ip_preference=?5, use_compression=?6, allow_private_targets=?7, bandwidth_limit=?8, runtime_status=?9, runtime_message='', remark=?10, updated_at=?11 WHERE id=?1",
+        )
+        .bind(tunnel_id)
+        .bind(&t.name)
+        .bind(t.enabled as i64)
+        .bind(&t.protocol)
+        .bind(&t.ip_preference)
+        .bind(t.use_compression as i64)
+        .bind(t.allow_private_targets as i64)
+        .bind(&t.bandwidth_limit)
+        .bind(if t.enabled { "pending" } else { "stopped" })
+        .bind(&t.remark)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if r.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok((false, Vec::new()));
+        }
+
+        // 读取既有节点做集合 diff（按语义键 (client_id, role, hop_index)）
+        let existing_rows = sqlx::query(
+            "SELECT id, client_id, role, hop_index, auth_secret FROM direct_tunnel_nodes WHERE tunnel_id = ?1",
+        )
+        .bind(tunnel_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut existing: std::collections::HashMap<(String, String, i64), (i64, String)> =
+            std::collections::HashMap::with_capacity(existing_rows.len());
+        for er in existing_rows {
+            existing.insert((er.get(1), er.get(2), er.get(3)), (er.get(0), er.get(4)));
+        }
+
+        let desired_keys: std::collections::HashSet<(String, String, i64)> = nodes
+            .iter()
+            .map(|n| (n.client_id.clone(), n.role.clone(), n.hop_index))
+            .collect();
+
+        // 1. 删除已移除节点
+        for (k, (old_id, _)) in &existing {
+            if !desired_keys.contains(k) {
+                sqlx::query("DELETE FROM direct_tunnel_nodes WHERE id = ?1")
+                    .bind(old_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        // 2. 保留节点原地 UPDATE（稳定 id / auth_secret / auth_version），新增节点 INSERT
+        for n in nodes {
+            let key = (n.client_id.clone(), n.role.clone(), n.hop_index);
+            if let Some((old_id, old_secret)) = existing.get(&key) {
+                // 若既有节点原本无密钥且新角色需要密钥，则补齐新密钥；否则保留现有密钥及轮换状态
+                let secret_to_keep = if old_secret.is_empty() && !n.auth_secret.is_empty() {
+                    &n.auth_secret
+                } else {
+                    old_secret
+                };
+                sqlx::query(
+                    "UPDATE direct_tunnel_nodes \
+                     SET listen_port=?2, port_auto=?3, connect_ip=?4, protocol=?5, strategy=?6, auth_secret=?7, priority=?8, updated_at=?9 \
+                     WHERE id=?1",
+                )
+                .bind(old_id)
+                .bind(n.listen_port as i64)
+                .bind(n.port_auto as i64)
+                .bind(&n.connect_ip)
+                .bind(&n.protocol)
+                .bind(&n.strategy)
+                .bind(secret_to_keep)
+                .bind(n.priority)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "INSERT INTO direct_tunnel_nodes (tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+                )
+                .bind(tunnel_id)
+                .bind(&n.client_id)
+                .bind(&n.role)
+                .bind(n.hop_index)
+                .bind(n.listen_port as i64)
+                .bind(n.port_auto as i64)
+                .bind(&n.connect_ip)
+                .bind(&n.protocol)
+                .bind(&n.strategy)
+                .bind(&n.auth_secret)
+                .bind(&n.auth_secret_old)
+                .bind(n.auth_version.max(1))
+                .bind(n.priority)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        let revs = Self::bump_clients_in_tx(&mut tx, bump_clients).await?;
+        tx.commit().await?;
+        Ok((true, revs))
+    }
+
+    pub async fn get_direct_tunnel(&self, id: i64) -> Result<Option<DirectTunnelRow>> {
+        let row = sqlx::query(
+            "SELECT id, name, enabled, protocol, ip_preference, use_compression, allow_private_targets, bandwidth_limit, runtime_status, runtime_message, remark, created_at, updated_at \
+             FROM direct_tunnels WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| DirectTunnelRow::from_row(&r)))
+    }
+
+    pub async fn list_direct_tunnels(&self) -> Result<Vec<DirectTunnelRow>> {
+        let rows = sqlx::query(
+            "SELECT id, name, enabled, protocol, ip_preference, use_compression, allow_private_targets, bandwidth_limit, runtime_status, runtime_message, remark, created_at, updated_at \
+             FROM direct_tunnels ORDER BY created_at, id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(DirectTunnelRow::from_row).collect())
+    }
+
+    pub async fn list_direct_tunnel_nodes(
+        &self,
+        tunnel_id: i64,
+    ) -> Result<Vec<DirectTunnelNodeRow>> {
+        let rows = sqlx::query(
+            "SELECT id, tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, created_at, updated_at \
+             FROM direct_tunnel_nodes WHERE tunnel_id = ?1 ORDER BY hop_index, priority, id",
+        )
+        .bind(tunnel_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(DirectTunnelNodeRow::from_row).collect())
+    }
+
+    pub async fn list_all_direct_tunnel_nodes(&self) -> Result<Vec<DirectTunnelNodeRow>> {
+        let rows = sqlx::query(
+            "SELECT id, tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, created_at, updated_at \
+             FROM direct_tunnel_nodes ORDER BY tunnel_id, hop_index, priority, id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(DirectTunnelNodeRow::from_row).collect())
+    }
+
+    pub async fn list_direct_tunnel_nodes_for_client(
+        &self,
+        client_id: &str,
+    ) -> Result<Vec<DirectTunnelNodeRow>> {
+        let rows = sqlx::query(
+            "SELECT id, tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, created_at, updated_at \
+             FROM direct_tunnel_nodes WHERE client_id = ?1 ORDER BY tunnel_id, hop_index, priority, id",
+        )
+        .bind(client_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(DirectTunnelNodeRow::from_row).collect())
+    }
+
+    pub async fn count_client_tunnel_refs(&self, client_id: &str) -> Result<i64> {
+        let cnt: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM direct_tunnel_nodes WHERE client_id = ?1")
+                .bind(client_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(cnt)
+    }
+
+    pub async fn set_direct_tunnel_enabled(
+        &self,
+        id: i64,
+        enabled: bool,
+        bump_clients: &[String],
+    ) -> Result<(bool, Vec<(String, i64)>)> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        let r = sqlx::query(
+            "UPDATE direct_tunnels SET enabled=?2, runtime_status=?3, runtime_message='', updated_at=?4 WHERE id=?1",
+        )
+        .bind(id)
+        .bind(enabled as i64)
+        .bind(if enabled { "pending" } else { "stopped" })
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if r.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok((false, Vec::new()));
+        }
+        let revs = Self::bump_clients_in_tx(&mut tx, bump_clients).await?;
+        tx.commit().await?;
+        Ok((true, revs))
+    }
+
+    pub async fn delete_direct_tunnel(
+        &self,
+        id: i64,
+        bump_clients: &[String],
+    ) -> Result<(bool, Vec<(String, i64)>)> {
+        let mut tx = self.pool.begin().await?;
+        let r = sqlx::query("DELETE FROM direct_tunnels WHERE id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let deleted = r.rows_affected() > 0;
+        let revs = if deleted {
+            Self::bump_clients_in_tx(&mut tx, bump_clients).await?
+        } else {
+            Vec::new()
+        };
+        tx.commit().await?;
+        Ok((deleted, revs))
+    }
+
+    pub async fn update_direct_tunnel_runtime(
+        &self,
+        id: i64,
+        status: &str,
+        message: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE direct_tunnels SET runtime_status=?2, runtime_message=?3, updated_at=?4 WHERE id=?1",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(message)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 零中断凭据轮换：将旧 `auth_secret` 移入 `auth_secret_old`，写入新密钥并递增 `auth_version`。
+    /// 使用 `UPDATE ... WHERE id = ?1 AND tunnel_id = ?4 RETURNING auth_version`，确保跨隧道 `node_id` 绝不会被误更新或回传版本号。
+    pub async fn rotate_direct_tunnel_secrets(
+        &self,
+        tunnel_id: i64,
+        new_secrets: &[(i64, String)],
+        bump_clients: &[String],
+    ) -> Result<(Vec<(i64, i64)>, Vec<(String, i64)>)> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        let mut versions = Vec::with_capacity(new_secrets.len());
+        for (node_id, new_secret) in new_secrets {
+            if let Some(ver) = sqlx::query_scalar::<_, i64>(
+                "UPDATE direct_tunnel_nodes \
+                 SET auth_secret_old = auth_secret, auth_secret = ?2, auth_version = auth_version + 1, updated_at = ?3 \
+                 WHERE id = ?1 AND tunnel_id = ?4 \
+                 RETURNING auth_version",
+            )
+            .bind(node_id)
+            .bind(new_secret)
+            .bind(now)
+            .bind(tunnel_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                versions.push((*node_id, ver));
+            }
+        }
+        let revs = if versions.is_empty() {
+            Vec::new()
+        } else {
+            Self::bump_clients_in_tx(&mut tx, bump_clients).await?
+        };
+        tx.commit().await?;
+        Ok((versions, revs))
+    }
+
+    /// 条件清空 `auth_secret_old`：仅当 `auth_version == target_auth_version` 时生效，
+    /// 防止 60s 内再次轮换被前一次延迟任务误清过渡窗。
+    pub async fn clear_node_old_secret_if_version(
+        &self,
+        node_id: i64,
+        target_auth_version: i64,
+    ) -> Result<bool> {
+        let r = sqlx::query(
+            "UPDATE direct_tunnel_nodes SET auth_secret_old = '', updated_at = ?3 \
+             WHERE id = ?1 AND auth_version = ?2 AND auth_secret_old != ''",
+        )
+        .bind(node_id)
+        .bind(target_auth_version)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() > 0)
+    }
+
+    pub async fn create_direct_forward(
+        &self,
+        f: &NewDirectTunnelForward,
+        bump_clients: &[String],
+    ) -> Result<(i64, Vec<(String, i64)>)> {
+        let now = now_ms();
+        let addrs_json = serde_json::to_string(&f.remote_addrs)?;
+        let mut tx = self.pool.begin().await?;
+        let r = sqlx::query(
+            "INSERT INTO direct_tunnel_forwards (tunnel_id, name, enabled, protocol, listen_ip, listen_port, port_auto, remote_addrs, target_strategy, proxy_proto_in, proxy_proto_out, bandwidth_limit, max_conns, bytes_in, bytes_out, runtime_status, runtime_message, remark, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, ?14, '', ?15, ?16, ?16)",
+        )
+        .bind(f.tunnel_id)
+        .bind(&f.name)
+        .bind(f.enabled as i64)
+        .bind(&f.protocol)
+        .bind(&f.listen_ip)
+        .bind(f.listen_port as i64)
+        .bind(f.port_auto as i64)
+        .bind(&addrs_json)
+        .bind(&f.target_strategy)
+        .bind(&f.proxy_proto_in)
+        .bind(&f.proxy_proto_out)
+        .bind(&f.bandwidth_limit)
+        .bind(f.max_conns as i64)
+        .bind(if f.enabled { "pending" } else { "stopped" })
+        .bind(&f.remark)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        let fid = r.last_insert_rowid();
+        let revs = Self::bump_clients_in_tx(&mut tx, bump_clients).await?;
+        tx.commit().await?;
+        Ok((fid, revs))
+    }
+
+    pub async fn update_direct_forward(
+        &self,
+        id: i64,
+        f: &NewDirectTunnelForward,
+        bump_clients: &[String],
+    ) -> Result<(bool, Vec<(String, i64)>)> {
+        let now = now_ms();
+        let addrs_json = serde_json::to_string(&f.remote_addrs)?;
+        let mut tx = self.pool.begin().await?;
+        let r = sqlx::query(
+            "UPDATE direct_tunnel_forwards SET tunnel_id=?2, name=?3, enabled=?4, protocol=?5, listen_ip=?6, listen_port=?7, port_auto=?8, remote_addrs=?9, target_strategy=?10, proxy_proto_in=?11, proxy_proto_out=?12, bandwidth_limit=?13, max_conns=?14, runtime_status=?15, runtime_message='', remark=?16, updated_at=?17 WHERE id=?1",
+        )
+        .bind(id)
+        .bind(f.tunnel_id)
+        .bind(&f.name)
+        .bind(f.enabled as i64)
+        .bind(&f.protocol)
+        .bind(&f.listen_ip)
+        .bind(f.listen_port as i64)
+        .bind(f.port_auto as i64)
+        .bind(&addrs_json)
+        .bind(&f.target_strategy)
+        .bind(&f.proxy_proto_in)
+        .bind(&f.proxy_proto_out)
+        .bind(&f.bandwidth_limit)
+        .bind(f.max_conns as i64)
+        .bind(if f.enabled { "pending" } else { "stopped" })
+        .bind(&f.remark)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if r.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok((false, Vec::new()));
+        }
+        let revs = Self::bump_clients_in_tx(&mut tx, bump_clients).await?;
+        tx.commit().await?;
+        Ok((true, revs))
+    }
+
+    pub async fn get_direct_forward(&self, id: i64) -> Result<Option<DirectTunnelForwardRow>> {
+        let row = sqlx::query(
+            "SELECT id, tunnel_id, name, enabled, protocol, listen_ip, listen_port, port_auto, remote_addrs, target_strategy, proxy_proto_in, proxy_proto_out, bandwidth_limit, max_conns, bytes_in, bytes_out, runtime_status, runtime_message, remark, created_at, updated_at \
+             FROM direct_tunnel_forwards WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| DirectTunnelForwardRow::from_row(&r)))
+    }
+
+    pub async fn list_direct_forwards(
+        &self,
+        tunnel_id: Option<i64>,
+    ) -> Result<Vec<DirectTunnelForwardRow>> {
+        let rows = if let Some(tid) = tunnel_id {
+            sqlx::query(
+                "SELECT id, tunnel_id, name, enabled, protocol, listen_ip, listen_port, port_auto, remote_addrs, target_strategy, proxy_proto_in, proxy_proto_out, bandwidth_limit, max_conns, bytes_in, bytes_out, runtime_status, runtime_message, remark, created_at, updated_at \
+                 FROM direct_tunnel_forwards WHERE tunnel_id = ?1 ORDER BY created_at, id",
+            )
+            .bind(tid)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT id, tunnel_id, name, enabled, protocol, listen_ip, listen_port, port_auto, remote_addrs, target_strategy, proxy_proto_in, proxy_proto_out, bandwidth_limit, max_conns, bytes_in, bytes_out, runtime_status, runtime_message, remark, created_at, updated_at \
+                 FROM direct_tunnel_forwards ORDER BY created_at, id",
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+        Ok(rows.iter().map(DirectTunnelForwardRow::from_row).collect())
+    }
+
+    pub async fn set_direct_forward_enabled(
+        &self,
+        id: i64,
+        enabled: bool,
+        bump_clients: &[String],
+    ) -> Result<(bool, Vec<(String, i64)>)> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        let r = sqlx::query(
+            "UPDATE direct_tunnel_forwards SET enabled=?2, runtime_status=?3, runtime_message='', updated_at=?4 WHERE id=?1",
+        )
+        .bind(id)
+        .bind(enabled as i64)
+        .bind(if enabled { "pending" } else { "stopped" })
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if r.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok((false, Vec::new()));
+        }
+        let revs = Self::bump_clients_in_tx(&mut tx, bump_clients).await?;
+        tx.commit().await?;
+        Ok((true, revs))
+    }
+
+    pub async fn update_direct_forward_port(
+        &self,
+        id: i64,
+        listen_port: u16,
+        port_auto: bool,
+        bump_clients: &[String],
+    ) -> Result<(bool, Vec<(String, i64)>)> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        let r = sqlx::query(
+            "UPDATE direct_tunnel_forwards SET listen_port=?2, port_auto=?3, runtime_status=CASE WHEN enabled=1 THEN 'pending' ELSE 'stopped' END, runtime_message='', updated_at=?4 WHERE id=?1",
+        )
+        .bind(id)
+        .bind(listen_port as i64)
+        .bind(port_auto as i64)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if r.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok((false, Vec::new()));
+        }
+        let revs = Self::bump_clients_in_tx(&mut tx, bump_clients).await?;
+        tx.commit().await?;
+        Ok((true, revs))
+    }
+
+    pub async fn delete_direct_forward(
+        &self,
+        id: i64,
+        bump_clients: &[String],
+    ) -> Result<(bool, Vec<(String, i64)>)> {
+        let mut tx = self.pool.begin().await?;
+        let r = sqlx::query("DELETE FROM direct_tunnel_forwards WHERE id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let deleted = r.rows_affected() > 0;
+        let revs = if deleted {
+            Self::bump_clients_in_tx(&mut tx, bump_clients).await?
+        } else {
+            Vec::new()
+        };
+        tx.commit().await?;
+        Ok((deleted, revs))
+    }
+
+    pub async fn update_direct_forward_runtime(
+        &self,
+        id: i64,
+        status: &str,
+        message: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE direct_tunnel_forwards SET runtime_status=?2, runtime_message=?3, updated_at=?4 WHERE id=?1",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(message)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 流量增量饱和累加（封顶 `i64::MAX`，杜绝 SQLite 有符号 INTEGER 溢出变负）。
+    pub async fn add_direct_forward_traffic_saturated(
+        &self,
+        id: i64,
+        delta_in: u64,
+        delta_out: u64,
+    ) -> Result<()> {
+        let di = delta_in.min(i64::MAX as u64) as i64;
+        let do_ = delta_out.min(i64::MAX as u64) as i64;
+        if di == 0 && do_ == 0 {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE direct_tunnel_forwards SET \
+             bytes_in = CASE WHEN bytes_in > 9223372036854775807 - ?2 THEN 9223372036854775807 ELSE bytes_in + ?2 END, \
+             bytes_out = CASE WHEN bytes_out > 9223372036854775807 - ?3 THEN 9223372036854775807 ELSE bytes_out + ?3 END \
+             WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(di)
+        .bind(do_)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn reset_direct_forward_traffic(&self, id: i64) -> Result<bool> {
+        let r = sqlx::query(
+            "UPDATE direct_tunnel_forwards SET bytes_in = 0, bytes_out = 0, updated_at = ?2 WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() > 0)
+    }
+
+    /// 跨表查询某客户端节点当前已被占用的全部监听端口（在单事务快照内执行，保证 4 表读取一致）：
+    /// 1. 该节点作为 `entry` 参与的隧道下的 `direct_tunnel_forwards`（`exclude_tunnel_nodes_of` 同时排除该隧道角色迁移时的旧 `entry` 占用）；
+    /// 2. 该节点作为 `middle` / `exit` 的 `direct_tunnel_nodes.listen_port`；
+    /// 3. 该节点上的 `visitors.bind_port`。
+    pub async fn list_client_occupied_ports(
+        &self,
+        client_id: &str,
+        exclude_tunnel_nodes_of: Option<i64>,
+        exclude_forward_id: Option<i64>,
+        exclude_visitor_id: Option<i64>,
+    ) -> Result<Vec<OccupiedPort>> {
+        let mut tx = self.pool.begin().await?;
+        let out = Self::list_client_occupied_ports_conn(
+            &mut tx,
+            client_id,
+            exclude_tunnel_nodes_of,
+            exclude_forward_id,
+            exclude_visitor_id,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    /// 供写事务内部原子复用的跨表端口占用查询。
+    pub async fn list_client_occupied_ports_conn(
+        conn: &mut sqlx::SqliteConnection,
+        client_id: &str,
+        exclude_tunnel_nodes_of: Option<i64>,
+        exclude_forward_id: Option<i64>,
+        exclude_visitor_id: Option<i64>,
+    ) -> Result<Vec<OccupiedPort>> {
+        let mut out = Vec::new();
+        let default_listen_ip: String =
+            sqlx::query_scalar("SELECT listen_ip FROM clients WHERE id = ?1")
+                .bind(client_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .unwrap_or_else(|| "0.0.0.0".into());
+
+        // 1. 入口转发规则占用（DISTINCT 避免重复；编辑隧道变更节点角色时跳过该隧道旧 entry 绑定）
+        let fwd_rows = sqlx::query(
+            "SELECT DISTINCT f.id, f.tunnel_id, f.name, f.protocol, f.listen_ip, f.listen_port \
+             FROM direct_tunnel_forwards f \
+             INNER JOIN direct_tunnel_nodes n ON n.tunnel_id = f.tunnel_id \
+             WHERE n.client_id = ?1 AND n.role = 'entry'",
+        )
+        .bind(client_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        for r in fwd_rows {
+            let fid: i64 = r.get(0);
+            let tid: i64 = r.get(1);
+            if exclude_forward_id == Some(fid) || exclude_tunnel_nodes_of == Some(tid) {
+                continue;
+            }
+            let name: String = r.get(2);
+            let proto: String = r.get(3);
+            let lip: String = r.get(4);
+            let port = r.get::<i64, _>(5) as u16;
+            let bind_ip = if lip.trim().is_empty() {
+                default_listen_ip.clone()
+            } else {
+                lip
+            };
+            if proto == "tcp" || proto == "tcp+udp" {
+                out.push(OccupiedPort {
+                    proto: "tcp".into(),
+                    bind_ip: bind_ip.clone(),
+                    port,
+                    source: format!("forward:{fid}({name})"),
+                });
+            }
+            if proto == "udp" || proto == "tcp+udp" {
+                out.push(OccupiedPort {
+                    proto: "udp".into(),
+                    bind_ip,
+                    port,
+                    source: format!("forward:{fid}({name})"),
+                });
+            }
+        }
+
+        // 2. 中继监听端口占用（middle / exit）
+        let node_rows = sqlx::query(
+            "SELECT n.id, n.tunnel_id, n.role, n.listen_port, CASE WHEN n.protocol != '' THEN n.protocol ELSE t.protocol END \
+             FROM direct_tunnel_nodes n \
+             INNER JOIN direct_tunnels t ON t.id = n.tunnel_id \
+             WHERE n.client_id = ?1 AND n.role IN ('middle','exit') AND n.listen_port > 0",
+        )
+        .bind(client_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        for r in node_rows {
+            let nid: i64 = r.get(0);
+            let tid: i64 = r.get(1);
+            if exclude_tunnel_nodes_of == Some(tid) {
+                continue;
+            }
+            let role: String = r.get(2);
+            let port = r.get::<i64, _>(3) as u16;
+            let tproto: String = r.get(4);
+            let l4 = rh_protocol::TunnelTransport::parse(&tproto)
+                .map(|p| p.l4_proto())
+                .unwrap_or("tcp");
+            out.push(OccupiedPort {
+                proto: l4.into(),
+                bind_ip: default_listen_ip.clone(),
+                port,
+                source: format!("relay:{nid}(tunnel={tid},{role})"),
+            });
+        }
+
+        // 3. Visitor 本地端口占用
+        let vis_rows = sqlx::query(
+            "SELECT id, name, kind, bind_addr, bind_port FROM visitors WHERE client_id = ?1 AND bind_port > 0",
+        )
+        .bind(client_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        for r in vis_rows {
+            let vid: i64 = r.get(0);
+            if exclude_visitor_id == Some(vid) {
+                continue;
+            }
+            let name: String = r.get(1);
+            let kind: String = r.get(2);
+            let bind_ip: String = r.get(3);
+            let port = r.get::<i64, _>(4) as u16;
+            let l4 = if kind == "sudp" { "udp" } else { "tcp" };
+            out.push(OccupiedPort {
+                proto: l4.into(),
+                bind_ip,
+                port,
+                source: format!("visitor:{vid}({name})"),
+            });
+        }
+
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OccupiedPort {
+    pub proto: String,
+    pub bind_ip: String,
+    pub port: u16,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DirectTunnelRow {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    pub protocol: String,
+    pub ip_preference: String,
+    pub use_compression: bool,
+    pub allow_private_targets: bool,
+    pub bandwidth_limit: String,
+    pub runtime_status: String,
+    pub runtime_message: String,
+    pub remark: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl DirectTunnelRow {
+    fn from_row(r: &SqliteRow) -> Self {
+        Self {
+            id: r.get(0),
+            name: r.get(1),
+            enabled: r.get::<i64, _>(2) != 0,
+            protocol: r.get(3),
+            ip_preference: r.get(4),
+            use_compression: r.get::<i64, _>(5) != 0,
+            allow_private_targets: r.get::<i64, _>(6) != 0,
+            bandwidth_limit: r.get(7),
+            runtime_status: r.get(8),
+            runtime_message: r.get(9),
+            remark: r.get(10),
+            created_at: r.get(11),
+            updated_at: r.get(12),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct DirectTunnelNodeRow {
+    pub id: i64,
+    pub tunnel_id: i64,
+    pub client_id: String,
+    pub role: String,
+    pub hop_index: i64,
+    pub listen_port: u16,
+    pub port_auto: bool,
+    pub connect_ip: String,
+    pub protocol: String,
+    pub strategy: String,
+    pub auth_secret: String,
+    pub auth_secret_old: String,
+    pub auth_version: i64,
+    pub priority: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl std::fmt::Debug for DirectTunnelNodeRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectTunnelNodeRow")
+            .field("id", &self.id)
+            .field("tunnel_id", &self.tunnel_id)
+            .field("client_id", &self.client_id)
+            .field("role", &self.role)
+            .field("hop_index", &self.hop_index)
+            .field("listen_port", &self.listen_port)
+            .field("port_auto", &self.port_auto)
+            .field("connect_ip", &self.connect_ip)
+            .field("protocol", &self.protocol)
+            .field("strategy", &self.strategy)
+            .field(
+                "auth_secret",
+                &if self.auth_secret.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field(
+                "auth_secret_old",
+                &if self.auth_secret_old.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("auth_version", &self.auth_version)
+            .field("priority", &self.priority)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+impl DirectTunnelNodeRow {
+    fn from_row(r: &SqliteRow) -> Self {
+        Self {
+            id: r.get(0),
+            tunnel_id: r.get(1),
+            client_id: r.get(2),
+            role: r.get(3),
+            hop_index: r.get(4),
+            listen_port: r.get::<i64, _>(5) as u16,
+            port_auto: r.get::<i64, _>(6) != 0,
+            connect_ip: r.get(7),
+            protocol: r.get(8),
+            strategy: r.get(9),
+            auth_secret: r.get(10),
+            auth_secret_old: r.get(11),
+            auth_version: r.get(12),
+            priority: r.get(13),
+            created_at: r.get(14),
+            updated_at: r.get(15),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DirectTunnelForwardRow {
+    pub id: i64,
+    pub tunnel_id: i64,
+    pub name: String,
+    pub enabled: bool,
+    pub protocol: String,
+    pub listen_ip: String,
+    pub listen_port: u16,
+    pub port_auto: bool,
+    pub remote_addrs: Vec<String>,
+    pub target_strategy: String,
+    pub proxy_proto_in: String,
+    pub proxy_proto_out: String,
+    pub bandwidth_limit: String,
+    pub max_conns: u32,
+    pub bytes_in: i64,
+    pub bytes_out: i64,
+    pub runtime_status: String,
+    pub runtime_message: String,
+    pub remark: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl DirectTunnelForwardRow {
+    fn from_row(r: &SqliteRow) -> Self {
+        let raw_addrs: String = r.get(8);
+        let remote_addrs: Vec<String> = serde_json::from_str(&raw_addrs).unwrap_or_default();
+        Self {
+            id: r.get(0),
+            tunnel_id: r.get(1),
+            name: r.get(2),
+            enabled: r.get::<i64, _>(3) != 0,
+            protocol: r.get(4),
+            listen_ip: r.get(5),
+            listen_port: r.get::<i64, _>(6) as u16,
+            port_auto: r.get::<i64, _>(7) != 0,
+            remote_addrs,
+            target_strategy: r.get(9),
+            proxy_proto_in: r.get(10),
+            proxy_proto_out: r.get(11),
+            bandwidth_limit: r.get(12),
+            max_conns: r.get::<i64, _>(13).clamp(0, u32::MAX as i64) as u32,
+            bytes_in: r.get(14),
+            bytes_out: r.get(15),
+            runtime_status: r.get(16),
+            runtime_message: r.get(17),
+            remark: r.get(18),
+            created_at: r.get(19),
+            updated_at: r.get(20),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NewDirectTunnel {
+    pub name: String,
+    pub enabled: bool,
+    pub protocol: String,
+    pub ip_preference: String,
+    pub use_compression: bool,
+    pub allow_private_targets: bool,
+    pub bandwidth_limit: String,
+    pub remark: String,
+}
+
+#[derive(Clone)]
+pub struct NewDirectTunnelNode {
+    pub client_id: String,
+    pub role: String,
+    pub hop_index: i64,
+    pub listen_port: u16,
+    pub port_auto: bool,
+    pub connect_ip: String,
+    pub protocol: String,
+    pub strategy: String,
+    pub auth_secret: String,
+    pub auth_secret_old: String,
+    pub auth_version: i64,
+    pub priority: i64,
+}
+
+impl std::fmt::Debug for NewDirectTunnelNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewDirectTunnelNode")
+            .field("client_id", &self.client_id)
+            .field("role", &self.role)
+            .field("hop_index", &self.hop_index)
+            .field("listen_port", &self.listen_port)
+            .field("port_auto", &self.port_auto)
+            .field("connect_ip", &self.connect_ip)
+            .field("protocol", &self.protocol)
+            .field("strategy", &self.strategy)
+            .field(
+                "auth_secret",
+                &if self.auth_secret.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field(
+                "auth_secret_old",
+                &if self.auth_secret_old.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("auth_version", &self.auth_version)
+            .field("priority", &self.priority)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NewDirectTunnelForward {
+    pub tunnel_id: i64,
+    pub name: String,
+    pub enabled: bool,
+    pub protocol: String,
+    pub listen_ip: String,
+    pub listen_port: u16,
+    pub port_auto: bool,
+    pub remote_addrs: Vec<String>,
+    pub target_strategy: String,
+    pub proxy_proto_in: String,
+    pub proxy_proto_out: String,
+    pub bandwidth_limit: String,
+    pub max_conns: u32,
+    pub remark: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1268,5 +2350,266 @@ mod tests {
         // 外键级联
         db.delete_client("cid-1").await.unwrap();
         assert!(db.get_proxy(id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_tunnel_migration_crud_restrict_and_saturation() {
+        let db = Db::open("sqlite::memory:").await.unwrap();
+        db.create_client("c-entry", "entry", &"a".repeat(64), "")
+            .await
+            .unwrap();
+        db.create_client("c-exit", "exit", &"b".repeat(64), "")
+            .await
+            .unwrap();
+        db.update_client_network(
+            "c-exit",
+            &ClientNetworkUpdate {
+                public_ipv4: Some("203.0.113.10".into()),
+                port_range: Some("20000-20100".into()),
+                port_alloc_mode: Some("random".into()),
+                allow_private_egress: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let c_exit = db.get_client("c-exit").await.unwrap().unwrap();
+        assert_eq!(c_exit.public_ipv4, "203.0.113.10");
+        assert_eq!(c_exit.port_range, "20000-20100");
+        assert_eq!(c_exit.port_alloc_mode, "random");
+        assert!(c_exit.allow_private_egress);
+
+        let (tid, revs) = db
+            .create_direct_tunnel_with_nodes(
+                &NewDirectTunnel {
+                    name: "t1".into(),
+                    enabled: true,
+                    protocol: "tls".into(),
+                    ip_preference: "auto".into(),
+                    use_compression: false,
+                    allow_private_targets: false,
+                    bandwidth_limit: "100MB".into(),
+                    remark: "r".into(),
+                },
+                &[
+                    NewDirectTunnelNode {
+                        client_id: "c-entry".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        port_auto: false,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        auth_secret: String::new(),
+                        auth_secret_old: String::new(),
+                        auth_version: 1,
+                        priority: 0,
+                    },
+                    NewDirectTunnelNode {
+                        client_id: "c-exit".into(),
+                        role: "exit".into(),
+                        hop_index: 999,
+                        listen_port: 20001,
+                        port_auto: true,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        auth_secret: "1".repeat(64),
+                        auth_secret_old: String::new(),
+                        auth_version: 1,
+                        priority: 0,
+                    },
+                ],
+                &["c-entry".into(), "c-exit".into()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(revs.len(), 2);
+        assert_eq!(db.count_client_tunnel_refs("c-exit").await.unwrap(), 1);
+        // ON DELETE RESTRICT：仍被隧道引用的客户端禁止直接删除
+        assert!(db.delete_client("c-exit").await.is_err());
+
+        let nodes = db.list_direct_tunnel_nodes(tid).await.unwrap();
+        let exit_node = nodes.iter().find(|n| n.role == "exit").unwrap();
+        let exit_nid = exit_node.id;
+        // Debug 脱敏不回显密钥
+        let dbg_str = format!("{exit_node:?}");
+        assert!(!dbg_str.contains(&"1".repeat(64)));
+        assert!(dbg_str.contains("[REDACTED]"));
+
+        // 原地 diff 更新隧道：保留节点 id 与 auth_secret 稳定不变，同时清空旧 runtime_message
+        db.update_direct_tunnel_runtime(tid, "error", "old err")
+            .await
+            .unwrap();
+        let (updated, _) = db
+            .update_direct_tunnel_with_nodes(
+                tid,
+                &NewDirectTunnel {
+                    name: "t1".into(),
+                    enabled: true,
+                    protocol: "tls".into(),
+                    ip_preference: "auto".into(),
+                    use_compression: false,
+                    allow_private_targets: false,
+                    bandwidth_limit: "50MB".into(),
+                    remark: "updated".into(),
+                },
+                &[
+                    NewDirectTunnelNode {
+                        client_id: "c-entry".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        port_auto: false,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        auth_secret: String::new(),
+                        auth_secret_old: String::new(),
+                        auth_version: 1,
+                        priority: 0,
+                    },
+                    NewDirectTunnelNode {
+                        client_id: "c-exit".into(),
+                        role: "exit".into(),
+                        hop_index: 999,
+                        listen_port: 20001,
+                        port_auto: true,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        auth_secret: "9".repeat(64), // 保留节点不应被覆盖
+                        auth_secret_old: String::new(),
+                        auth_version: 1,
+                        priority: 0,
+                    },
+                ],
+                &["c-entry".into(), "c-exit".into()],
+            )
+            .await
+            .unwrap();
+        assert!(updated);
+        let t_after = db.get_direct_tunnel(tid).await.unwrap().unwrap();
+        assert_eq!(t_after.runtime_message, "");
+        let nodes_after = db.list_direct_tunnel_nodes(tid).await.unwrap();
+        let exit_after = nodes_after.iter().find(|n| n.role == "exit").unwrap();
+        assert_eq!(exit_after.id, exit_nid, "编辑隧道后保留节点 id 必须稳定");
+        assert_eq!(
+            exit_after.auth_secret,
+            "1".repeat(64),
+            "保留节点密钥不得漂移"
+        );
+
+        // 不存在的隧道更新不得推进 client revision
+        let rev_before = db
+            .get_client("c-entry")
+            .await
+            .unwrap()
+            .unwrap()
+            .config_revision;
+        let (hit, revs_miss) = db
+            .set_direct_tunnel_enabled(999_999, false, &["c-entry".into()])
+            .await
+            .unwrap();
+        assert!(!hit);
+        assert!(revs_miss.is_empty());
+        assert_eq!(
+            db.get_client("c-entry")
+                .await
+                .unwrap()
+                .unwrap()
+                .config_revision,
+            rev_before
+        );
+
+        // 跨隧道 node_id 轮换不得返回无关节点版本号
+        let (cross_vers, cross_revs) = db
+            .rotate_direct_tunnel_secrets(
+                tid + 999,
+                &[(exit_nid, "x".repeat(64))],
+                &["c-exit".into()],
+            )
+            .await
+            .unwrap();
+        assert!(cross_vers.is_empty());
+        assert!(cross_revs.is_empty());
+
+        // 双密钥轮换 + 条件清空 auth_version 守卫
+        let (vers, _) = db
+            .rotate_direct_tunnel_secrets(
+                tid,
+                &[(exit_nid, "2".repeat(64))],
+                &["c-entry".into(), "c-exit".into()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(vers, vec![(exit_nid, 2)]);
+        // 旧版本号不清空
+        assert!(!db
+            .clear_node_old_secret_if_version(exit_nid, 1)
+            .await
+            .unwrap());
+        // 匹配版本号才清空
+        assert!(db
+            .clear_node_old_secret_if_version(exit_nid, 2)
+            .await
+            .unwrap());
+
+        let (fid, _) = db
+            .create_direct_forward(
+                &NewDirectTunnelForward {
+                    tunnel_id: tid,
+                    name: "fwd-1".into(),
+                    enabled: true,
+                    protocol: "tcp+udp".into(),
+                    listen_ip: String::new(),
+                    listen_port: 18080,
+                    port_auto: true,
+                    remote_addrs: vec!["example.com:443".into()],
+                    target_strategy: "fifo".into(),
+                    proxy_proto_in: "none".into(),
+                    proxy_proto_out: "none".into(),
+                    bandwidth_limit: "10MB".into(),
+                    max_conns: 100,
+                    remark: String::new(),
+                },
+                &["c-entry".into()],
+            )
+            .await
+            .unwrap();
+        // 流量饱和累加不溢出变负
+        db.add_direct_forward_traffic_saturated(fid, u64::MAX, 512)
+            .await
+            .unwrap();
+        let fwd = db.get_direct_forward(fid).await.unwrap().unwrap();
+        assert_eq!(fwd.bytes_in, i64::MAX);
+        assert_eq!(fwd.bytes_out, 512);
+        assert!(db.reset_direct_forward_traffic(fid).await.unwrap());
+        let fwd2 = db.get_direct_forward(fid).await.unwrap().unwrap();
+        assert_eq!(fwd2.bytes_in, 0);
+        assert_eq!(fwd2.bytes_out, 0);
+
+        // 跨表端口占用检查
+        let occ = db
+            .list_client_occupied_ports("c-entry", None, None, None)
+            .await
+            .unwrap();
+        assert!(occ.iter().any(|o| o.proto == "tcp" && o.port == 18080));
+        assert!(occ.iter().any(|o| o.proto == "udp" && o.port == 18080));
+        let occ_exit = db
+            .list_client_occupied_ports("c-exit", None, None, None)
+            .await
+            .unwrap();
+        assert!(occ_exit.iter().any(|o| o.proto == "tcp" && o.port == 20001));
+
+        // 删隧道后释放引用，客户端方可删除
+        let (deleted, _) = db
+            .delete_direct_tunnel(tid, &["c-entry".into(), "c-exit".into()])
+            .await
+            .unwrap();
+        assert!(deleted);
+        assert!(db.get_direct_forward(fid).await.unwrap().is_none());
+        db.delete_client("c-exit").await.unwrap();
     }
 }

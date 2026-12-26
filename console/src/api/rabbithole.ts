@@ -26,6 +26,16 @@ export interface ClientRow {
   bytes_in?: number;
   bytes_out?: number;
   conns_current?: number;
+  /** Direct Tunnel 节点网络与端口池配置。 */
+  public_ipv4?: string;
+  public_ipv6?: string;
+  intranet_ip?: string;
+  listen_ip?: string;
+  port_range?: string;
+  port_alloc_mode?: 'sequential' | 'random' | string;
+  allow_private_egress?: boolean;
+  supports_direct_tunnel?: boolean;
+  reported_ips?: string[];
 }
 
 export interface ServiceRow {
@@ -103,6 +113,13 @@ export async function createClient(data: {
   max_conns?: number;
   flow_limit?: number;
   max_services?: number;
+  public_ipv4?: string;
+  public_ipv6?: string;
+  intranet_ip?: string;
+  listen_ip?: string;
+  port_range?: string;
+  port_alloc_mode?: string;
+  allow_private_egress?: boolean;
 }): Promise<{ id: string; secret: string }> {
   return httpPost('/clients', data);
 }
@@ -116,6 +133,13 @@ export async function updateClient(
     max_conns?: number;
     flow_limit?: number;
     max_services?: number;
+    public_ipv4?: string;
+    public_ipv6?: string;
+    intranet_ip?: string;
+    listen_ip?: string;
+    port_range?: string;
+    port_alloc_mode?: string;
+    allow_private_egress?: boolean;
   },
 ): Promise<unknown> {
   return httpPut(`/clients/${id}`, data);
@@ -180,6 +204,205 @@ export async function enableVisitor(id: number): Promise<unknown> {
 }
 export async function disableVisitor(id: number): Promise<unknown> {
   return httpPost(`/visitors/${id}/disable`);
+}
+
+// ---------- Direct Tunnels（客户端直连中转隧道） ----------
+export interface DirectTunnelNodeView {
+  id: number;
+  tunnel_id: number;
+  client_id: string;
+  client_name: string;
+  client_online: boolean;
+  supports_direct_tunnel: boolean;
+  role: 'entry' | 'middle' | 'exit' | string;
+  hop_index: number;
+  listen_port: number;
+  port_auto: boolean;
+  connect_ip: string;
+  protocol: string;
+  strategy: string;
+  auth_version: number;
+  priority: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface DirectTunnelRow {
+  id: number;
+  name: string;
+  enabled: boolean;
+  protocol: string;
+  ip_preference: string;
+  use_compression: boolean;
+  allow_private_targets: boolean;
+  bandwidth_limit: string;
+  runtime_status: string;
+  runtime_message: string;
+  remark: string;
+  created_at: number;
+  updated_at: number;
+  nodes: DirectTunnelNodeView[];
+  forward_count: number;
+}
+
+export interface DirectTunnelNodeInput {
+  client_id: string;
+  role: 'entry' | 'middle' | 'exit';
+  hop_index: number;
+  listen_port?: number;
+  connect_ip?: string;
+  protocol?: string;
+  strategy?: string;
+  priority?: number;
+}
+
+export interface UpsertDirectTunnelPayload {
+  name: string;
+  enabled: boolean;
+  protocol: string;
+  ip_preference: string;
+  use_compression: boolean;
+  allow_private_targets: boolean;
+  bandwidth_limit: string;
+  remark: string;
+  nodes: DirectTunnelNodeInput[];
+}
+
+export interface DirectForwardRow {
+  id: number;
+  tunnel_id: number;
+  tunnel_name: string;
+  name: string;
+  enabled: boolean;
+  protocol: 'tcp' | 'udp' | 'tcp+udp' | string;
+  listen_ip: string;
+  listen_port: number;
+  port_auto: boolean;
+  remote_addrs: string[];
+  target_strategy: string;
+  proxy_proto_in: string;
+  proxy_proto_out: string;
+  bandwidth_limit: string;
+  max_conns: number;
+  bytes_in: number;
+  bytes_out: number;
+  active_conns: number;
+  runtime_status: string;
+  runtime_message: string;
+  remark: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface UpsertDirectForwardPayload {
+  tunnel_id: number;
+  name: string;
+  enabled: boolean;
+  protocol: string;
+  listen_ip: string;
+  listen_port: number;
+  remote_addrs: string[];
+  target_strategy: string;
+  proxy_proto_in: string;
+  proxy_proto_out: string;
+  bandwidth_limit: string;
+  max_conns: number;
+  remark: string;
+}
+
+export interface TunnelDiagnoseResult {
+  tunnel_id: number;
+  request_id: number;
+  target_addr: null | string;
+  nodes: Array<{
+    client_id: string;
+    client_name: string;
+    role: string;
+    hop_index: number;
+    status: string;
+    message: string;
+    results: Array<{
+      node_id: number;
+      addr: string;
+      ok: boolean;
+      rtt_ms?: number;
+      error?: string;
+    }>;
+  }>;
+}
+
+export async function listDirectTunnels(): Promise<DirectTunnelRow[]> {
+  return httpGet<DirectTunnelRow[]>('/direct-tunnels');
+}
+export async function createDirectTunnel(
+  payload: UpsertDirectTunnelPayload,
+): Promise<DirectTunnelRow> {
+  return httpPost<DirectTunnelRow>('/direct-tunnels', payload);
+}
+export async function updateDirectTunnel(
+  id: number,
+  payload: UpsertDirectTunnelPayload,
+): Promise<DirectTunnelRow> {
+  return httpPut<DirectTunnelRow>(`/direct-tunnels/${id}`, payload);
+}
+export async function deleteDirectTunnel(id: number): Promise<unknown> {
+  return httpDelete(`/direct-tunnels/${id}`);
+}
+export async function enableDirectTunnel(id: number): Promise<unknown> {
+  return httpPost(`/direct-tunnels/${id}/enable`);
+}
+export async function disableDirectTunnel(id: number): Promise<unknown> {
+  return httpPost(`/direct-tunnels/${id}/disable`);
+}
+export async function rotateDirectTunnelSecrets(id: number): Promise<unknown> {
+  return httpPost(`/direct-tunnels/${id}/rotate-secrets`);
+}
+export async function diagnoseDirectTunnel(
+  id: number,
+  target_addr?: string,
+): Promise<TunnelDiagnoseResult> {
+  return httpPost<TunnelDiagnoseResult>(
+    `/direct-tunnels/${id}/diagnose`,
+    target_addr ? { target_addr } : {},
+  );
+}
+
+export async function listDirectForwards(params?: {
+  tunnel_id?: number;
+}): Promise<DirectForwardRow[]> {
+  return httpGet<DirectForwardRow[]>('/direct-forwards', { params });
+}
+export async function createDirectForward(
+  payload: UpsertDirectForwardPayload,
+): Promise<DirectForwardRow> {
+  return httpPost<DirectForwardRow>('/direct-forwards', payload);
+}
+export async function updateDirectForward(
+  id: number,
+  payload: UpsertDirectForwardPayload,
+): Promise<DirectForwardRow> {
+  return httpPut<DirectForwardRow>(`/direct-forwards/${id}`, payload);
+}
+export async function deleteDirectForward(id: number): Promise<unknown> {
+  return httpDelete(`/direct-forwards/${id}`);
+}
+export async function enableDirectForward(id: number): Promise<unknown> {
+  return httpPost(`/direct-forwards/${id}/enable`);
+}
+export async function disableDirectForward(id: number): Promise<unknown> {
+  return httpPost(`/direct-forwards/${id}/disable`);
+}
+export async function reallocateDirectForwardPort(
+  id: number,
+  mode?: string,
+): Promise<DirectForwardRow> {
+  return httpPost<DirectForwardRow>(
+    `/direct-forwards/${id}/reallocate-port`,
+    mode ? { mode } : {},
+  );
+}
+export async function resetDirectForwardTraffic(id: number): Promise<unknown> {
+  return httpPost(`/direct-forwards/${id}/reset-traffic`);
 }
 
 // ---------- certs(F6 契约;后端 M3 落地前 404,页面容错) ----------

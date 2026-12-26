@@ -357,6 +357,8 @@ pub fn frame_type_of_client(m: &ClientMessage) -> FrameType {
         ClientMessage::UserConnect(_) => FrameType::USER_CONNECT,
         ClientMessage::HealthReport(_) => FrameType::HEALTH_REPORT,
         ClientMessage::NatHoleReport(_) => FrameType::NAT_HOLE_REPORT,
+        ClientMessage::TunnelTrafficReport(_) => FrameType::TUNNEL_TRAFFIC_REPORT,
+        ClientMessage::TunnelProbeReport(_) => FrameType::TUNNEL_PROBE_REPORT,
     }
 }
 
@@ -1172,15 +1174,21 @@ impl SessionCarrierDialer {
 
 /// 建立:连接 → 控制流 → HELLO/挑战/应答 → 运行会话循环。
 /// Err 返回触发外层重连。
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn connect_and_run(
     cfg: Arc<ClientConfig>,
     shutdown: CancellationToken,
 ) -> Result<(), SessionError> {
-    // 内层保持 `anyhow::Result`:函数体里有几十处 `?`(IO / serde / 传输),
-    // 逐处换成 SessionError 只会把 `From` 实现写成一大片样板,而真正的
-    // 语义差别只有一条 —— **是不是服务端明确拒绝**。所以这里只做一次
-    // 分类:内层遇到拒绝时用 [`reject`] 打上类型标记,外层 `downcast` 回来。
-    match connect_and_run_inner(cfg, shutdown).await {
+    connect_and_run_with_tunnel(cfg, shutdown, None).await
+}
+
+/// 带进程级 `TunnelRuntime` 的会话入口：控制面瞬断只解绑 `send_tx`，不中断存量直连数据面。
+pub async fn connect_and_run_with_tunnel(
+    cfg: Arc<ClientConfig>,
+    shutdown: CancellationToken,
+    tunnel: Option<Arc<crate::tunnel::TunnelRuntime>>,
+) -> Result<(), SessionError> {
+    match connect_and_run_inner(cfg, shutdown, tunnel).await {
         Ok(()) => Ok(()),
         Err(e) => match e.downcast::<SessionError>() {
             Ok(sess_err) => Err(sess_err),
@@ -1242,6 +1250,7 @@ fn take_test_runtime_pool_override() -> Option<TestPoolOverrideFn> {
 async fn connect_and_run_inner(
     cfg: Arc<ClientConfig>,
     shutdown: CancellationToken,
+    tunnel: Option<Arc<crate::tunnel::TunnelRuntime>>,
 ) -> anyhow::Result<()> {
     // 解析服务端地址(issue #2):IP 直连快路径零开销;域名经
     // forward::resolve(TTL 缓存/自定义 DNS)。放在重连循环**内部**:
@@ -1320,7 +1329,15 @@ async fn connect_and_run_inner(
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         capabilities: vec![
-            "tcp", "udp", "http", "https", "stcp", "sudp", "xtcp", "tcpmux",
+            "tcp",
+            "udp",
+            "http",
+            "https",
+            "stcp",
+            "sudp",
+            "xtcp",
+            "tcpmux",
+            rh_protocol::CAPABILITY_DIRECT_TUNNEL,
         ]
         .into_iter()
         .map(String::from)
@@ -1328,6 +1345,7 @@ async fn connect_and_run_inner(
         // 首条连接:无会话归属,走完整挑战应答认证(附加载体报到见下方)
         session_id: None,
         attach_auth: None,
+        reported_ips: Vec::new(),
     };
     frame::write_frame(&mut control, FrameType::HELLO, &serde_json::to_vec(&hello)?).await?;
     let mut buf = bytes::BytesMut::with_capacity(1024);
@@ -1479,6 +1497,7 @@ async fn connect_and_run_inner(
             capabilities: Vec::new(),
             session_id: Some(session_id.clone()),
             attach_auth: Some(attach_auth),
+            reported_ips: Vec::new(),
         };
         let payload = std::sync::Arc::new(serde_json::to_vec(&attach)?);
         attach_payload = Some(payload.clone());
@@ -1697,8 +1716,26 @@ async fn connect_and_run_inner(
         conn_counter: AtomicU64::new(0),
     });
     let _ = shutdown.clone();
+    let tunnel_epoch = if let Some(rt) = &tunnel {
+        rt.attach_control_tx(sess.send_tx.clone()).await
+    } else {
+        0
+    };
     let sweeper = sess.spawn_waiting_sweeper();
-    let outcome = run_loop(sess.clone(), control, send_rx, shutdown, buf).await;
+    let outcome = run_loop(
+        sess.clone(),
+        control,
+        send_rx,
+        shutdown,
+        buf,
+        tunnel.clone(),
+        tunnel_epoch,
+    )
+    .await;
+    // 控制面断开只解绑 send_tx，绝不关停进程级 TunnelRuntime（仅致命拒绝/进程退出才清理）
+    if let Some(rt) = &tunnel {
+        rt.detach_control_tx().await;
+    }
     sess.cancel.cancel();
     sweeper.abort();
     // 显式关停主载体与所有打洞直连载体,并释放会话内瞬态槽位
@@ -1745,16 +1782,9 @@ async fn run_loop(
     mut control: BoxedIo,
     mut send_rx: mpsc::Receiver<bytes::Bytes>,
     shutdown: CancellationToken,
-    // 握手阶段累积的缓冲,可能已含后续帧的残留字节。
-    //
-    // `frame::read_frame` 内部用 `read_buf` 读,一次可能读进多帧;握手结束后
-    // 若像修前那样在这里 `BytesMut::with_capacity` 新建缓冲,残留字节就被
-    // 直接丢弃。而服务端正是**背靠背**写 HELLO_ACK → SERVER_CERT →
-    // ServiceSync:丢掉 ServiceSync 后客户端不会发 SYNC_REQUEST、服务端也
-    // 不重发,表现为"连上了但所有规则不启动"。局域网(NODELAY 下各帧常被
-    // 合并到同一批)恰恰是最容易触发的场景。数据通道侧早已用 PrependedIo
-    // 处理同款问题,控制面这里是唯一漏点。
     mut buf: bytes::BytesMut,
+    tunnel: Option<Arc<crate::tunnel::TunnelRuntime>>,
+    tunnel_epoch: u64,
 ) -> Result<(), SessionError> {
     // 致命错误(服务端拒绝)必须一路传到 `main` 的重连循环:那里才知道
     // 该不该顶到最大退避并打印「需人工修正凭据」。修前这里返回 `()`,
@@ -1786,7 +1816,16 @@ async fn run_loop(
                 match r {
                     Ok((ty, payload)) => {
                         last_rx = std::time::Instant::now();
-                        if let Err(e) = dispatch_frame(&sess, ty, &payload, &shutdown).await {
+                        if let Err(e) = dispatch_frame_with_tunnel(
+                            &sess,
+                            ty,
+                            &payload,
+                            &shutdown,
+                            tunnel.as_ref(),
+                            tunnel_epoch,
+                        )
+                        .await
+                        {
                             warn!(error = %e, "control dispatch error");
                             // 致命错误(如服务端在会话中途下发 AUTH_FAILED /
                             // CLIENT_DISABLED)必须带出去;其它错误只是断线,
@@ -1899,7 +1938,31 @@ async fn run_loop(
                 break;
             }
             _ = shutdown.cancelled() => {
-                let _ = control.shutdown().await;
+                // 优雅退出前尽力冲刷最后一拍直连隧道流量增量，并把控制面待发帧写完再关闭流
+                if let Some(rt) = &tunnel {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        rt.flush_traffic_report(),
+                    )
+                    .await;
+                    use tokio::io::AsyncWriteExt as _;
+                    while let Ok(bytes) = send_rx.try_recv() {
+                        match tokio::time::timeout(
+                            Duration::from_millis(500),
+                            control.write_all(&bytes),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            _ => break,
+                        }
+                    }
+                }
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    control.shutdown(),
+                )
+                .await;
                 break;
             }
         }
@@ -1925,12 +1988,24 @@ async fn run_loop(
     }
 }
 
-/// 供 main 循环调用的读分发(见 run_session)。
+/// 供 main 循环/测试调用的读分发(不含进程级直连隧道运行时)。
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn dispatch_frame(
     sess: &Arc<ClientSession>,
     ty: FrameType,
     payload: &[u8],
     shutdown: &CancellationToken,
+) -> anyhow::Result<()> {
+    dispatch_frame_with_tunnel(sess, ty, payload, shutdown, None, 0).await
+}
+
+pub async fn dispatch_frame_with_tunnel(
+    sess: &Arc<ClientSession>,
+    ty: FrameType,
+    payload: &[u8],
+    shutdown: &CancellationToken,
+    tunnel: Option<&Arc<crate::tunnel::TunnelRuntime>>,
+    tunnel_epoch: u64,
 ) -> anyhow::Result<()> {
     // 控制流消息经会话队列下发,均为 ServerMessage 信封;
     // 裸帧(握手/数据通道指派)另见 open_data_channel。
@@ -1942,20 +2017,17 @@ pub async fn dispatch_frame(
             | FrameType::CREATE_DATA_CHANNEL
             | FrameType::NAT_HOLE_PREPARE
             | FrameType::NAT_HOLE_CONNECT
+            | FrameType::TUNNEL_DIAGNOSE
             | FrameType::ERROR
     ) {
         let m: ServerMessage = serde_json::from_slice(payload)?;
         match m {
             ServerMessage::ServiceSync(s) => {
-                // E-5:重连全量同步期间,逐实体 stop/start(含每个 visitor
-                // 一次 listener bind)串行占住读分支,写/心跳/cancel 整体
-                // 停摆,时长正比规则数。表更新(锁内收集)同步完成后即 ACK,
-                // 启停 spawn 出去 —— 与 upsert visitor 重试的处理同型。
-                // 行为变化(有意):服务端 confirmed_revision 提前(ACK 先于
-                // 监听就绪);服务端状态推进用自身 rt.bound,不读客户端 bind
-                // 结果,语义安全,客户端仍会逐条执行启停。
                 let mut new_proxies: HashMap<u64, ProxySpec> = HashMap::new();
                 let mut new_visitors: HashMap<u64, VisitorSpec> = HashMap::new();
+                let mut new_listeners = Vec::new();
+                let mut new_routes = Vec::new();
+                let mut new_forwards = Vec::new();
                 for e in s.entities {
                     match e {
                         rh_protocol::message::SyncEntity::Proxy(p) => {
@@ -1964,35 +2036,87 @@ pub async fn dispatch_frame(
                         rh_protocol::message::SyncEntity::Visitor(v) => {
                             new_visitors.insert(v.id, v);
                         }
+                        rh_protocol::message::SyncEntity::RelayListener(l) => {
+                            new_listeners.push(*l);
+                        }
+                        rh_protocol::message::SyncEntity::TunnelRoute(r) => {
+                            new_routes.push(*r);
+                        }
+                        rh_protocol::message::SyncEntity::TunnelForward(f) => {
+                            new_forwards.push(*f);
+                        }
                     }
                 }
                 let changes = collect_sync_changes(sess, &new_proxies, &new_visitors).await;
                 let revision = s.revision;
                 ack(sess, revision, None).await;
                 if !changes.is_empty() {
-                    // R1:启停半部排进串行化链(修前裸 spawn,与紧随的
-                    // ServiceUpdate 可并发对同一 visitor stop/start)
                     let sess2 = sess.clone();
                     spawn_entity_op(sess, async move {
                         run_sync_changes(&sess2, changes).await;
                         info!(revision, "sync applied");
                     });
                 }
+                if let Some(rt) = tunnel {
+                    rt.enqueue_sync(
+                        tunnel_epoch,
+                        revision,
+                        new_listeners,
+                        new_routes,
+                        new_forwards,
+                    );
+                }
             }
             ServerMessage::ServiceUpdate(u) => {
-                // 定点 ACK:proxy 实体携带 id(visitor 实体服务端无运行时,
-                // 全量推进只覆盖 proxy,携带 None 走全量)。id 须在 upsert
-                // 消费 entity 前取出。
-                let sid = match &u.entity {
-                    rh_protocol::message::SyncEntity::Proxy(p) => Some(p.id),
-                    rh_protocol::message::SyncEntity::Visitor(_) => None,
-                };
-                upsert(sess, u.entity).await;
-                ack(sess, u.revision, sid).await;
+                let revision = u.revision;
+                match u.entity {
+                    rh_protocol::message::SyncEntity::Proxy(p) => {
+                        let sid = Some(p.id);
+                        upsert(sess, rh_protocol::message::SyncEntity::Proxy(p)).await;
+                        ack(sess, revision, sid).await;
+                    }
+                    rh_protocol::message::SyncEntity::Visitor(v) => {
+                        upsert(sess, rh_protocol::message::SyncEntity::Visitor(v)).await;
+                        ack(sess, revision, None).await;
+                    }
+                    rh_protocol::message::SyncEntity::RelayListener(l) => {
+                        if let Some(rt) = tunnel {
+                            rt.enqueue_upsert_listener(tunnel_epoch, revision, *l);
+                        }
+                    }
+                    rh_protocol::message::SyncEntity::TunnelRoute(r) => {
+                        if let Some(rt) = tunnel {
+                            rt.enqueue_upsert_route(tunnel_epoch, revision, *r);
+                        }
+                    }
+                    rh_protocol::message::SyncEntity::TunnelForward(f) => {
+                        if let Some(rt) = tunnel {
+                            rt.enqueue_upsert_forward(tunnel_epoch, revision, *f);
+                        }
+                    }
+                }
             }
             ServerMessage::ServiceRemove(r) => {
-                remove_entity(sess, &r.entity_type, r.entity_id).await;
-                ack(sess, r.revision, None).await;
+                if matches!(
+                    r.entity_type.as_str(),
+                    rh_protocol::ENTITY_RELAY_LISTENER
+                        | rh_protocol::ENTITY_TUNNEL_ROUTE
+                        | rh_protocol::ENTITY_TUNNEL_FORWARD
+                ) {
+                    if let Some(rt) = tunnel {
+                        rt.enqueue_remove(tunnel_epoch, r.revision, r.entity_type, r.entity_id);
+                    }
+                } else {
+                    remove_entity(sess, &r.entity_type, r.entity_id).await;
+                    ack(sess, r.revision, None).await;
+                }
+            }
+            ServerMessage::TunnelDiagnose(diag) => {
+                if let Some(rt) = tunnel.cloned() {
+                    tokio::spawn(async move {
+                        crate::tunnel::stats::handle_diagnose(rt, diag).await;
+                    });
+                }
             }
             ServerMessage::CreateDataChannel(c) => {
                 tracing::debug!(request_id = c.request_id, entity = ?c.entity, "create data channel received");
@@ -2114,6 +2238,7 @@ async fn ack(sess: &Arc<ClientSession>, revision: u64, service_id: Option<u64>) 
             revision,
             ok: true,
             service_id,
+            entity: None,
             error: None,
         })),
     )
@@ -2141,6 +2266,9 @@ async fn apply_sync(
             rh_protocol::message::SyncEntity::Visitor(v) => {
                 new_visitors.insert(v.id, v);
             }
+            rh_protocol::message::SyncEntity::RelayListener(_)
+            | rh_protocol::message::SyncEntity::TunnelRoute(_)
+            | rh_protocol::message::SyncEntity::TunnelForward(_) => {}
         }
     }
     let changes = collect_sync_changes(sess, &new_proxies, &new_visitors).await;
@@ -2339,16 +2467,6 @@ async fn upsert(sess: &Arc<ClientSession>, e: rh_protocol::message::SyncEntity) 
                 changed
             };
             if changed {
-                // R1:stop + 带重试启动作为**一个**链单元执行,链按到达
-                // 顺序执行(见 `spawn_entity_op`)。
-                //
-                // 修前这一段的理由是"启停已串行化,不存在并发 start
-                // 覆盖" —— **那条理由不成立**:`spawn` + `Mutex` 只互斥
-                // 不保序,同步链的陈旧 start 完全可能后于 update 链的
-                // 新 start 执行,把新 token 覆盖掉、把旧端口的监听器
-                // 孤儿化。保序由 FIFO 链提供,陈旧 start 的兜底由
-                // `visitor_run::start` 的表内 spec 校验提供(它不依赖
-                // 链的正确性)。
                 let sess2 = sess.clone();
                 spawn_entity_op(sess, async move {
                     stop_visitor(&sess2, v.id).await;
@@ -2356,24 +2474,35 @@ async fn upsert(sess: &Arc<ClientSession>, e: rh_protocol::message::SyncEntity) 
                 });
             }
         }
+        rh_protocol::message::SyncEntity::RelayListener(_)
+        | rh_protocol::message::SyncEntity::TunnelRoute(_)
+        | rh_protocol::message::SyncEntity::TunnelForward(_) => {}
     }
 }
 
 async fn remove_entity(sess: &Arc<ClientSession>, entity_type: &str, id: u64) {
-    // R1:stop 入串行化链与 upsert/SYNC 启停全序化(表移除保持同步,
-    // ACK 前置语义不变)。
-    if entity_type == "proxy" {
-        sess.proxies.lock().await.remove(&id);
-        let sess2 = sess.clone();
-        spawn_entity_op(sess, async move {
-            stop_proxy(&sess2, id).await;
-        });
-    } else {
-        sess.visitors.lock().await.remove(&id);
-        let sess2 = sess.clone();
-        spawn_entity_op(sess, async move {
-            stop_visitor(&sess2, id).await;
-        });
+    // 显式按实体类型匹配：未知类型仅告警跳过，绝不回落误删同 ID 的 visitor。
+    match entity_type {
+        "proxy" => {
+            sess.proxies.lock().await.remove(&id);
+            let sess2 = sess.clone();
+            spawn_entity_op(sess, async move {
+                stop_proxy(&sess2, id).await;
+            });
+        }
+        "visitor" => {
+            sess.visitors.lock().await.remove(&id);
+            let sess2 = sess.clone();
+            spawn_entity_op(sess, async move {
+                stop_visitor(&sess2, id).await;
+            });
+        }
+        other => {
+            warn!(
+                entity_type = other,
+                id, "ignoring remove for unknown entity type"
+            );
+        }
     }
 }
 
@@ -3776,6 +3905,7 @@ mod control_frame_tests {
                     capabilities: vec![],
                     session_id: None,
                     attach_auth: None,
+                    reported_ips: Vec::new(),
                 }),
                 FrameType::HELLO,
             ),
@@ -3799,6 +3929,7 @@ mod control_frame_tests {
                     revision: 1,
                     ok: true,
                     service_id: None,
+                    entity: None,
                     error: None,
                 }),
                 FrameType::APPLY_RESULT,
@@ -5216,6 +5347,8 @@ mod run_loop_heartbeat_no_lockup_tests {
             send_rx,
             CancellationToken::new(),
             bytes::BytesMut::new(),
+            None,
+            0,
         ));
         // 保住 server 端:不让 read_frame 立刻 EOF
         let _server_keepalive = server_side;
@@ -6029,6 +6162,7 @@ mod r1_sync_update_race_tests {
             capabilities: Vec::new(),
             session_id: Some("sid-dialer".into()),
             attach_auth: Some(attach_hmac(b"secret", "sid-dialer")),
+            reported_ips: Vec::new(),
         };
         let payload = Arc::new(serde_json::to_vec(&attach_hello).unwrap());
 
@@ -6151,6 +6285,7 @@ mod r1_sync_update_race_tests {
             capabilities: Vec::new(),
             session_id: Some("sid-tls".into()),
             attach_auth: Some(attach_hmac(b"secret", "sid-tls")),
+            reported_ips: Vec::new(),
         };
         let payload = Arc::new(serde_json::to_vec(&attach_hello).unwrap());
 
@@ -6431,7 +6566,7 @@ mod r1_sync_update_race_tests {
         };
         let shutdown = CancellationToken::new();
 
-        let res = connect_and_run_inner(Arc::new(cfg), shutdown).await;
+        let res = connect_and_run_inner(Arc::new(cfg), shutdown, None).await;
         let err = res.expect_err("MITM 附加载体必须导致握手在发送 attach_auth 前中止");
         let msg = err.to_string();
         assert!(
@@ -6545,6 +6680,8 @@ mod r1_sync_update_race_tests {
             send_rx,
             shutdown,
             bytes::BytesMut::new(),
+            None,
+            0,
         ));
 
         // 等 run_loop 确实进入 StalledControlIo::poll_write
@@ -6932,7 +7069,7 @@ mod r1_sync_update_race_tests {
         });
         let cli_shutdown = CancellationToken::new();
         let cli_sd = cli_shutdown.clone();
-        let cli_task = tokio::spawn(async move { connect_and_run_inner(cfg, cli_sd).await });
+        let cli_task = tokio::spawn(async move { connect_and_run_inner(cfg, cli_sd, None).await });
 
         // 等待初始附加载体报到完成(attach_count >= 1)
         tokio::time::timeout(Duration::from_secs(3), async {

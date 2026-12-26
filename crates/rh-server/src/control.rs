@@ -206,8 +206,10 @@ pub async fn bind_transport(
     // 自签证书;曾经这里是 AppState 上的全局单值、只由首个监听器注入,
     // 客户端连第 2 个及以后的加密监听器时会收到别人的证书,比对必然失败,
     // 而且报错文案是"可能存在中间人"——把安全问题排查引向错误方向。
-    let leaf_cert: Option<Arc<[u8]>> = rh_transport::tls::leaf_der_of(&cfg.tls).map(Arc::from);
+    // 先执行 listen（若使用 persist_prefix 自动生成证书则在此落盘），再读取同源叶子证书，
+    // 消除此前 leaf_der_of 早于 listen 的隐式顺序依赖。
     let listener = rh_transport::listen(cfg, state.mux_streams.clone()).await?;
+    let leaf_cert: Option<Arc<[u8]>> = rh_transport::tls::leaf_der_of(&cfg.tls).map(Arc::from);
     Ok((listener, leaf_cert))
 }
 
@@ -379,7 +381,15 @@ async fn auth_and_run(
             .unwrap_or_else(|e| e.into_inner())
             .control_send_queue,
     );
-    let sess = Session::new(latest.id.clone(), session_id.clone(), epoch, cancel, qtx);
+    let sess = Session::new_with_meta(
+        latest.id.clone(),
+        session_id.clone(),
+        epoch,
+        cancel,
+        qtx,
+        hello.capabilities.clone(),
+        hello.reported_ips.clone(),
+    );
     if let Some(old) = state.sessions.register(sess.clone()) {
         info!(client = %latest.name, old_epoch = old.epoch, "session replaced");
         old.cancel.cancel();
@@ -1073,6 +1083,7 @@ fn frame_type_of(msg: &ServerMessage) -> FrameType {
         ServerMessage::Pong(_) => FrameType::PONG,
         ServerMessage::NatHolePrepare(_) => FrameType::NAT_HOLE_PREPARE,
         ServerMessage::NatHoleConnect(_) => FrameType::NAT_HOLE_CONNECT,
+        ServerMessage::TunnelDiagnose(_) => FrameType::TUNNEL_DIAGNOSE,
         ServerMessage::Error(_) => FrameType::ERROR,
     }
 }
@@ -1133,6 +1144,12 @@ pub async fn handle_client_message(
         }
         ClientMessage::NatHoleReport(r) => {
             crate::nathole::on_report(&state, &sess, r).await;
+        }
+        ClientMessage::TunnelTrafficReport(r) => {
+            crate::direct_tunnel::on_traffic_report(&state, &sess, r).await;
+        }
+        ClientMessage::TunnelProbeReport(r) => {
+            crate::direct_tunnel::on_probe_report(&state, &sess, r).await;
         }
         ClientMessage::Hello(_) | ClientMessage::AuthResponse(_) => {
             // 非首帧出现:协议违例,忽略(由读循环决定是否断开)
@@ -1525,6 +1542,7 @@ mod carrier_ack_tests {
             capabilities: Vec::new(),
             session_id: Some(session_id.into()),
             attach_auth,
+            reported_ips: Vec::new(),
         }
     }
 
@@ -2123,6 +2141,7 @@ mod carrier_attach_concurrency_tests {
                 TEST_CLIENT_SECRET.as_bytes(),
                 &format!("rh3:attach:{sid}"),
             )),
+            reported_ips: Vec::new(),
         }
     }
 

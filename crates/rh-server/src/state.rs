@@ -40,6 +40,8 @@ pub struct AppState {
     pub udp_relays: Arc<Mutex<std::collections::HashSet<u64>>>,
     /// XTCP 打洞协调器。
     pub nathole: Arc<crate::nathole::NatCoordinator>,
+    /// 直连中转隧道（Direct Tunnel）运行态协调器。
+    pub direct_tunnels: Arc<crate::direct_tunnel::DirectTunnelState>,
     /// C7:登录限速第一级 —— 每 IP(防用户名轮换绕过)。
     pub login_limiter: Arc<governor::DefaultKeyedRateLimiter<String>>,
     /// C7:登录限速第二级 —— 每 IP+用户名。
@@ -457,6 +459,7 @@ impl AppState {
             relay_pairs: Arc::new(Mutex::new(HashMap::new())),
             udp_relays: Arc::new(Mutex::new(std::collections::HashSet::new())),
             nathole: Arc::new(crate::nathole::NatCoordinator::new()),
+            direct_tunnels: Arc::new(crate::direct_tunnel::DirectTunnelState::new()),
             // 每 IP 30 次/分钟(宽桶,容纳办公室 NAT 后多人同时输错)
             login_limiter: Arc::new(governor::RateLimiter::keyed(governor::Quota::per_minute(
                 std::num::NonZeroU32::new(30).unwrap(),
@@ -749,6 +752,10 @@ pub struct Metrics {
     pub tcp_pool_dead_filtered: prometheus::IntCounter,
     /// R1.2:`START_FORWARD` 写失败触发的单次重试计数(label result = ok | failed)。
     pub start_forward_retry_total: prometheus::IntCounterVec,
+    /// 直连隧道转发规则累计字节数（direction = in | out）。
+    pub direct_forward_bytes_total: prometheus::IntCounterVec,
+    /// 直连隧道转发规则当前活跃连接数。
+    pub direct_forward_active_conns: prometheus::IntGaugeVec,
     /// 汇总(控制台 overview)。原子化:数据面每块字节都要经过这里,
     /// 全局互斥锁曾是所有转发连接的串行点。
     pub conns_current: std::sync::atomic::AtomicI64,
@@ -821,11 +828,29 @@ impl Metrics {
             &["result"],
         )
         .unwrap();
+        let direct_forward_bytes_total = prometheus::IntCounterVec::new(
+            Opts::new(
+                "rabbithole_direct_forward_bytes_total",
+                "bytes transferred through direct tunnel forwards (in/out)",
+            ),
+            &["tunnel_id", "forward_id", "direction"],
+        )
+        .unwrap();
+        let direct_forward_active_conns = IntGaugeVec::new(
+            Opts::new(
+                "rabbithole_direct_forward_active_conns",
+                "active connections on direct tunnel forwards",
+            ),
+            &["tunnel_id", "forward_id"],
+        )
+        .unwrap();
         let _ = registry.register(Box::new(session_failures_total.clone()));
         let _ = registry.register(Box::new(dropped_pong.clone()));
         let _ = registry.register(Box::new(udp_sessions_rejected.clone()));
         let _ = registry.register(Box::new(tcp_pool_dead_filtered.clone()));
         let _ = registry.register(Box::new(start_forward_retry_total.clone()));
+        let _ = registry.register(Box::new(direct_forward_bytes_total.clone()));
+        let _ = registry.register(Box::new(direct_forward_active_conns.clone()));
         Self {
             registry,
             connections,
@@ -838,6 +863,8 @@ impl Metrics {
             udp_sessions_rejected,
             tcp_pool_dead_filtered,
             start_forward_retry_total,
+            direct_forward_bytes_total,
+            direct_forward_active_conns,
             conns_current: std::sync::atomic::AtomicI64::new(0),
             console_bytes_in: std::sync::atomic::AtomicU64::new(0),
             console_bytes_out: std::sync::atomic::AtomicU64::new(0),
@@ -900,6 +927,56 @@ impl Metrics {
         self.bytes_out_total.inc_by(n as u64);
         self.console_bytes_out
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 记录直连隧道转发规则上报的上下行字节增量。
+    pub fn count_direct_forward_bytes(
+        &self,
+        tunnel_id: i64,
+        forward_id: i64,
+        delta_in: u64,
+        delta_out: u64,
+    ) {
+        let tid = tunnel_id.to_string();
+        let fid = forward_id.to_string();
+        if delta_in > 0 {
+            self.direct_forward_bytes_total
+                .with_label_values(&[tid.as_str(), fid.as_str(), "in"])
+                .inc_by(delta_in);
+        }
+        if delta_out > 0 {
+            self.direct_forward_bytes_total
+                .with_label_values(&[tid.as_str(), fid.as_str(), "out"])
+                .inc_by(delta_out);
+        }
+    }
+
+    /// 设置直连隧道转发规则当前活跃连接数。
+    pub fn set_direct_forward_active_conns(&self, tunnel_id: i64, forward_id: i64, active: u32) {
+        let tid = tunnel_id.to_string();
+        let fid = forward_id.to_string();
+        self.direct_forward_active_conns
+            .with_label_values(&[tid.as_str(), fid.as_str()])
+            .set(active as i64);
+    }
+
+    /// 删除直连转发规则时清理对应的 Prometheus 标签，防止时间序列基数无限增长。
+    pub fn remove_direct_forward_metrics(&self, tunnel_id: i64, forward_id: i64) {
+        let tid = tunnel_id.to_string();
+        let fid = forward_id.to_string();
+        let _ = self
+            .direct_forward_active_conns
+            .remove_label_values(&[tid.as_str(), fid.as_str()]);
+        let _ = self.direct_forward_bytes_total.remove_label_values(&[
+            tid.as_str(),
+            fid.as_str(),
+            "in",
+        ]);
+        let _ = self.direct_forward_bytes_total.remove_label_values(&[
+            tid.as_str(),
+            fid.as_str(),
+            "out",
+        ]);
     }
 }
 
@@ -2475,6 +2552,17 @@ impl AppState {
                     out.push(SyncEntity::Visitor(spec));
                 }
             }
+        }
+        // 严格按 capability 门控：仅向声明 "direct_tunnel" 的客户端下发直连隧道实体，
+        // 绝不向旧版客户端推送未知枚举变体导致反序列化断连死循环。
+        if self
+            .sessions
+            .get(client_id)
+            .is_some_and(|s| s.has_capability("direct_tunnel"))
+        {
+            let dt_entities =
+                crate::direct_tunnel::build_client_sync_entities(self, client_id).await;
+            out.extend(dt_entities);
         }
         out
     }

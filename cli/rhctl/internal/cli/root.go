@@ -76,8 +76,8 @@ func newRootCmd() *cobra.Command {
 		Use:   "rhctl",
 		Short: "rabbithole 管理端 CLI(一把 API Key 管全部资源)",
 		Long: `rhctl 是 rabbithole 管理 REST API 的命令行控制端:
-一把 API Key 完成 clients / services / visitors / stats / events / config / certs
-七组管理操作。
+一把 API Key 完成 clients / services / visitors / tunnels / forwards / stats / events / config / certs
+九组管理操作。
 
 凭据取值链:--server/--key > RH_SERVER/RH_API_KEY > profile(见 rhctl profile)> 默认。`,
 		Version: Version,

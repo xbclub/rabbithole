@@ -5,10 +5,12 @@ import {
   KeyRound,
   LayoutDashboard,
   Radio,
+  Route,
   Search,
   Server,
   Settings,
   ShieldCheck,
+  Waypoints,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -37,6 +39,8 @@ const ICONS: Record<string, LucideIcon> = {
   udp: Radio,
   domains: Globe,
   secret: KeyRound,
+  direct: Waypoints,
+  forward: Route,
   certs: ShieldCheck,
   settings: Settings,
 };

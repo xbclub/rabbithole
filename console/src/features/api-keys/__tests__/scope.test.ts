@@ -9,9 +9,9 @@ describe('scope 常量与后端对齐', () => {
   // ★ 这三个数必须与后端 scope 模块逐字相同。写死具体值(不用
   // READ_MASK|WRITE_MASK 表达式),后端改位定义、前端漏改时会红。
   it('三个预设值钉死', () => {
-    expect(READONLY).toBe(5461);
-    expect(OPS).toBe(5503);
-    expect(FULL).toBe(16383);
+    expect(READONLY).toBe(21845);
+    expect(OPS).toBe(54655);
+    expect(FULL).toBe(65535);
   });
 
   it('每个位常量等于 1<<n', () => {
@@ -27,12 +27,17 @@ describe('scope 常量与后端对齐', () => {
     expect(SCOPE_BITS.config_w).toBe(2048);
     expect(SCOPE_BITS.certs_r).toBe(4096);
     expect(SCOPE_BITS.certs_w).toBe(8192);
+    expect(SCOPE_BITS.tunnels_r).toBe(16384);
+    expect(SCOPE_BITS.tunnels_w).toBe(32768);
   });
 
-  it('scopeBadges 命中预设', () => {
+  it('scopeBadges 命中预设与旧版预设兼容', () => {
     expect(scopeBadges(READONLY)).toEqual(['只读']);
     expect(scopeBadges(OPS)).toEqual(['运维']);
     expect(scopeBadges(FULL)).toEqual(['全部权限']);
+    expect(scopeBadges(0x1555)).toEqual(['只读(旧版)']);
+    expect(scopeBadges(0x157f)).toEqual(['运维(旧版)']);
+    expect(scopeBadges(0x3fff)).toEqual(['全部权限(旧版)']);
   });
 
   it('scopeBadges 非预设按位展开', () => {

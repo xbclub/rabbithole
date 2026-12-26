@@ -7,6 +7,7 @@ pub mod certprov;
 pub mod frame;
 pub mod message;
 pub mod proxy;
+pub mod tunnel;
 pub mod visitor;
 
 pub use frame::{
@@ -18,6 +19,14 @@ pub use proxy::{
     BandwidthMode, CacheConfig, HeaderOp, HealthCheckKind, HealthCheckSpec, HttpProxyConfig,
     HttpsProxyConfig, PluginKind, PluginSpec, ProxyKind, ProxyProtoVersion, ProxySpec,
     ProxyTransport, StcpProxyConfig, SudpProxyConfig, TcpMuxProxyConfig, UdpProxyConfig,
+};
+pub use tunnel::{
+    ForwardProto, ForwardTrafficDelta, PeerAuth, PeerAuthAck, PeerCert, PeerChallenge, PeerHello,
+    PeerOpenStream, PeerPing, PeerPong, PeerTarget, ProbeHopResult, RelayListenerSpec,
+    RouteStrategy, StreamProto, TunnelDiagnose, TunnelForwardSpec, TunnelNodeRole,
+    TunnelProbeReport, TunnelRouteSpec, TunnelTrafficReport, TunnelTransport,
+    CAPABILITY_DIRECT_TUNNEL, DEFAULT_HOP_TTL, ENTITY_RELAY_LISTENER, ENTITY_TUNNEL_FORWARD,
+    ENTITY_TUNNEL_ROUTE, PEER_PROTOCOL_VERSION,
 };
 pub use visitor::{VisitorKind, VisitorSpec};
 

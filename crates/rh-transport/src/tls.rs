@@ -107,13 +107,13 @@ fn set_key_perm(_path: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
-/// 生成自签证书。
+/// 生成内存自签证书（零落盘，供直连隧道中继监听或无持久化路径场景使用）。
 ///
 /// **不用 `rcgen::generate_simple_self_signed`**:它的 CN 固定为
 /// `rcgen self signed cert`,在任何抓包里都是显眼的指纹(证书是明文传输的,
 /// 中间人/DPI 直接可读)。这里显式构造参数,CN 用 SAN 的首项(默认
 /// `localhost`),与普通自签证书无异。
-fn generate_self_signed() -> io::Result<(Vec<u8>, Vec<u8>)> {
+pub fn generate_self_signed() -> io::Result<(Vec<u8>, Vec<u8>)> {
     let mut names = vec![
         "localhost".to_string(),
         "127.0.0.1".to_string(),

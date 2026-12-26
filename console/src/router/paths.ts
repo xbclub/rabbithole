@@ -10,6 +10,8 @@ export const ROUTES = {
   udp: '/rabbithole/udp',
   domains: '/rabbithole/domains',
   secret: '/rabbithole/secret',
+  tunnels: '/rabbithole/tunnels',
+  forwards: '/rabbithole/forwards',
   certs: '/rabbithole/certs',
   settings: '/rabbithole/settings',
 } as const;
@@ -20,6 +22,8 @@ export const TUNNEL_HUB_PATHS: readonly string[] = [
   ROUTES.udp,
   ROUTES.domains,
   ROUTES.secret,
+  ROUTES.tunnels,
+  ROUTES.forwards,
 ];
 
 /**
@@ -83,6 +87,8 @@ export const NAV_GROUPS = [
       { title: '域名服务 (HTTP / HTTPS / TCPMux)', to: ROUTES.domains, icon: 'domains' },
       { title: '私网密钥访问 (STCP / SUDP / XTCP)', to: ROUTES.secret, icon: 'secret' },
       { title: 'P2P 访问器 (Visitors)', to: `${ROUTES.secret}?tab=visitors`, icon: 'secret' },
+      { title: '直连中转隧道 (Direct Tunnels)', to: ROUTES.tunnels, icon: 'direct' },
+      { title: '直连转发规则 (Direct Forwards)', to: ROUTES.forwards, icon: 'forward' },
       { title: 'TLS 证书金库', to: ROUTES.certs, icon: 'certs' },
     ],
   },

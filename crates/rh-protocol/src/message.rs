@@ -4,15 +4,25 @@
 //! nonce 挑战认证、服务端指令发起的数据通道、visitor 中继、NAT 打洞协调。
 
 use crate::proxy::ProxySpec;
+use crate::tunnel::{
+    RelayListenerSpec, TunnelDiagnose, TunnelForwardSpec, TunnelProbeReport, TunnelRouteSpec,
+    TunnelTrafficReport,
+};
 use crate::visitor::VisitorSpec;
 use serde::{Deserialize, Serialize};
 
-/// 配置同步条目:代理或 visitor。
+/// 配置同步条目:代理、visitor 或直连隧道实体。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum SyncEntity {
     Proxy(Box<ProxySpec>),
     Visitor(VisitorSpec),
+    #[serde(rename = "relay_listener")]
+    RelayListener(Box<RelayListenerSpec>),
+    #[serde(rename = "tunnel_route")]
+    TunnelRoute(Box<TunnelRouteSpec>),
+    #[serde(rename = "tunnel_forward")]
+    TunnelForward(Box<TunnelForwardSpec>),
 }
 
 /// 数据通道实体定位:代理或 visitor 侧。
@@ -70,6 +80,9 @@ pub struct Hello {
     /// 连接混入会话池。None/缺省 = 首载体(走完整挑战应答),线格式不变。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attach_auth: Option<String>,
+    /// Direct Tunnel:客户端上报的本机可达 IP 列表（仅作控制台参考，不覆盖管理员显式配置）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reported_ips: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -121,6 +134,10 @@ pub struct ApplyResult {
     /// 默认忽略未知字段,双向混布安全。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_id: Option<u64>,
+    /// Direct Tunnel 实体类型标识（"relay_listener" | "tunnel_route" | "tunnel_forward"）。
+    /// 旧客户端或 proxy/visitor ACK 缺省为 None，向后完全兼容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ApplyError>,
 }
@@ -373,6 +390,8 @@ pub enum ClientMessage {
     UserConnect(UserConnect),
     HealthReport(HealthReport),
     NatHoleReport(NatHoleReport),
+    TunnelTrafficReport(TunnelTrafficReport),
+    TunnelProbeReport(TunnelProbeReport),
 }
 
 /// 服务端→客户端消息。
@@ -390,6 +409,7 @@ pub enum ServerMessage {
     Pong(Pong),
     NatHolePrepare(NatHolePrepare),
     NatHoleConnect(NatHoleConnect),
+    TunnelDiagnose(TunnelDiagnose),
     Error(ErrorMessage),
 }
 
@@ -512,5 +532,135 @@ mod tests {
             assert_ne!(ty, FrameType::CARRIER_ATTACH_ACK);
         }
         assert_eq!(FrameType::CARRIER_ATTACH_ACK, FrameType(0x0109));
+    }
+
+    #[test]
+    fn direct_tunnel_sync_entity_and_messages_roundtrip() {
+        use crate::tunnel::{
+            ForwardProto, ForwardTrafficDelta, PeerTarget, RouteStrategy, TunnelNodeRole,
+            TunnelTransport, ENTITY_RELAY_LISTENER, ENTITY_TUNNEL_FORWARD, ENTITY_TUNNEL_ROUTE,
+        };
+        let sync = ServerMessage::ServiceSync(ServiceSync {
+            revision: 9,
+            entities: vec![
+                SyncEntity::RelayListener(Box::new(RelayListenerSpec {
+                    id: 1,
+                    tunnel_id: 10,
+                    role: TunnelNodeRole::Exit,
+                    enabled: true,
+                    listen_addr: "0.0.0.0".into(),
+                    listen_port: 24433,
+                    transport: TunnelTransport::Tls,
+                    auth_secret: "a".repeat(64),
+                    auth_secret_old: String::new(),
+                    allow_private_targets: false,
+                    next_route_id: None,
+                })),
+                SyncEntity::TunnelRoute(Box::new(TunnelRouteSpec {
+                    id: 10,
+                    tunnel_id: 10,
+                    enabled: true,
+                    strategy: RouteStrategy::Fifo,
+                    fail_timeout_s: 60,
+                    max_fails: 1,
+                    retries: 1,
+                    use_compression: false,
+                    bandwidth_limit: Some("100MB".into()),
+                    peers: vec![PeerTarget {
+                        node_id: 1,
+                        addr: "1.2.3.4:24433".into(),
+                        transport: TunnelTransport::Tls,
+                        auth_secret: "a".repeat(64),
+                        pool_carriers: 1,
+                    }],
+                })),
+                SyncEntity::TunnelForward(Box::new(TunnelForwardSpec {
+                    id: 2,
+                    tunnel_id: 10,
+                    route_id: 10,
+                    name: "https-fwd".into(),
+                    enabled: true,
+                    protocol: ForwardProto::TcpUdp,
+                    bind_addr: "0.0.0.0".into(),
+                    bind_port: 18443,
+                    remote_addrs: vec!["example.com:443".into()],
+                    target_strategy: RouteStrategy::Fifo,
+                    proxy_proto_in: ProxyProto::None,
+                    proxy_proto_out: ProxyProto::V2,
+                    bandwidth_limit: Some("20MB".into()),
+                    max_conns: 128,
+                })),
+            ],
+        });
+        let json = serde_json::to_string(&sync).unwrap();
+        assert!(json.contains(&format!(r#""type":"{ENTITY_RELAY_LISTENER}""#)));
+        assert!(json.contains(&format!(r#""type":"{ENTITY_TUNNEL_ROUTE}""#)));
+        assert!(json.contains(&format!(r#""type":"{ENTITY_TUNNEL_FORWARD}""#)));
+        let back: ServerMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(sync, back);
+
+        // ApplyResult 旧格式（无 entity）向后兼容
+        let legacy: ApplyResult = serde_json::from_str(r#"{"revision":3,"ok":true}"#).unwrap();
+        assert_eq!(legacy.entity, None);
+        assert_eq!(legacy.service_id, None);
+
+        // 新控制消息往返
+        let report = ClientMessage::TunnelTrafficReport(TunnelTrafficReport {
+            seq: 1,
+            items: vec![ForwardTrafficDelta {
+                forward_id: 2,
+                delta_in: 1024,
+                delta_out: 2048,
+                active_conns: 5,
+            }],
+        });
+        let raw = serde_json::to_string(&report).unwrap();
+        assert_eq!(serde_json::from_str::<ClientMessage>(&raw).unwrap(), report);
+    }
+
+    #[test]
+    fn direct_tunnel_frame_types_are_unique() {
+        use crate::FrameType;
+        let all = [
+            FrameType::HELLO,
+            FrameType::PING,
+            FrameType::SYNC_REQUEST,
+            FrameType::DATA_CHANNEL_HELLO,
+            FrameType::UDP_PACKET,
+            FrameType::APPLY_RESULT,
+            FrameType::AUTH_RESPONSE,
+            FrameType::USER_CONNECT,
+            FrameType::HEALTH_REPORT,
+            FrameType::NAT_HOLE_REPORT,
+            FrameType::TUNNEL_TRAFFIC_REPORT,
+            FrameType::TUNNEL_PROBE_REPORT,
+            FrameType::AUTH_CHALLENGE,
+            FrameType::HELLO_ACK,
+            FrameType::SERVICE_SYNC,
+            FrameType::SERVICE_UPDATE,
+            FrameType::SERVICE_REMOVE,
+            FrameType::CREATE_DATA_CHANNEL,
+            FrameType::PONG,
+            FrameType::START_FORWARD,
+            FrameType::START_VISITOR_RELAY,
+            FrameType::CARRIER_ATTACH_ACK,
+            FrameType::SERVER_CERT,
+            FrameType::NAT_HOLE_PREPARE,
+            FrameType::NAT_HOLE_CONNECT,
+            FrameType::TUNNEL_DIAGNOSE,
+            FrameType::ERROR,
+            FrameType::PEER_HELLO,
+            FrameType::PEER_CHALLENGE,
+            FrameType::PEER_AUTH,
+            FrameType::PEER_AUTH_ACK,
+            FrameType::PEER_CERT,
+            FrameType::PEER_PING,
+            FrameType::PEER_PONG,
+            FrameType::PEER_OPEN_STREAM,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for ty in all {
+            assert!(seen.insert(ty.0), "duplicate FrameType: {:#06x}", ty.0);
+        }
     }
 }

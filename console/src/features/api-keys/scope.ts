@@ -20,17 +20,27 @@ export const SCOPE_BITS = {
   config_w: 1 << 11,
   certs_r: 1 << 12,
   certs_w: 1 << 13,
+  tunnels_r: 1 << 14,
+  tunnels_w: 1 << 15,
 } as const;
 
-export const READONLY = 0x1555;
-export const OPS = 0x157f;
-export const FULL = 0x3fff;
+export const READONLY = 0x5555;
+export const OPS = 0xd57f;
+export const FULL = 0xffff;
+
+/** v0.9.x 旧版预设位掩码（不含 bit 14/15，兼容显示为旧版徽标，不静默提权）。 */
+const LEGACY_READONLY = 0x1555;
+const LEGACY_OPS = 0x157f;
+const LEGACY_FULL = 0x3fff;
 
 /** 徽标文字:命中预设就显示预设名,否则按位列出。 */
 export function scopeBadges(scopes: number): string[] {
   if (scopes === FULL) return ['全部权限'];
   if (scopes === OPS) return ['运维'];
   if (scopes === READONLY) return ['只读'];
+  if (scopes === LEGACY_FULL) return ['全部权限(旧版)'];
+  if (scopes === LEGACY_OPS) return ['运维(旧版)'];
+  if (scopes === LEGACY_READONLY) return ['只读(旧版)'];
   return Object.entries(SCOPE_BITS)
     .filter(([, bit]) => (scopes & bit) !== 0)
     .map(([name]) => name);

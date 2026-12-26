@@ -7,6 +7,7 @@ mod health;
 mod nathole_cli;
 mod plugins;
 mod session;
+mod tunnel;
 mod udpchan;
 mod visitor_run;
 
@@ -258,19 +259,30 @@ async fn async_main() -> anyhow::Result<()> {
         });
     }
 
+    // 进程级直连隧道运行时：控制面瞬断不销毁存量直连监听与连接池；
+    // 仅在收到致命拒绝（CLIENT_DISABLED / AUTH_FAILED）或进程退出时优雅清理。
+    let tunnel_rt = tunnel::TunnelRuntime::new(cfg.client_id.clone(), shutdown.clone());
+
     let mut backoff_secs = 1u64;
     loop {
         if shutdown.is_cancelled() {
+            tunnel_rt.teardown_all("process shutdown").await;
             return Ok(());
         }
         let started = std::time::Instant::now();
         let mut fatal = false;
-        match session::connect_and_run(cfg.clone(), shutdown.clone()).await {
+        match session::connect_and_run_with_tunnel(
+            cfg.clone(),
+            shutdown.clone(),
+            Some(tunnel_rt.clone()),
+        )
+        .await
+        {
             Ok(()) => {
                 info!("session ended");
             }
             Err(e) => {
-                // ★致命错误(服务端拒绝 / 版本不兼容)重连再多次也没用。
+                // ★致命错误(服务端拒绝 / 版本不兼容)重连再多次也不会有不同结果的失败。
                 //
                 // 修前一律按"网络抖动"处理:1,2,4,...,60s 无限重试,永久
                 // 冲击服务端(每次都走完整 TLS + 挑战应答,而服务端还要为
@@ -290,6 +302,11 @@ async fn async_main() -> anyhow::Result<()> {
                 match e.fatal_kind() {
                     Some(kind) => {
                         fatal = true;
+                        if let session::FatalKind::Rejected(code) = kind {
+                            if code == "CLIENT_DISABLED" || code == "AUTH_FAILED" {
+                                tunnel_rt.teardown_all(code).await;
+                            }
+                        }
                         error!(
                             error = %e,
                             kind = %kind,
@@ -313,6 +330,7 @@ async fn async_main() -> anyhow::Result<()> {
             backoff_secs = 60;
         }
         if shutdown.is_cancelled() {
+            tunnel_rt.teardown_all("process shutdown").await;
             return Ok(());
         }
         // ★加抖动,避免"雷群":服务端重启时,所有客户端按同一确定性序列
@@ -326,7 +344,10 @@ async fn async_main() -> anyhow::Result<()> {
         info!(retry_in = wait_secs, backoff = base, "reconnecting");
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
-            _ = shutdown.cancelled() => return Ok(()),
+            _ = shutdown.cancelled() => {
+                tunnel_rt.teardown_all("process shutdown").await;
+                return Ok(());
+            }
         }
         backoff_secs = (backoff_secs * 2).min(60);
     }

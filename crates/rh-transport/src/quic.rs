@@ -479,6 +479,11 @@ impl QuicConnection {
             Err(e) => Err(other_err(format!("quic accept_bi: {e}"))),
         }
     }
+
+    /// 主动关闭底层 QUIC 连接（立即发送 APPLICATION_CLOSE，不再滞留至 90s 空闲超时）。
+    pub fn close(&self) {
+        self.conn.close(0u32.into(), b"shutdown");
+    }
 }
 
 /// quinn 双向流包装为字节流(读 RecvStream,写 SendStream)。
@@ -1204,5 +1209,50 @@ mod tests {
         s.read_exact(&mut back).await.unwrap();
         assert_eq!(&back, b"ok", "服务端校验完成后必须回执");
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quic_shutdown_all_closes_connection_immediately() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (cert, key) = crate::tls::generate_self_signed().unwrap();
+        let srv_cfg = ServerTransportConfig {
+            protocol: crate::Protocol::Quic,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: crate::TlsServerOptions {
+                cert_pem: Some(cert),
+                key_pem: Some(key),
+                persist_prefix: None,
+            },
+            ..Default::default()
+        };
+        let mut listener = crate::listen(
+            &srv_cfg,
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(64)),
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr;
+        let srv = tokio::spawn(async move {
+            let inc = listener.accept().await.unwrap();
+            let _ = inc.mux.accept().await;
+        });
+        let cli_cfg = ClientTransportConfig {
+            protocol: crate::Protocol::Quic,
+            server_addr: addr,
+            tls: crate::TlsClientOptions {
+                insecure_skip_verify: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mux = crate::connect(&cli_cfg).await.unwrap();
+        assert!(mux.closes_streams_on_shutdown());
+        mux.shutdown_all();
+        // 主动 shutdown_all 后再开流应立刻失败，不会等 90s 空闲超时
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), mux.open_stream())
+            .await
+            .expect("open_stream should fail immediately after shutdown_all");
+        assert!(res.is_err());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), srv).await;
     }
 }

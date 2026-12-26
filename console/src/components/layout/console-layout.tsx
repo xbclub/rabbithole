@@ -15,16 +15,24 @@ import {
   PanelLeftOpen,
   PanelTop,
   Radio,
+  Route,
   Server,
   Settings,
   ShieldCheck,
+  Waypoints,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate, useSearchParams } from 'react-router';
 
 import { logoutApi } from '@/api/auth';
-import { listServices, listVisitors, statsOverview } from '@/api/rabbithole';
+import {
+  listDirectForwards,
+  listDirectTunnels,
+  listServices,
+  listVisitors,
+  statsOverview,
+} from '@/api/rabbithole';
 import { BrandMark } from '@/components/brand-mark';
 import { CommandPalette, CommandPaletteTrigger } from '@/components/command-palette';
 import { Mono } from '@/components/mono';
@@ -471,6 +479,11 @@ function SidebarShell({
   });
   const servicesQ = useQuery({ queryKey: qk.services(), queryFn: () => listServices() });
   const visitorsQ = useQuery({ queryKey: qk.visitors(), queryFn: () => listVisitors() });
+  const directTunnelsQ = useQuery({ queryKey: qk.directTunnels, queryFn: listDirectTunnels });
+  const directForwardsQ = useQuery({
+    queryKey: qk.directForwards(),
+    queryFn: () => listDirectForwards(),
+  });
 
   const tunnelCounts = useMemo(() => {
     const allServices = servicesQ.data ?? [];
@@ -492,8 +505,10 @@ function SidebarShell({
       domains,
       secret,
       visitors: allVisitors.length,
+      directTunnels: (directTunnelsQ.data ?? []).length,
+      directForwards: (directForwardsQ.data ?? []).length,
     };
-  }, [servicesQ.data, visitorsQ.data]);
+  }, [servicesQ.data, visitorsQ.data, directTunnelsQ.data, directForwardsQ.data]);
 
   const isVisitorsTab = pathname === ROUTES.secret && searchParams.get('tab') === 'visitors';
   const isAllLens = pathname === ROUTES.tcp && searchParams.get('lens') === 'all';
@@ -579,6 +594,22 @@ function SidebarShell({
           icon: Cable,
           active: isVisitorsTab,
           badge: tunnelCounts.visitors,
+        },
+        {
+          key: 'tunnel-direct',
+          title: '直连隧道',
+          to: ROUTES.tunnels,
+          icon: Waypoints,
+          active: pathname === ROUTES.tunnels,
+          badge: tunnelCounts.directTunnels,
+        },
+        {
+          key: 'tunnel-direct-forwards',
+          title: '直连转发',
+          to: ROUTES.forwards,
+          icon: Route,
+          active: pathname === ROUTES.forwards,
+          badge: tunnelCounts.directForwards,
         },
       ],
     },

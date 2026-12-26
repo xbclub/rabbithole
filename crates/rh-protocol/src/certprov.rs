@@ -29,23 +29,32 @@
 
 use ring::{aead, hkdf};
 
-/// 协议标签:子密钥与密文都绑定它,升级协议时改这里即可让旧密文失效。
+/// 控制面证书下发协议标签:子密钥与密文都绑定它,升级协议时改这里即可让旧密文失效。
 const INFO: &[u8] = b"rabbithole/tls-cert-provisioning/v1";
+
+/// 直连隧道 PEER_CERT 独立域标签:与控制面密文完全域分离,跨用途不可复用。
+pub const PEER_CERT_INFO: &[u8] = b"rabbithole/peer-tls-cert-provisioning/v1";
 
 /// 派生凭据(两端一致):32 字节 AEAD 密钥。
 ///
-/// 用 HKDF-SHA256,以 `secret` 为输入密钥材料、固定盐(`INFO`),
+/// 用 HKDF-SHA256,以 `secret` 为输入密钥材料、域标签 `info` 为盐与展开上下文,
 /// 输出专用的 32 字节密钥。不同用途共享 `secret` 也不会互相削弱。
-fn derive_key(secret: &[u8]) -> [u8; 32] {
-    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, INFO);
+fn derive_key_with_info(info: &[u8], secret: &[u8]) -> [u8; 32] {
+    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, info);
     let prk = salt.extract(secret);
+    let info_slices = [info];
     let okm = prk
-        .expand(&[INFO], &aead::AES_256_GCM)
+        .expand(&info_slices, &aead::AES_256_GCM)
         .expect("HKDF expand: 32 字节输出不可能超出长度限制");
     let mut key = [0u8; 32];
     okm.fill(&mut key)
         .expect("HKDF fill: 长度已匹配 AEAD 密钥长度");
     key
+}
+
+#[cfg(test)]
+fn derive_key(secret: &[u8]) -> [u8; 32] {
+    derive_key_with_info(INFO, secret)
 }
 
 /// 证书下发帧的在线格式。
@@ -57,18 +66,20 @@ pub struct SealedCert {
     pub ciphertext: Vec<u8>,
 }
 
-/// 服务端侧:加密自己的 TLS 证书(叶子证书 DER)发给客户端。
-///
-/// `nonce` 由调用方提供(每次连接随机),便于测试确定性注入。
-pub fn seal_cert(secret: &[u8], nonce: [u8; 12], cert_der: &[u8]) -> Option<SealedCert> {
-    let key = derive_key(secret);
+fn seal_cert_with_info(
+    info: &[u8],
+    aad: &[u8],
+    secret: &[u8],
+    nonce: [u8; 12],
+    cert_der: &[u8],
+) -> Option<SealedCert> {
+    let key = derive_key_with_info(info, secret);
     let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, &key).ok()?;
     let key = aead::LessSafeKey::new(unbound);
     let mut buf = cert_der.to_vec();
     key.seal_in_place_append_tag(
         aead::Nonce::assume_unique_for_key(nonce),
-        // AAD 绑定协议标签:密文无法被挪用到其它协议/版本
-        aead::Aad::from(INFO),
+        aead::Aad::from(aad),
         &mut buf,
     )
     .ok()?;
@@ -78,23 +89,79 @@ pub fn seal_cert(secret: &[u8], nonce: [u8; 12], cert_der: &[u8]) -> Option<Seal
     })
 }
 
-/// 客户端侧:解密服务端下发的证书。
-///
-/// 解密失败(密钥不符 / 密文被篡改 / nonce 被改)一律返回 None,
-/// 调用方必须视为"对端不可信"而不是"跳过校验"。
-pub fn open_cert(secret: &[u8], sealed: &SealedCert) -> Option<Vec<u8>> {
-    let key = derive_key(secret);
+fn open_cert_with_info(
+    info: &[u8],
+    aad: &[u8],
+    secret: &[u8],
+    sealed: &SealedCert,
+) -> Option<Vec<u8>> {
+    let key = derive_key_with_info(info, secret);
     let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, &key).ok()?;
     let key = aead::LessSafeKey::new(unbound);
     let mut buf = sealed.ciphertext.clone();
     let plain = key
         .open_in_place(
             aead::Nonce::assume_unique_for_key(sealed.nonce),
-            aead::Aad::from(INFO),
+            aead::Aad::from(aad),
             &mut buf,
         )
         .ok()?;
     Some(plain.to_vec())
+}
+
+/// 服务端侧:加密自己的 TLS 证书(叶子证书 DER)发给客户端。
+///
+/// `nonce` 由调用方提供(每次连接随机),便于测试确定性注入。
+pub fn seal_cert(secret: &[u8], nonce: [u8; 12], cert_der: &[u8]) -> Option<SealedCert> {
+    seal_cert_with_info(INFO, INFO, secret, nonce, cert_der)
+}
+
+/// 客户端侧:解密服务端下发的证书。
+///
+/// 解密失败(密钥不符 / 密文被篡改 / nonce 被改)一律返回 None,
+/// 调用方必须视为"对端不可信"而不是"跳过校验"。
+pub fn open_cert(secret: &[u8], sealed: &SealedCert) -> Option<Vec<u8>> {
+    open_cert_with_info(INFO, INFO, secret, sealed)
+}
+
+/// 构造直连隧道 `PEER_CERT` 的 AEAD AAD：`PEER_CERT_INFO || tunnel_id(be64) || challenge_nonce`。
+fn build_peer_cert_aad(tunnel_id: u64, challenge_nonce: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(PEER_CERT_INFO.len() + 8 + challenge_nonce.len());
+    aad.extend_from_slice(PEER_CERT_INFO);
+    aad.extend_from_slice(&tunnel_id.to_be_bytes());
+    aad.extend_from_slice(challenge_nonce.as_bytes());
+    aad
+}
+
+/// 直连隧道下游侧：用命中的 `auth_secret` 加密叶子证书 DER，AAD 绑定 `tunnel_id` 与本次 `challenge_nonce`。
+/// 空密钥或空 challenge 一律拒绝（返回 `None`）。
+pub fn seal_peer_cert(
+    secret: &[u8],
+    tunnel_id: u64,
+    challenge_nonce: &str,
+    nonce: [u8; 12],
+    cert_der: &[u8],
+) -> Option<SealedCert> {
+    if secret.is_empty() || challenge_nonce.is_empty() {
+        return None;
+    }
+    let aad = build_peer_cert_aad(tunnel_id, challenge_nonce);
+    seal_cert_with_info(PEER_CERT_INFO, &aad, secret, nonce, cert_der)
+}
+
+/// 直连隧道上游侧：解密下游 `PEER_CERT` 并校验 `tunnel_id` 与本次 `challenge_nonce`。
+/// 空密钥或空 challenge 一律拒绝（返回 `None`）。
+pub fn open_peer_cert(
+    secret: &[u8],
+    tunnel_id: u64,
+    challenge_nonce: &str,
+    sealed: &SealedCert,
+) -> Option<Vec<u8>> {
+    if secret.is_empty() || challenge_nonce.is_empty() {
+        return None;
+    }
+    let aad = build_peer_cert_aad(tunnel_id, challenge_nonce);
+    open_cert_with_info(PEER_CERT_INFO, &aad, secret, sealed)
 }
 
 /// 生成一次连接用的随机 nonce(12 字节)。
@@ -171,5 +238,27 @@ mod tests {
         let a = random_nonce().unwrap();
         let b = random_nonce().unwrap();
         assert_ne!(a, b, "nonce 必须随机(否则 GCM 不安全)");
+    }
+
+    #[test]
+    fn peer_cert_roundtrip_and_domain_separation() {
+        let nonce = [9u8; 12];
+        let sealed = seal_peer_cert(SECRET, 42, "ch-nonce-1", nonce, CERT).unwrap();
+        assert_eq!(
+            open_peer_cert(SECRET, 42, "ch-nonce-1", &sealed).unwrap(),
+            CERT
+        );
+        // 绑定 tunnel_id 与 challenge_nonce：换任一参数必须解不开
+        assert!(open_peer_cert(SECRET, 43, "ch-nonce-1", &sealed).is_none());
+        assert!(open_peer_cert(SECRET, 42, "ch-nonce-2", &sealed).is_none());
+        // 与控制面 SERVER_CERT 严格域分离
+        assert!(open_cert(SECRET, &sealed).is_none());
+        let ctrl_sealed = seal_cert(SECRET, nonce, CERT).unwrap();
+        assert!(open_peer_cert(SECRET, 42, "ch-nonce-1", &ctrl_sealed).is_none());
+        // 空密钥或空 challenge 必须拒绝
+        assert!(seal_peer_cert(b"", 42, "ch-nonce-1", nonce, CERT).is_none());
+        assert!(seal_peer_cert(SECRET, 42, "", nonce, CERT).is_none());
+        assert!(open_peer_cert(b"", 42, "ch-nonce-1", &sealed).is_none());
+        assert!(open_peer_cert(SECRET, 42, "", &sealed).is_none());
     }
 }

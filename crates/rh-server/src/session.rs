@@ -7,7 +7,7 @@
 
 use rh_protocol::message::ServerMessage;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -197,15 +197,41 @@ pub struct Session {
     /// 唤不醒尚未观察到池的任务,须由升级方在此补一发通知。仅在升级
     /// 时触发;单载体会话永不通知。
     pub mux_pool_changed: Notify,
+    /// 客户端在 `HELLO.capabilities` 中声明的能力集合（如 `"direct_tunnel"`）。
+    /// 服务端所有直连隧道下发均严格门控此集合，避免向旧版客户端下发未知实体。
+    pub capabilities: HashSet<String>,
+    /// 客户端在 `HELLO.reported_ips` 中上报的本机地址列表（供直连地址自动推导兜底）。
+    pub reported_ips: Vec<String>,
 }
 
 impl Session {
+    #[cfg(test)]
     pub fn new(
         client_id: String,
         session_id: String,
         epoch: u64,
         cancel: CancellationToken,
         queue_tx: mpsc::Sender<ServerMessage>,
+    ) -> Arc<Self> {
+        Self::new_with_meta(
+            client_id,
+            session_id,
+            epoch,
+            cancel,
+            queue_tx,
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    pub fn new_with_meta(
+        client_id: String,
+        session_id: String,
+        epoch: u64,
+        cancel: CancellationToken,
+        queue_tx: mpsc::Sender<ServerMessage>,
+        capabilities: Vec<String>,
+        reported_ips: Vec<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
             client_id,
@@ -222,7 +248,14 @@ impl Session {
             data_conn_count: AtomicU64::new(0),
             mux_pool: Mutex::new(None),
             mux_pool_changed: Notify::new(),
+            capabilities: capabilities.into_iter().collect(),
+            reported_ips,
         })
+    }
+
+    /// 检查本会话客户端是否具备某项扩展能力（例如 `"direct_tunnel"`）。
+    pub fn has_capability(&self, cap: &str) -> bool {
+        self.capabilities.contains(cap)
     }
 
     pub fn alloc_request_id(&self) -> u64 {

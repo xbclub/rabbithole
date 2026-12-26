@@ -5,6 +5,8 @@ export const qk = {
   /** 单条规则(M8:编辑弹窗回读完整 spec)。列表失效时前缀 ['services'] 一并失效。 */
   service: (id: number) => ['services', 'detail', id] as const,
   visitors: (clientId?: string) => ['visitors', clientId ?? 'all'] as const,
+  directTunnels: ['direct-tunnels'] as const,
+  directForwards: (tunnelId?: number) => ['direct-forwards', tunnelId ?? 'all'] as const,
   certs: ['certs'] as const,
   apiKeys: ['api-keys'] as const,
   stats: ['stats'] as const,

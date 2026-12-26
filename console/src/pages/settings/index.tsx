@@ -1142,6 +1142,7 @@ const SCOPE_GROUPS: {
   { label: '事件', read: 'events_r', write: null as never },
   { label: '服务端配置', read: 'config_r', write: 'config_w' },
   { label: '证书', read: 'certs_r', write: 'certs_w' },
+  { label: '直连隧道', read: 'tunnels_r', write: 'tunnels_w' },
 ];
 
 /** API 密钥管理:列表 / 创建(预设+自定义勾选+有效期) / 轮换 / 吊销。 */
@@ -1368,7 +1369,7 @@ function ApiKeysCard() {
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="readonly">只读(全部读权限)</SelectItem>
-                  <SelectItem value="ops">运维(读 + 客户端/规则/访问器写)</SelectItem>
+                  <SelectItem value="ops">运维(读 + 客户端/规则/访问器/直连隧道写)</SelectItem>
                   <SelectItem value="full">全部权限</SelectItem>
                   <SelectItem value="custom">自定义</SelectItem>
                 </SelectContent>

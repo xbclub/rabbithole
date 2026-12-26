@@ -1318,13 +1318,14 @@ impl Multiplexer {
         }
     }
 
-    /// 显式关停全部底层载体(覆盖 `YamuxPool` 与单载体 `Yamux` 变体),
+    /// 显式关停全部底层载体(覆盖 `YamuxPool`、单载体 `Yamux` 与 `Quic` 变体),
     /// 用于会话/打洞直连终结或握手失败早退时立即中止 driver 任务并释放 socket fd。
     /// 幂等且可在同步/Drop 上下文调用。
     pub fn shutdown_all(&self) {
         match &self.inner {
             MultiplexerInner::YamuxPool(p) => p.shutdown(),
             MultiplexerInner::Yamux(y) => y.shutdown(),
+            MultiplexerInner::Quic(q) => q.close(),
             _ => {}
         }
     }
@@ -1335,7 +1336,7 @@ impl Multiplexer {
     pub fn closes_streams_on_shutdown(&self) -> bool {
         matches!(
             self.inner,
-            MultiplexerInner::YamuxPool(_) | MultiplexerInner::Yamux(_)
+            MultiplexerInner::YamuxPool(_) | MultiplexerInner::Yamux(_) | MultiplexerInner::Quic(_)
         )
     }
 

@@ -189,6 +189,66 @@ pub fn router(state: Arc<AppState>) -> Router {
             false,
         )));
 
+    let tunnels = Router::new()
+        .route(
+            "/api/direct-tunnels",
+            get(list_direct_tunnels).post(create_direct_tunnel),
+        )
+        .route(
+            "/api/direct-tunnels/{id}",
+            get(get_direct_tunnel)
+                .put(update_direct_tunnel)
+                .delete(delete_direct_tunnel),
+        )
+        .route(
+            "/api/direct-tunnels/{id}/enable",
+            post(enable_direct_tunnel),
+        )
+        .route(
+            "/api/direct-tunnels/{id}/disable",
+            post(disable_direct_tunnel),
+        )
+        .route(
+            "/api/direct-tunnels/{id}/rotate-secrets",
+            post(rotate_direct_tunnel_secrets),
+        )
+        .route(
+            "/api/direct-tunnels/{id}/diagnose",
+            post(diagnose_direct_tunnel),
+        )
+        .route(
+            "/api/direct-forwards",
+            get(list_direct_forwards).post(create_direct_forward),
+        )
+        .route(
+            "/api/direct-forwards/{id}",
+            get(get_direct_forward)
+                .put(update_direct_forward)
+                .delete(delete_direct_forward),
+        )
+        .route(
+            "/api/direct-forwards/{id}/enable",
+            post(enable_direct_forward),
+        )
+        .route(
+            "/api/direct-forwards/{id}/disable",
+            post(disable_direct_forward),
+        )
+        .route(
+            "/api/direct-forwards/{id}/reallocate-port",
+            post(reallocate_direct_forward_port),
+        )
+        .route(
+            "/api/direct-forwards/{id}/reset-traffic",
+            post(reset_direct_forward_traffic),
+        )
+        .with_state(state.clone())
+        .route_layer(middleware::from_fn(guard(
+            state.clone(),
+            scope::TUNNELS_R | scope::TUNNELS_W,
+            false,
+        )));
+
     // ★顺序约束:route → with_state → route_layer(route_layer 只包住
     // 调用前已注册的路由);merge 两侧都已是 Router<()>,终点不再 with_state。
     public
@@ -200,6 +260,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(events)
         .merge(config)
         .merge(certs)
+        .merge(tunnels)
 }
 
 async fn menu_all() -> Response {
@@ -285,19 +346,21 @@ pub mod scope {
     pub const CONFIG_W: u32 = 1 << 11; // 2048
     pub const CERTS_R: u32 = 1 << 12; // 4096
     pub const CERTS_W: u32 = 1 << 13; // 8192
+    pub const TUNNELS_R: u32 = 1 << 14; // 16384
+    pub const TUNNELS_W: u32 = 1 << 15; // 32768
 
     /// 偶数位全部(读方向)。是**位模式**,不是常量之和。
-    pub const READ_MASK: u32 = 0x1555; // 5461
+    pub const READ_MASK: u32 = 0x5555; // 21845
     /// 奇数位全部(写方向)。
-    pub const WRITE_MASK: u32 = 0x2AAA; // 10922
+    pub const WRITE_MASK: u32 = 0xAAAA; // 43690
 
     /// 只读全权 = 所有读位。
-    pub const READONLY: u32 = READ_MASK; // 5461
-    /// 运维常用 = 只读 + clients/services/visitors 三类写(不含 config/certs 写)。
-    pub const OPS: u32 = READONLY | CLIENTS_W | SERVICES_W | VISITORS_W; // 5503
-    /// 全部权限。用 READ_MASK|WRITE_MASK(0x3FFF),不是常量之和 —— 后者
+    pub const READONLY: u32 = READ_MASK; // 21845
+    /// 运维常用 = 只读 + clients/services/visitors/tunnels 四类写(不含 config/certs 写)。
+    pub const OPS: u32 = READONLY | CLIENTS_W | SERVICES_W | VISITORS_W | TUNNELS_W; // 0xD57F = 54655
+    /// 全部权限。用 READ_MASK|WRITE_MASK(0xFFFF),不是常量之和 —— 后者
     /// 漏掉保留位,两者在 create_api_key 的 scopes 校验里行为不同。
-    pub const FULL: u32 = READ_MASK | WRITE_MASK; // 16383
+    pub const FULL: u32 = READ_MASK | WRITE_MASK; // 65535
 
     #[cfg(test)]
     mod tests {
@@ -308,17 +371,20 @@ pub mod scope {
         #[test]
         fn scope_bits_align_with_masks() {
             for c in [
-                CLIENTS_R, SERVICES_R, VISITORS_R, STATS_R, EVENTS_R, CONFIG_R, CERTS_R,
+                CLIENTS_R, SERVICES_R, VISITORS_R, STATS_R, EVENTS_R, CONFIG_R, CERTS_R, TUNNELS_R,
             ] {
                 assert_eq!(c & READ_MASK, c, "读位未落在 READ_MASK 内: {c:#x}");
             }
-            for c in [CLIENTS_W, SERVICES_W, VISITORS_W, CONFIG_W, CERTS_W] {
+            for c in [
+                CLIENTS_W, SERVICES_W, VISITORS_W, CONFIG_W, CERTS_W, TUNNELS_W,
+            ] {
                 assert_eq!(c & WRITE_MASK, c, "写位未落在 WRITE_MASK 内: {c:#x}");
             }
             assert_eq!(READ_MASK & WRITE_MASK, 0, "读写位不得重叠");
             assert_eq!(FULL, READ_MASK | WRITE_MASK);
             assert_eq!(OPS & CONFIG_W, 0, "OPS 不得含 CONFIG_W");
             assert_eq!(OPS & CERTS_W, 0, "OPS 不得含 CERTS_W");
+            assert_eq!(OPS & TUNNELS_W, TUNNELS_W, "OPS 必须含 TUNNELS_W");
             assert_eq!(OPS & READONLY, READONLY, "OPS 必须含全部读位");
         }
     }
@@ -943,6 +1009,17 @@ struct ClientListRow {
     max_conns: i64,
     max_services: i64,
     flow_limit: i64,
+    // Direct Tunnel 节点网络与端口池配置
+    public_ipv4: String,
+    public_ipv6: String,
+    intranet_ip: String,
+    listen_ip: String,
+    port_range: String,
+    port_alloc_mode: String,
+    allow_private_egress: bool,
+    // 在线会话能力快照（供控制台提示老版本客户端）
+    supports_direct_tunnel: bool,
+    reported_ips: Vec<String>,
 }
 
 async fn list_clients(State(state): State<Arc<AppState>>) -> Response {
@@ -997,6 +1074,20 @@ async fn list_clients(State(state): State<Arc<AppState>>) -> Response {
                 max_conns: c.max_conns,
                 max_services: c.max_services,
                 flow_limit: c.flow_limit,
+                public_ipv4: c.public_ipv4,
+                public_ipv6: c.public_ipv6,
+                intranet_ip: c.intranet_ip,
+                listen_ip: c.listen_ip,
+                port_range: c.port_range,
+                port_alloc_mode: c.port_alloc_mode,
+                allow_private_egress: c.allow_private_egress,
+                supports_direct_tunnel: sess
+                    .as_ref()
+                    .is_some_and(|s| s.has_capability("direct_tunnel")),
+                reported_ips: sess
+                    .as_ref()
+                    .map(|s| s.reported_ips.clone())
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -1017,6 +1108,62 @@ struct CreateClientReq {
     max_services: Option<i64>,
     #[serde(default)]
     flow_limit: Option<i64>,
+    /// Direct Tunnel 节点网络与端口池参数（均为可选）。
+    #[serde(default)]
+    public_ipv4: Option<String>,
+    #[serde(default)]
+    public_ipv6: Option<String>,
+    #[serde(default)]
+    intranet_ip: Option<String>,
+    #[serde(default)]
+    listen_ip: Option<String>,
+    #[serde(default)]
+    port_range: Option<String>,
+    #[serde(default)]
+    port_alloc_mode: Option<String>,
+    #[serde(default)]
+    allow_private_egress: Option<bool>,
+}
+
+fn validate_client_network(
+    public_ipv4: Option<&str>,
+    public_ipv6: Option<&str>,
+    intranet_ip: Option<&str>,
+    listen_ip: Option<&str>,
+    port_range: Option<&str>,
+    port_alloc_mode: Option<&str>,
+) -> Option<String> {
+    if let Some(s) = public_ipv4.map(str::trim).filter(|s| !s.is_empty()) {
+        if s.parse::<std::net::Ipv4Addr>().is_err() {
+            return Some(format!("public_ipv4 非法: {s}"));
+        }
+    }
+    if let Some(s) = public_ipv6.map(str::trim).filter(|s| !s.is_empty()) {
+        if s.parse::<std::net::Ipv6Addr>().is_err() {
+            return Some(format!("public_ipv6 非法: {s}"));
+        }
+    }
+    if let Some(s) = intranet_ip.map(str::trim).filter(|s| !s.is_empty()) {
+        if s.parse::<std::net::IpAddr>().is_err() {
+            return Some(format!("intranet_ip 非法: {s}"));
+        }
+    }
+    if let Some(s) = listen_ip.map(str::trim).filter(|s| !s.is_empty()) {
+        if rh_core::net::parse_bind_ip(s).is_none() {
+            return Some(format!("listen_ip 非法: {s}"));
+        }
+    }
+    if let Some(s) = port_range.map(str::trim) {
+        if rh_core::net::PortRangeSet::parse(s).is_none() {
+            return Some(format!("port_range 非法: {s}"));
+        }
+    }
+    if let Some(m) = port_alloc_mode.map(str::trim) {
+        if !matches!(m, "sequential" | "random") {
+            return Some(format!("port_alloc_mode 须为 sequential 或 random: {m}"));
+        }
+    }
+    None
 }
 
 fn validate_quota(rate: Option<&str>, max_conns: i64, max_services: i64) -> Option<String> {
@@ -1039,6 +1186,23 @@ async fn create_client(
     if name.is_empty() || name.len() > 64 {
         return err(1002, "名称长度须为 1-64 字符");
     }
+    if let Some(msg) = validate_quota(
+        req.rate_limit.as_deref(),
+        req.max_conns.unwrap_or(0),
+        req.max_services.unwrap_or(0),
+    ) {
+        return err(1002, &msg);
+    }
+    if let Some(msg) = validate_client_network(
+        req.public_ipv4.as_deref(),
+        req.public_ipv6.as_deref(),
+        req.intranet_ip.as_deref(),
+        req.listen_ip.as_deref(),
+        req.port_range.as_deref(),
+        req.port_alloc_mode.as_deref(),
+    ) {
+        return err(1002, &msg);
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let secret = crate::control::hmac_hex(
         uuid::Uuid::new_v4().as_bytes(),
@@ -1054,15 +1218,7 @@ async fn create_client(
     {
         return err(1003, &format!("创建失败:{e}"));
     }
-    if let Some(msg) = validate_quota(
-        req.rate_limit.as_deref(),
-        req.max_conns.unwrap_or(0),
-        req.max_services.unwrap_or(0),
-    ) {
-        let _ = state.db.delete_client(&id).await;
-        return err(1002, &msg);
-    }
-    let _ = state
+    if let Err(e) = state
         .db
         .update_client_quota(
             &id,
@@ -1071,7 +1227,39 @@ async fn create_client(
             req.max_services,
             req.flow_limit,
         )
-        .await;
+        .await
+    {
+        let _ = state.db.delete_client(&id).await;
+        return err(500, &format!("写入客户端配额失败:{e}"));
+    }
+    if req.public_ipv4.is_some()
+        || req.public_ipv6.is_some()
+        || req.intranet_ip.is_some()
+        || req.listen_ip.is_some()
+        || req.port_range.is_some()
+        || req.port_alloc_mode.is_some()
+        || req.allow_private_egress.is_some()
+    {
+        if let Err(e) = state
+            .db
+            .update_client_network(
+                &id,
+                &crate::db::ClientNetworkUpdate {
+                    public_ipv4: req.public_ipv4.as_deref().map(|s| s.trim().to_string()),
+                    public_ipv6: req.public_ipv6.as_deref().map(|s| s.trim().to_string()),
+                    intranet_ip: req.intranet_ip.as_deref().map(|s| s.trim().to_string()),
+                    listen_ip: req.listen_ip.as_deref().map(|s| s.trim().to_string()),
+                    port_range: req.port_range.as_deref().map(|s| s.trim().to_string()),
+                    port_alloc_mode: req.port_alloc_mode.as_deref().map(|s| s.trim().to_string()),
+                    allow_private_egress: req.allow_private_egress,
+                },
+            )
+            .await
+        {
+            let _ = state.db.delete_client(&id).await;
+            return err(500, &format!("写入客户端网络配置失败:{e}"));
+        }
+    }
     state.refresh_client_quotas().await;
     state
         .events
@@ -1085,7 +1273,7 @@ async fn create_client(
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct UpdateClientReq {
     enabled: Option<bool>,
     #[serde(default)]
@@ -1100,6 +1288,20 @@ struct UpdateClientReq {
     max_services: Option<i64>,
     #[serde(default)]
     flow_limit: Option<i64>,
+    #[serde(default)]
+    public_ipv4: Option<String>,
+    #[serde(default)]
+    public_ipv6: Option<String>,
+    #[serde(default)]
+    intranet_ip: Option<String>,
+    #[serde(default)]
+    listen_ip: Option<String>,
+    #[serde(default)]
+    port_range: Option<String>,
+    #[serde(default)]
+    port_alloc_mode: Option<String>,
+    #[serde(default)]
+    allow_private_egress: Option<bool>,
 }
 
 async fn update_client(
@@ -1113,11 +1315,79 @@ async fn update_client(
             return err(1002, "名称长度须为 1-64 字符");
         }
     }
+    let has_network_update = req.public_ipv4.is_some()
+        || req.public_ipv6.is_some()
+        || req.intranet_ip.is_some()
+        || req.listen_ip.is_some()
+        || req.port_range.is_some()
+        || req.port_alloc_mode.is_some()
+        || req.allow_private_egress.is_some();
+    if has_network_update {
+        if let Some(msg) = validate_client_network(
+            req.public_ipv4.as_deref(),
+            req.public_ipv6.as_deref(),
+            req.intranet_ip.as_deref(),
+            req.listen_ip.as_deref(),
+            req.port_range.as_deref(),
+            req.port_alloc_mode.as_deref(),
+        ) {
+            return err(1002, &msg);
+        }
+    }
+    // 若改动 listen_ip 或 port_range，严格按全局锁序先取 port_alloc_lock 再取 client serial_lock
+    let _port_g = if req.listen_ip.is_some() || req.port_range.is_some() {
+        Some(state.direct_tunnels.lock_port_alloc().await)
+    } else {
+        None
+    };
     let lock = state.serial_lock(&id);
     let _g = lock.lock().await;
     let Some(_c) = state.db.get_client(&id).await.ok().flatten() else {
         return err(1004, "客户端不存在");
     };
+    // 在任何 DB 写操作之前完成全部业务与兼容性校验（杜绝半写入）
+    if req.rate_limit.is_some()
+        || req.max_conns.is_some()
+        || req.max_services.is_some()
+        || req.flow_limit.is_some()
+    {
+        let cur_rate = req
+            .rate_limit
+            .clone()
+            .unwrap_or_else(|| _c.rate_limit.clone());
+        if let Some(msg) = validate_quota(
+            Some(&cur_rate),
+            req.max_conns.unwrap_or(_c.max_conns),
+            req.max_services.unwrap_or(_c.max_services),
+        ) {
+            return err(1002, &msg);
+        }
+    }
+    if req.listen_ip.is_some()
+        || req.port_range.is_some()
+        || req.public_ipv4.is_some()
+        || req.public_ipv6.is_some()
+        || req.intranet_ip.is_some()
+    {
+        let next_listen_ip = req.listen_ip.as_deref().unwrap_or(&_c.listen_ip);
+        let next_port_range = req.port_range.as_deref().unwrap_or(&_c.port_range);
+        let next_pub_v4 = req.public_ipv4.as_deref().unwrap_or(&_c.public_ipv4);
+        let next_pub_v6 = req.public_ipv6.as_deref().unwrap_or(&_c.public_ipv6);
+        let next_intra = req.intranet_ip.as_deref().unwrap_or(&_c.intranet_ip);
+        if let Err(msg) = crate::direct_tunnel::validate_client_network_compatibility(
+            &state,
+            &_c,
+            next_listen_ip,
+            next_port_range,
+            next_pub_v4,
+            next_pub_v6,
+            next_intra,
+        )
+        .await
+        {
+            return err(1002, &msg);
+        }
+    }
     if req.name.is_some() || req.remark.is_some() {
         let name = req.name.as_deref().map(str::trim);
         if let Err(e) = state
@@ -1137,17 +1407,6 @@ async fn update_client(
         || req.max_services.is_some()
         || req.flow_limit.is_some()
     {
-        let cur_rate = req
-            .rate_limit
-            .clone()
-            .unwrap_or_else(|| _c.rate_limit.clone());
-        if let Some(msg) = validate_quota(
-            Some(&cur_rate),
-            req.max_conns.unwrap_or(_c.max_conns),
-            req.max_services.unwrap_or(_c.max_services),
-        ) {
-            return err(1002, &msg);
-        }
         if let Err(e) = state
             .db
             .update_client_quota(
@@ -1167,6 +1426,41 @@ async fn update_client(
             .emit("info", "client", &format!("客户端配额已更新:{}", _c.name))
             .await;
     }
+    if has_network_update {
+        if let Err(e) = state
+            .db
+            .update_client_network(
+                &id,
+                &crate::db::ClientNetworkUpdate {
+                    public_ipv4: req.public_ipv4.as_deref().map(|s| s.trim().to_string()),
+                    public_ipv6: req.public_ipv6.as_deref().map(|s| s.trim().to_string()),
+                    intranet_ip: req.intranet_ip.as_deref().map(|s| s.trim().to_string()),
+                    listen_ip: req.listen_ip.as_deref().map(|s| s.trim().to_string()),
+                    port_range: req.port_range.as_deref().map(|s| s.trim().to_string()),
+                    port_alloc_mode: req.port_alloc_mode.as_deref().map(|s| s.trim().to_string()),
+                    allow_private_egress: req.allow_private_egress,
+                },
+            )
+            .await
+        {
+            return err(500, &format!("{e}"));
+        }
+        state
+            .events
+            .emit(
+                "info",
+                "client",
+                &format!("客户端网络与端口池配置已更新:{}", _c.name),
+            )
+            .await;
+    }
+    let disabled_now = req.enabled == Some(false);
+    let tunnel_relevant_change = req.enabled.is_some()
+        || req.public_ipv4.is_some()
+        || req.public_ipv6.is_some()
+        || req.intranet_ip.is_some()
+        || req.listen_ip.is_some()
+        || req.allow_private_egress.is_some();
     if let Some(enabled) = req.enabled {
         if let Err(e) = state.db.set_client_enabled(&id, enabled).await {
             return err(500, &format!("{e}"));
@@ -1283,6 +1577,13 @@ async fn update_client(
                 .await;
         }
     }
+    // 遵循全局锁序（tunnel_locks -> port_alloc_lock -> client serial_locks）：
+    // 先释放 client serial_lock 与 port_alloc_lock，再通知关联直连隧道热推送收敛。
+    drop(_g);
+    drop(_port_g);
+    if tunnel_relevant_change {
+        crate::direct_tunnel::on_client_changed(&state, &id, disabled_now).await;
+    }
     ok(json!({"updated": true}))
 }
 
@@ -1312,6 +1613,17 @@ async fn rotate_secret(State(state): State<Arc<AppState>>, Path(id): Path<String
 async fn delete_client(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let lock = state.serial_lock(&id);
     let _g = lock.lock().await;
+    // 直连隧道节点引用保护（与 DB ON DELETE RESTRICT 一致，优先返回清晰业务错误）
+    match state.db.count_client_tunnel_refs(&id).await {
+        Ok(n) if n > 0 => {
+            return err(
+                1005,
+                &format!("该客户端仍被 {n} 个直连隧道节点引用，请先从对应隧道中移除后再删除"),
+            );
+        }
+        Err(e) => return err(500, &format!("{e}")),
+        Ok(_) => {}
+    }
     // R4:一列投影(teardown 只用 pid;修前全量 spec 反序列化)
     let proxies = state.db.list_proxy_ids(&id).await.unwrap_or_default();
     // ★并发 teardown:单次 `teardown_runtime` 最坏等 `serve_handle` 收敛 2s,
@@ -2555,6 +2867,9 @@ async fn create_visitor(
     if spec.name.is_empty() || spec.bind_port == 0 {
         return err(4001, "缺少 name 或 bind_port");
     }
+    if rh_core::net::parse_bind_ip(&spec.bind_addr).is_none() {
+        return err(4001, &format!("bind_addr 非法: {}", spec.bind_addr));
+    }
     spec.id = 0;
     // 密钥由目标规则单一管理:访问器一律不存储(连接时继承规则当前密钥),入参忽略
     spec.secret_key = String::new();
@@ -2563,8 +2878,22 @@ async fn create_visitor(
     if !target_proxy_found {
         return err(4002, "目标规则不存在(类型须匹配)");
     }
+    // 遵守全局锁序：port_alloc_lock -> client serial_lock -> db
+    let _port_g = state.direct_tunnels.lock_port_alloc().await;
     let lock = state.serial_lock(&req.client_id);
     let _g = lock.lock().await;
+    if let Err(msg) = crate::direct_tunnel::check_visitor_port_conflicts(
+        &state,
+        &req.client_id,
+        &spec.bind_addr,
+        spec.bind_port,
+        spec.kind.as_str(),
+        None,
+    )
+    .await
+    {
+        return err(4004, &msg);
+    }
     let id = match state
         .db
         .insert_visitor(&req.client_id, &target_client.unwrap(), &spec)
@@ -2597,16 +2926,36 @@ async fn update_visitor(
     Path(id): Path<i64>,
     Json(mut spec): Json<VisitorSpec>,
 ) -> Response {
+    if spec.name.is_empty() || spec.bind_port == 0 {
+        return err(4001, "缺少 name 或 bind_port");
+    }
+    if rh_core::net::parse_bind_ip(&spec.bind_addr).is_none() {
+        return err(4001, &format!("bind_addr 非法: {}", spec.bind_addr));
+    }
     // 首读仅为定位属主(串行域);实体在锁内重读,消解与并发管理操作的竞态
     // R1:按 id 精确定位(修前 list_visitors 全表取回 + 线性 find,两次)。
     let Some((_, client_id, _, _)) = state.db.get_visitor(id).await.unwrap_or(None) else {
         return err(4003, "访问器不存在");
     };
+    // 遵守全局锁序：port_alloc_lock -> client serial_lock -> db
+    let _port_g = state.direct_tunnels.lock_port_alloc().await;
     let lock = state.serial_lock(&client_id);
     let _g = lock.lock().await;
     let Some((_, _, _, _old)) = state.db.get_visitor(id).await.unwrap_or(None) else {
         return err(4003, "访问器不存在");
     };
+    if let Err(msg) = crate::direct_tunnel::check_visitor_port_conflicts(
+        &state,
+        &client_id,
+        &spec.bind_addr,
+        spec.bind_port,
+        spec.kind.as_str(),
+        Some(id),
+    )
+    .await
+    {
+        return err(4004, &msg);
+    }
     spec.id = id as u64;
     // 密钥由目标规则单一管理:访问器一律不存储(连接时继承规则当前密钥),入参忽略
     spec.secret_key = String::new();
@@ -3454,6 +3803,204 @@ async fn delete_cert_api(State(state): State<Arc<AppState>>, Path(id): Path<i64>
     ok(json!({"deleted": true}))
 }
 
+// ---------------- Direct Tunnels（客户端直连中转隧道） ----------------
+
+#[derive(Deserialize)]
+struct DirectForwardListQuery {
+    tunnel_id: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+struct DiagnoseDirectTunnelReq {
+    #[serde(default)]
+    target_addr: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ReallocatePortReq {
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+async fn list_direct_tunnels(State(state): State<Arc<AppState>>) -> Response {
+    match crate::direct_tunnel::list_tunnel_views(&state).await {
+        Ok(list) => ok(list),
+        Err(e) => err(500, &e),
+    }
+}
+
+async fn get_direct_tunnel(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Response {
+    match crate::direct_tunnel::get_tunnel_view(&state, id).await {
+        Ok(Some(v)) => ok(v),
+        Ok(None) => err(4104, "直连隧道不存在"),
+        Err(e) => err(500, &e),
+    }
+}
+
+async fn create_direct_tunnel(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::direct_tunnel::UpsertTunnelReq>,
+) -> Response {
+    match crate::direct_tunnel::create_tunnel(&state, req).await {
+        Ok(v) => ok(v),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+async fn update_direct_tunnel(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(req): Json<crate::direct_tunnel::UpsertTunnelReq>,
+) -> Response {
+    match crate::direct_tunnel::update_tunnel(&state, id, req).await {
+        Ok(v) => ok(v),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+async fn delete_direct_tunnel(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Response {
+    match crate::direct_tunnel::delete_tunnel(&state, id).await {
+        Ok(()) => ok(json!({"deleted": true})),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+async fn enable_direct_tunnel(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Response {
+    match crate::direct_tunnel::set_tunnel_enabled(&state, id, true).await {
+        Ok(()) => ok(json!({"enabled": true})),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+async fn disable_direct_tunnel(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Response {
+    match crate::direct_tunnel::set_tunnel_enabled(&state, id, false).await {
+        Ok(()) => ok(json!({"enabled": false})),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+async fn rotate_direct_tunnel_secrets(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Response {
+    match crate::direct_tunnel::rotate_tunnel_secrets(&state, id).await {
+        Ok(versions) => ok(json!({
+            "rotated": true,
+            "nodes": versions.into_iter().map(|(node_id, auth_version)| json!({
+                "node_id": node_id,
+                "auth_version": auth_version,
+            })).collect::<Vec<_>>(),
+        })),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+async fn diagnose_direct_tunnel(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    body: Option<Json<DiagnoseDirectTunnelReq>>,
+) -> Response {
+    let target_addr = body.and_then(|Json(r)| r.target_addr);
+    match crate::direct_tunnel::diagnose_tunnel(&state, id, target_addr).await {
+        Ok(res) => ok(res),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+async fn list_direct_forwards(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DirectForwardListQuery>,
+) -> Response {
+    match crate::direct_tunnel::list_forward_views(&state, q.tunnel_id).await {
+        Ok(list) => ok(list),
+        Err(e) => err(500, &e),
+    }
+}
+
+async fn get_direct_forward(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Response {
+    match crate::direct_tunnel::get_forward_view(&state, id).await {
+        Ok(Some(v)) => ok(v),
+        Ok(None) => err(4204, "直连转发规则不存在"),
+        Err(e) => err(500, &e),
+    }
+}
+
+async fn create_direct_forward(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::direct_tunnel::UpsertForwardReq>,
+) -> Response {
+    match crate::direct_tunnel::create_forward(&state, req).await {
+        Ok(v) => ok(v),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+async fn update_direct_forward(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(req): Json<crate::direct_tunnel::UpsertForwardReq>,
+) -> Response {
+    match crate::direct_tunnel::update_forward(&state, id, req).await {
+        Ok(v) => ok(v),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+async fn delete_direct_forward(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Response {
+    match crate::direct_tunnel::delete_forward(&state, id).await {
+        Ok(()) => ok(json!({"deleted": true})),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+async fn enable_direct_forward(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Response {
+    match crate::direct_tunnel::set_forward_enabled(&state, id, true).await {
+        Ok(()) => ok(json!({"enabled": true})),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+async fn disable_direct_forward(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Response {
+    match crate::direct_tunnel::set_forward_enabled(&state, id, false).await {
+        Ok(()) => ok(json!({"enabled": false})),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+async fn reallocate_direct_forward_port(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    body: Option<Json<ReallocatePortReq>>,
+) -> Response {
+    let mode = body.and_then(|Json(r)| r.mode);
+    match crate::direct_tunnel::reallocate_forward_port(&state, id, mode.as_deref()).await {
+        Ok(v) => ok(v),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+async fn reset_direct_forward_traffic(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Response {
+    match crate::direct_tunnel::reset_forward_traffic(&state, id).await {
+        Ok(()) => ok(json!({"reset": true})),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
 /// Prometheus 抓取端点:独立端口(metrics.bind_addr:port)上的无鉴权输出。
 /// 暴露面由监听地址控制(默认仅 127.0.0.1,靠网络边界保护),
 /// 不与管理面共口;启停由 AppState::metrics_listen_start/stop 热开关。
@@ -3803,6 +4350,15 @@ mod tests {
             max_conns: 9,
             max_services: 8,
             flow_limit: 7,
+            public_ipv4: String::new(),
+            public_ipv6: String::new(),
+            intranet_ip: String::new(),
+            listen_ip: "0.0.0.0".into(),
+            port_range: String::new(),
+            port_alloc_mode: "sequential".into(),
+            allow_private_egress: false,
+            supports_direct_tunnel: true,
+            reported_ips: vec![],
         };
         assert_eq!(
             serde_json::to_value(&row).unwrap(),
@@ -3827,6 +4383,15 @@ mod tests {
                 "max_conns": 9,
                 "max_services": 8,
                 "flow_limit": 7,
+                "public_ipv4": "",
+                "public_ipv6": "",
+                "intranet_ip": "",
+                "listen_ip": "0.0.0.0",
+                "port_range": "",
+                "port_alloc_mode": "sequential",
+                "allow_private_egress": false,
+                "supports_direct_tunnel": true,
+                "reported_ips": [],
             })
         );
 
@@ -5481,12 +6046,7 @@ mod update_client_teardown_tests {
             AxumPath(CID.to_string()),
             Json(UpdateClientReq {
                 enabled: Some(false),
-                name: None,
-                remark: None,
-                rate_limit: None,
-                max_conns: None,
-                max_services: None,
-                flow_limit: None,
+                ..Default::default()
             }),
         )
         .await;
@@ -5558,12 +6118,7 @@ mod update_client_teardown_tests {
             AxumPath(CID.to_string()),
             Json(UpdateClientReq {
                 enabled: Some(false),
-                name: None,
-                remark: None,
-                rate_limit: None,
-                max_conns: None,
-                max_services: None,
-                flow_limit: None,
+                ..Default::default()
             }),
         )
         .await;
@@ -5660,12 +6215,7 @@ mod remove_send_concurrency_tests {
             AxumPath(CID.to_string()),
             Json(UpdateClientReq {
                 enabled: Some(false),
-                name: None,
-                remark: None,
-                rate_limit: None,
-                max_conns: None,
-                max_services: None,
-                flow_limit: None,
+                ..Default::default()
             }),
         )
         .await;
@@ -6088,9 +6638,9 @@ mod apikey_tests {
         let state = new_state().await;
 
         for (name, preset, want) in [
-            ("p-ro", "readonly", 5461u32),
-            ("p-ops", "ops", 5503),
-            ("p-full", "full", 16383),
+            ("p-ro", "readonly", scope::READONLY),
+            ("p-ops", "ops", scope::OPS),
+            ("p-full", "full", scope::FULL),
         ] {
             let resp = create_api_key(
                 State(state.clone()),
@@ -6258,5 +6808,93 @@ mod apikey_tests {
 
         let resp = list_api_keys(State(state)).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Direct Tunnel API 权限与安全回归：
+    /// 1. `TUNNELS_R` 可 GET、不可 POST（含 `POST .../diagnose` 须 `TUNNELS_W`）；
+    /// 2. 老版不含 bit 14/15 的 key 对 `/api/direct-tunnels` 保持 fail-closed 403；
+    /// 3. 响应中绝不回显 `auth_secret` / `auth_secret_old`；
+    /// 4. 被直连隧道引用的客户端 `DELETE /api/clients/{id}` 返回业务错误 1005。
+    #[tokio::test]
+    async fn direct_tunnel_api_scope_redaction_and_client_delete_guard() {
+        let state = new_state().await;
+        let k_ro = seed_key(&state, "dt-ro", "ro", "10000001", scope::TUNNELS_R, None).await;
+        let k_old = seed_key(&state, "dt-old", "old", "10000002", 0x3FFF, None).await;
+        let k_rw = seed_key(
+            &state,
+            "dt-rw",
+            "rw",
+            "10000003",
+            scope::TUNNELS_R | scope::TUNNELS_W | scope::CLIENTS_W,
+            None,
+        )
+        .await;
+
+        // 老版 key (0x3FFF) 不含 TUNNELS_R -> 403
+        let (st, _) = call(&state, "GET", "/api/direct-tunnels", Some(&k_old), None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // TUNNELS_R 可读不可写（含 diagnose）
+        let (st, _) = call(&state, "GET", "/api/direct-tunnels", Some(&k_ro), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(
+            &state,
+            "POST",
+            "/api/direct-tunnels/1/diagnose",
+            Some(&k_ro),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // 创建两个客户端并建隧道
+        state
+            .db
+            .create_client("c1", "entry", "s1", "")
+            .await
+            .unwrap();
+        state
+            .db
+            .create_client("c2", "exit", "s2", "")
+            .await
+            .unwrap();
+        state
+            .db
+            .update_client_network(
+                "c2",
+                &crate::db::ClientNetworkUpdate {
+                    public_ipv4: Some("203.0.113.5".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let create_body = json!({
+            "name": "t-api",
+            "protocol": "tls",
+            "nodes": [
+                {"client_id": "c1", "role": "entry", "hop_index": 0},
+                {"client_id": "c2", "role": "exit", "hop_index": 1, "listen_port": 32000}
+            ]
+        })
+        .to_string();
+        let (st, body) = call(
+            &state,
+            "POST",
+            "/api/direct-tunnels",
+            Some(&k_rw),
+            Some(&create_body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["code"], 0);
+        let raw = serde_json::to_string(&body).unwrap();
+        assert!(!raw.contains("auth_secret"), "响应绝不得回显 auth_secret");
+
+        // 删除被隧道引用的客户端返回 1005
+        let (st, del_body) = call(&state, "DELETE", "/api/clients/c2", Some(&k_rw), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(del_body["code"], 1005);
     }
 }

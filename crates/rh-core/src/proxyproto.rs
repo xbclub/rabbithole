@@ -143,10 +143,12 @@ pub enum ParseError {
     TooLarge,
 }
 
-/// 仅测试使用:服务端不解析入站 PROXY 头,客户端只用 encode_v1/v2。
-/// 保留在 cfg(test) 内供 encode↔parse 往返测试,不编进生产二进制
-/// (parse_v1 内部含逐连接 Vec/format 开销,接入生产前需先改写)。
-#[cfg(test)]
+/// 解析入站 PROXY protocol v1/v2 头。
+///
+/// 返回 `Ok(None)` 表示当前字节不足以判断完整头部，调用方应继续读；
+/// 返回 `Ok(Some((info, consumed)))` 表示成功消费 `consumed` 字节；
+/// v1 `PROXY UNKNOWN\r\n` 与 v2 `LOCAL` 命令返回全零占位地址 `0.0.0.0:0`；
+/// 非 PROXY 前缀返回 `Err(ParseError::NotProxyProtocol)`。
 pub fn parse_header(buf: &[u8]) -> Result<Option<(ProxyProtoInfo, usize)>, ParseError> {
     if buf.is_empty() {
         return Ok(None);
@@ -155,24 +157,26 @@ pub fn parse_header(buf: &[u8]) -> Result<Option<(ProxyProtoInfo, usize)>, Parse
     if buf.len() < 12 && V2_SIG[..buf.len()] == buf[..] {
         return Ok(None);
     }
-    if buf.len() < 5 && buf[..] == b"PROXY"[..buf.len()] {
+    if buf.len() < 6 && b"PROXY "[..buf.len()] == buf[..] {
         return Ok(None);
     }
     if buf.len() >= 12 && &buf[..12] == V2_SIG {
         return parse_v2(buf);
     }
-    if buf[..buf.len().min(5)] == b"PROXY"[..buf.len().min(5)] {
+    if buf.len() >= 6 && &buf[..6] == b"PROXY " {
         return parse_v1(buf);
     }
     Err(ParseError::NotProxyProtocol)
 }
 
-#[cfg(test)]
+/// 零堆分配解析 PROXY protocol v1 文本头（HAProxy §2.1 上限 107 字节含 CRLF）。
 fn parse_v1(buf: &[u8]) -> Result<Option<(ProxyProtoInfo, usize)>, ParseError> {
-    let end = match buf.windows(2).position(|w| w == b"\r\n") {
+    const MAX_V1_LEN: usize = 107;
+    let scan_len = buf.len().min(MAX_V1_LEN);
+    let end = match buf[..scan_len].windows(2).position(|w| w == b"\r\n") {
         Some(p) => p + 2,
         None => {
-            if buf.len() > 108 {
+            if buf.len() >= MAX_V1_LEN {
                 return Err(ParseError::TooLarge);
             }
             return Ok(None);
@@ -180,32 +184,79 @@ fn parse_v1(buf: &[u8]) -> Result<Option<(ProxyProtoInfo, usize)>, ParseError> {
     };
     let line = std::str::from_utf8(&buf[..end - 2])
         .map_err(|_| ParseError::Malformed("invalid utf8".into()))?;
-    let parts: Vec<&str> = line.split(' ').collect();
-    if parts.len() != 6 {
-        return Err(ParseError::Malformed("expect 6 fields".into()));
+    let mut it = line.split(' ');
+    let magic = it
+        .next()
+        .ok_or_else(|| ParseError::Malformed("missing magic".into()))?;
+    if magic != "PROXY" {
+        return Err(ParseError::NotProxyProtocol);
     }
-    // v1 的 v6 地址按规范无括号;SocketAddr 解析需要括号,测试解析器
-    // 据族补齐(真实对端实现同理)
-    let (src, dst) = if parts[1] == "TCP6" {
-        (
-            format!("[{}]:{}", parts[2], parts[4]).parse(),
-            format!("[{}]:{}", parts[3], parts[5]).parse(),
-        )
-    } else {
-        (
-            format!("{}:{}", parts[2], parts[4]).parse(),
-            format!("{}:{}", parts[3], parts[5]).parse(),
-        )
+    let proto = it
+        .next()
+        .ok_or_else(|| ParseError::Malformed("missing protocol".into()))?;
+    if proto == "UNKNOWN" {
+        let zero = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0));
+        return Ok(Some((
+            ProxyProtoInfo {
+                src: zero,
+                dst: zero,
+            },
+            end,
+        )));
+    }
+    let src_ip_s = it
+        .next()
+        .ok_or_else(|| ParseError::Malformed("missing src ip".into()))?;
+    let dst_ip_s = it
+        .next()
+        .ok_or_else(|| ParseError::Malformed("missing dst ip".into()))?;
+    let src_port_s = it
+        .next()
+        .ok_or_else(|| ParseError::Malformed("missing src port".into()))?;
+    let dst_port_s = it
+        .next()
+        .ok_or_else(|| ParseError::Malformed("missing dst port".into()))?;
+    if it.next().is_some() {
+        return Err(ParseError::Malformed("unexpected trailing field".into()));
+    }
+    let parse_strict_port = |s: &str, label: &str| -> Result<u16, ParseError> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ParseError::Malformed(label.into()));
+        }
+        s.parse().map_err(|_| ParseError::Malformed(label.into()))
     };
-    let src: SocketAddr = src.map_err(|_| ParseError::Malformed("bad src addr".into()))?;
-    let dst: SocketAddr = dst.map_err(|_| ParseError::Malformed("bad dst addr".into()))?;
-    if (parts[1] == "TCP4" && !src.is_ipv4()) || (parts[1] == "TCP6" && !src.is_ipv6()) {
-        return Err(ParseError::Malformed("family mismatch".into()));
-    }
+    let src_port = parse_strict_port(src_port_s, "bad src port")?;
+    let dst_port = parse_strict_port(dst_port_s, "bad dst port")?;
+    let (src, dst) = match proto {
+        "TCP4" => {
+            let s: std::net::Ipv4Addr = src_ip_s
+                .parse()
+                .map_err(|_| ParseError::Malformed("bad v4 src ip".into()))?;
+            let d: std::net::Ipv4Addr = dst_ip_s
+                .parse()
+                .map_err(|_| ParseError::Malformed("bad v4 dst ip".into()))?;
+            (
+                SocketAddr::from((s, src_port)),
+                SocketAddr::from((d, dst_port)),
+            )
+        }
+        "TCP6" => {
+            let s: std::net::Ipv6Addr = src_ip_s
+                .parse()
+                .map_err(|_| ParseError::Malformed("bad v6 src ip".into()))?;
+            let d: std::net::Ipv6Addr = dst_ip_s
+                .parse()
+                .map_err(|_| ParseError::Malformed("bad v6 dst ip".into()))?;
+            (
+                SocketAddr::from((s, src_port)),
+                SocketAddr::from((d, dst_port)),
+            )
+        }
+        _ => return Err(ParseError::Malformed("unsupported protocol".into())),
+    };
     Ok(Some((ProxyProtoInfo { src, dst }, end)))
 }
 
-#[cfg(test)]
 fn parse_v2(buf: &[u8]) -> Result<Option<(ProxyProtoInfo, usize)>, ParseError> {
     if buf.len() < 16 {
         return Ok(None);
@@ -213,6 +264,10 @@ fn parse_v2(buf: &[u8]) -> Result<Option<(ProxyProtoInfo, usize)>, ParseError> {
     let ver_cmd = buf[12];
     if ver_cmd >> 4 != 2 {
         return Err(ParseError::Malformed("bad version".into()));
+    }
+    let cmd = ver_cmd & 0x0f;
+    if cmd > 1 {
+        return Err(ParseError::Malformed("bad command".into()));
     }
     let fam = buf[13];
     let len = u16::from_be_bytes([buf[14], buf[15]]) as usize;
@@ -222,9 +277,20 @@ fn parse_v2(buf: &[u8]) -> Result<Option<(ProxyProtoInfo, usize)>, ParseError> {
     if buf.len() < 16 + len {
         return Ok(None);
     }
+    // LOCAL (0x20)：健康检查/本机直连，保留消费长度并返回全零占位地址
+    if cmd == 0 {
+        let zero = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0));
+        return Ok(Some((
+            ProxyProtoInfo {
+                src: zero,
+                dst: zero,
+            },
+            16 + len,
+        )));
+    }
     let body = &buf[16..16 + len];
     let (src, dst) = match fam {
-        0x11 => {
+        0x11 | 0x12 => {
             if body.len() < 12 {
                 return Err(ParseError::Malformed("short v4 body".into()));
             }
@@ -239,7 +305,7 @@ fn parse_v2(buf: &[u8]) -> Result<Option<(ProxyProtoInfo, usize)>, ParseError> {
                 SocketAddr::from((std::net::Ipv4Addr::from(d4), dport)),
             )
         }
-        0x21 => {
+        0x21 | 0x22 => {
             if body.len() < 36 {
                 return Err(ParseError::Malformed("short v6 body".into()));
             }
@@ -332,5 +398,41 @@ mod tests {
         ));
         // v1 前缀但未结束
         assert!(parse_header(b"PROXY TCP4 1.2.3").unwrap().is_none());
+    }
+
+    #[test]
+    fn v1_unknown_and_v2_local_and_bad_cmd() {
+        let (u, n) = parse_header(b"PROXY UNKNOWN\r\nhello").unwrap().unwrap();
+        assert_eq!(n, 15);
+        assert_eq!(u.src.port(), 0);
+
+        // v2 LOCAL (0x20) + 0 字节体
+        let mut local = Vec::from(V2_SIG);
+        local.extend_from_slice(&[0x20, 0x00, 0x00, 0x00]);
+        let (l, n) = parse_header(&local).unwrap().unwrap();
+        assert_eq!(n, 16);
+        assert_eq!(l.src.port(), 0);
+
+        // v2 非法命令 (0x22) 必须报错
+        let mut bad = Vec::from(V2_SIG);
+        bad.extend_from_slice(&[0x22, 0x11, 0x00, 0x00]);
+        assert!(matches!(parse_header(&bad), Err(ParseError::Malformed(_))));
+
+        // v1 超过 107 字节无 CRLF → TooLarge
+        let long = vec![b'a'; 120];
+        let mut hdr = b"PROXY ".to_vec();
+        hdr.extend_from_slice(&long);
+        assert!(matches!(parse_header(&hdr), Err(ParseError::TooLarge)));
+
+        // 前 5 字节是 PROXY 但第 6 字节非空格 → 立即快败，不阻塞等待 CRLF
+        assert!(matches!(
+            parse_header(b"PROXYX"),
+            Err(ParseError::NotProxyProtocol)
+        ));
+        // 带 '+' 的非纯数字端口拒绝
+        assert!(matches!(
+            parse_header(b"PROXY TCP4 1.2.3.4 5.6.7.8 +80 443\r\n"),
+            Err(ParseError::Malformed(_))
+        ));
     }
 }

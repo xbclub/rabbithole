@@ -36,6 +36,10 @@ impl FrameType {
     pub const USER_CONNECT: FrameType = FrameType(0x0010);
     pub const HEALTH_REPORT: FrameType = FrameType(0x0011);
     pub const NAT_HOLE_REPORT: FrameType = FrameType(0x0013);
+    /// Direct Tunnel:入口客户端流量增量周期上报。
+    pub const TUNNEL_TRAFFIC_REPORT: FrameType = FrameType(0x0014);
+    /// Direct Tunnel:客户端诊断/探测结果回报。
+    pub const TUNNEL_PROBE_REPORT: FrameType = FrameType(0x0015);
     // S→C
     pub const AUTH_CHALLENGE: FrameType = FrameType(0x0009);
     pub const HELLO_ACK: FrameType = FrameType(0x0101);
@@ -55,7 +59,19 @@ impl FrameType {
     pub const SERVER_CERT: FrameType = FrameType(0x010A);
     pub const NAT_HOLE_PREPARE: FrameType = FrameType(0x0110);
     pub const NAT_HOLE_CONNECT: FrameType = FrameType(0x0112);
+    /// Direct Tunnel:服务端触发分段链路诊断。
+    pub const TUNNEL_DIAGNOSE: FrameType = FrameType(0x0115);
     pub const ERROR: FrameType = FrameType(0x0199);
+
+    // Direct Tunnel 直连面（Upstream rh-client ↔ Downstream rh-client）
+    pub const PEER_HELLO: FrameType = FrameType(0x0201);
+    pub const PEER_CHALLENGE: FrameType = FrameType(0x0202);
+    pub const PEER_AUTH: FrameType = FrameType(0x0203);
+    pub const PEER_AUTH_ACK: FrameType = FrameType(0x0204);
+    pub const PEER_CERT: FrameType = FrameType(0x0205);
+    pub const PEER_PING: FrameType = FrameType(0x0206);
+    pub const PEER_PONG: FrameType = FrameType(0x0207);
+    pub const PEER_OPEN_STREAM: FrameType = FrameType(0x0210);
 }
 
 #[derive(Debug, thiserror::Error)]

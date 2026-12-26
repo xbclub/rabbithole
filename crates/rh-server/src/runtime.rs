@@ -111,6 +111,22 @@ pub async fn on_session_down(state: &Arc<AppState>, sess: &Arc<Session>) {
 
 /// APPLY_RESULT:推进确认与状态;预热 TCP 池 / 建立 UDP 通道。
 pub async fn on_apply_result(state: &Arc<AppState>, sess: &Arc<Session>, r: &ApplyResult) {
+    // 优先按 entity 分流直连隧道回执，绝不触碰 state.proxies、绝不因 bind_error 触发全量 ServiceSync 风暴。
+    let entity = r
+        .entity
+        .as_deref()
+        .or_else(|| r.error.as_ref().and_then(|e| e.entity.as_deref()));
+    if matches!(
+        entity,
+        Some(
+            rh_protocol::ENTITY_RELAY_LISTENER
+                | rh_protocol::ENTITY_TUNNEL_ROUTE
+                | rh_protocol::ENTITY_TUNNEL_FORWARD
+        )
+    ) {
+        crate::direct_tunnel::on_apply_result(state, sess, r).await;
+        return;
+    }
     if !r.ok {
         if let Some(err) = &r.error {
             warn!(reason = %err.reason, "apply error from client");
@@ -979,6 +995,7 @@ mod d3_ack_tests {
             revision,
             ok: true,
             service_id,
+            entity: None,
             error: None,
         }
     }

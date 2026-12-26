@@ -6,6 +6,7 @@ mod config;
 mod control;
 mod data;
 mod db;
+mod direct_tunnel;
 mod embedded_ui;
 mod events;
 mod nathole;
@@ -477,6 +478,8 @@ async fn async_main() -> anyhow::Result<()> {
     bootstrap_initial_admin(&state).await;
     // 启动恢复:双方 enabled 的规则重新绑定。
     recovery::recover_all(&state).await;
+    // 启动直连隧道流量 15s 批量落库协程
+    direct_tunnel::spawn_traffic_flusher(state.clone());
     // 控制面监听。每个监听器的叶子证书**随监听器**交给 serve_transport:
     // 多监听器各有独立自签证书,认证后必须下发"客户端连的那个端口"的证书,
     // 否则逐字节比对必然失败并被误报为中间人。
@@ -635,6 +638,8 @@ async fn async_main() -> anyhow::Result<()> {
             state.shutdown.cancel();
             // 给运行时任务一点时间收尾
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            // 直连隧道末拍流量增量落库收尾
+            direct_tunnel::flush_traffic_to_db(&state).await;
             // ★事件落库收尾。
             //
             // `EventBus` 改为异步批量写之后,进程退出时必须显式 drain,

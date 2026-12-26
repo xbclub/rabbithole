@@ -76,6 +76,8 @@ export const router = createBrowserRouter([
       { path: 'udp', element: lazyPage(() => import('@/pages/udp')) },
       { path: 'domains', element: lazyPage(() => import('@/pages/domains')) },
       { path: 'secret', element: lazyPage(() => import('@/pages/secret')) },
+      { path: 'tunnels', element: lazyPage(() => import('@/pages/tunnels')) },
+      { path: 'forwards', element: lazyPage(() => import('@/pages/forwards')) },
       { path: 'certs', element: lazyPage(() => import('@/pages/certs')) },
       { path: 'settings', element: lazyPage(() => import('@/pages/settings')) },
       // 旧 vben 路径兼容

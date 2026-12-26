@@ -79,6 +79,13 @@ const clientSchema = z.object({
   max_conns: z.number().min(0, '不能为负数').nullable(),
   max_services: z.number().min(0, '不能为负数').nullable(),
   flow_limit_mb: z.number().min(0, '不能为负数').nullable(),
+  public_ipv4: z.string(),
+  public_ipv6: z.string(),
+  intranet_ip: z.string(),
+  listen_ip: z.string(),
+  port_range: z.string(),
+  port_alloc_mode: z.enum(['sequential', 'random']),
+  allow_private_egress: z.boolean(),
 });
 
 type ClientForm = z.infer<typeof clientSchema>;
@@ -92,6 +99,7 @@ export default function ClientsPage() {
   const [editing, setEditing] = useState<ClientRow | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [networkOpen, setNetworkOpen] = useState(false);
   const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards');
   const [onlineFilter, setOnlineFilter] = useState<'all' | 'online' | 'offline'>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -113,6 +121,13 @@ export default function ClientsPage() {
       max_conns: null,
       max_services: null,
       flow_limit_mb: null,
+      public_ipv4: '',
+      public_ipv6: '',
+      intranet_ip: '',
+      listen_ip: '0.0.0.0',
+      port_range: '',
+      port_alloc_mode: 'sequential',
+      allow_private_egress: false,
     },
   });
 
@@ -156,6 +171,7 @@ export default function ClientsPage() {
   const invalidateClients = () => {
     void queryClient.invalidateQueries({ queryKey: qk.clients });
     void queryClient.invalidateQueries({ queryKey: ['services'] });
+    void queryClient.invalidateQueries({ queryKey: qk.directTunnels });
   };
 
   const createMut = useMutation({
@@ -167,6 +183,13 @@ export default function ClientsPage() {
         max_conns: values.max_conns || undefined,
         max_services: values.max_services || undefined,
         flow_limit: values.flow_limit_mb ? mbToBytes(values.flow_limit_mb) : undefined,
+        public_ipv4: values.public_ipv4.trim() || undefined,
+        public_ipv6: values.public_ipv6.trim() || undefined,
+        intranet_ip: values.intranet_ip.trim() || undefined,
+        listen_ip: values.listen_ip.trim() || undefined,
+        port_range: values.port_range.trim() || undefined,
+        port_alloc_mode: values.port_alloc_mode,
+        allow_private_egress: values.allow_private_egress,
       }),
     onSuccess: (result) => {
       feedbackSuccess('客户端已创建');
@@ -186,6 +209,13 @@ export default function ClientsPage() {
         max_conns: values.max_conns || undefined,
         max_services: values.max_services || undefined,
         flow_limit: values.flow_limit_mb ? mbToBytes(values.flow_limit_mb) : undefined,
+        public_ipv4: values.public_ipv4.trim(),
+        public_ipv6: values.public_ipv6.trim(),
+        intranet_ip: values.intranet_ip.trim(),
+        listen_ip: values.listen_ip.trim() || '0.0.0.0',
+        port_range: values.port_range.trim(),
+        port_alloc_mode: values.port_alloc_mode,
+        allow_private_egress: values.allow_private_egress,
       }),
     onSuccess: () => {
       feedbackSuccess('已保存');
@@ -222,6 +252,7 @@ export default function ClientsPage() {
   function openCreate() {
     setEditing(null);
     setAdvancedOpen(false);
+    setNetworkOpen(false);
     form.reset({
       name: '',
       remark: '',
@@ -230,6 +261,13 @@ export default function ClientsPage() {
       max_conns: null,
       max_services: null,
       flow_limit_mb: null,
+      public_ipv4: '',
+      public_ipv6: '',
+      intranet_ip: '',
+      listen_ip: '0.0.0.0',
+      port_range: '',
+      port_alloc_mode: 'sequential',
+      allow_private_egress: false,
     });
     setFormOpen(true);
   }
@@ -237,6 +275,15 @@ export default function ClientsPage() {
   function openEdit(row: ClientRow) {
     setEditing(row);
     setAdvancedOpen(false);
+    setNetworkOpen(
+      Boolean(
+        row.public_ipv4 ||
+          row.public_ipv6 ||
+          row.intranet_ip ||
+          row.port_range ||
+          row.allow_private_egress,
+      ),
+    );
     form.reset({
       name: row.name,
       remark: row.remark,
@@ -245,6 +292,13 @@ export default function ClientsPage() {
       max_conns: row.max_conns ?? null,
       max_services: row.max_services ?? null,
       flow_limit_mb: bytesToMb(row.flow_limit),
+      public_ipv4: row.public_ipv4 ?? '',
+      public_ipv6: row.public_ipv6 ?? '',
+      intranet_ip: row.intranet_ip ?? '',
+      listen_ip: row.listen_ip || '0.0.0.0',
+      port_range: row.port_range ?? '',
+      port_alloc_mode: row.port_alloc_mode === 'random' ? 'random' : 'sequential',
+      allow_private_egress: Boolean(row.allow_private_egress),
     });
     setFormOpen(true);
   }
@@ -307,6 +361,14 @@ export default function ClientsPage() {
         <div className="flex items-center justify-between gap-3">
           <span className="text-muted-foreground">限速</span>
           <Mono>{row.rate_limit || '不限'}</Mono>
+        </div>
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-muted-foreground">直连地址</span>
+          <Mono>{row.public_ipv4 || row.public_ipv6 || row.intranet_ip || '自动探测'}</Mono>
+        </div>
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-muted-foreground">端口池</span>
+          <Mono>{row.port_range || '默认(10000-60000)'}</Mono>
         </div>
       </div>
     );
@@ -935,6 +997,143 @@ export default function ClientsPage() {
                     {renderQuotaField('max_services', '最大规则数', 'client.max_services')}
                     <div className="sm:col-span-2">
                       {renderQuotaField('flow_limit_mb', '流量上限(MB)', 'client.flow_limit_mb')}
+                    </div>
+                  </CollapsibleContent>
+                </Collapsible>
+
+                <Collapsible
+                  open={networkOpen}
+                  onOpenChange={setNetworkOpen}
+                  className="rounded-xl border border-border/80 bg-muted/20"
+                >
+                  <div className="flex items-center justify-between gap-2 p-3">
+                    <span className="px-1 text-sm font-medium">直连隧道网络与端口池配置</span>
+                    <CollapsibleTrigger asChild>
+                      <Button type="button" variant="ghost" size="sm" aria-expanded={networkOpen}>
+                        {networkOpen ? '收起' : '展开'}
+                        <ChevronDown
+                          aria-hidden="true"
+                          className={cn(
+                            'size-4 transition-transform',
+                            networkOpen && 'rotate-180',
+                          )}
+                        />
+                      </Button>
+                    </CollapsibleTrigger>
+                  </div>
+                  <CollapsibleContent className="grid gap-4 border-t border-border/70 p-4 sm:grid-cols-2">
+                    <FormField
+                      control={form.control}
+                      name="public_ipv4"
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>公网 IPv4</FormLabel>
+                          <FormControl>
+                            <Input placeholder="203.0.113.10" {...field} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={form.control}
+                      name="public_ipv6"
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>公网 IPv6</FormLabel>
+                          <FormControl>
+                            <Input placeholder="2001:db8::1" {...field} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={form.control}
+                      name="intranet_ip"
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>内网直连 IP</FormLabel>
+                          <FormControl>
+                            <Input placeholder="10.0.0.12" {...field} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={form.control}
+                      name="listen_ip"
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>默认监听 IP</FormLabel>
+                          <FormControl>
+                            <Input placeholder="0.0.0.0" {...field} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={form.control}
+                      name="port_range"
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>端口范围</FormLabel>
+                          <FormControl>
+                            <Input placeholder="20000-30000,40000" {...field} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={form.control}
+                      name="port_alloc_mode"
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>自动分配模式</FormLabel>
+                          <FormControl>
+                            <select
+                              aria-label="自动分配模式"
+                              value={field.value}
+                              onChange={(e) =>
+                                field.onChange(
+                                  e.target.value === 'random' ? 'random' : 'sequential',
+                                )
+                              }
+                              className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                            >
+                              <option value="sequential">顺序分配 (sequential)</option>
+                              <option value="random">随机分配 (random)</option>
+                            </select>
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <div className="sm:col-span-2">
+                      <FormField
+                        control={form.control}
+                        name="allow_private_egress"
+                        render={({ field }) => (
+                          <FormItem className="flex flex-row items-center justify-between gap-4 rounded-lg border border-border/70 bg-background/60 p-3">
+                            <div className="space-y-0.5">
+                              <FormLabel>允许出口访问私网目标</FormLabel>
+                              <p className="text-xs text-muted-foreground">
+                                须与隧道级设置同时开启，出口节点才会放行私网/回环目标地址。
+                              </p>
+                            </div>
+                            <FormControl>
+                              <Switch
+                                checked={field.value}
+                                onCheckedChange={field.onChange}
+                                aria-label="允许出口访问私网目标"
+                              />
+                            </FormControl>
+                          </FormItem>
+                        )}
+                      />
                     </div>
                   </CollapsibleContent>
                 </Collapsible>

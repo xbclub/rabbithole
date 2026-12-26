@@ -1,0 +1,492 @@
+//! 客户端直连中转隧道（Direct Tunnel）控制面与直连面协议类型。
+//!
+//! - 控制面同步实体：`RelayListenerSpec`、`TunnelRouteSpec`、`TunnelForwardSpec`；
+//! - 控制面上报/诊断消息：`TunnelTrafficReport`、`TunnelProbeReport`、`TunnelDiagnose`；
+//! - 直连面（`Upstream rh-client ↔ Downstream rh-client`）帧载荷：`PeerHello`..`PeerOpenStream`。
+
+use crate::message::ProxyProto;
+use serde::{Deserialize, Serialize};
+
+/// 客户端在 `Hello.capabilities` 中声明支持直连隧道的能力标识。
+pub const CAPABILITY_DIRECT_TUNNEL: &str = "direct_tunnel";
+
+/// 三类新增同步实体在 `SyncEntity` / `ServiceRemove.entity_type` / `ApplyResult.entity`
+/// 三处完全统一的字面量常量。
+pub const ENTITY_RELAY_LISTENER: &str = "relay_listener";
+pub const ENTITY_TUNNEL_ROUTE: &str = "tunnel_route";
+pub const ENTITY_TUNNEL_FORWARD: &str = "tunnel_forward";
+
+/// 多跳转发最大跳数（亦为 `PeerOpenStream.hop_ttl` 默认初值与入站钳制上限）。
+pub const DEFAULT_HOP_TTL: u8 = 8;
+
+/// 直连面协议版本。
+pub const PEER_PROTOCOL_VERSION: u8 = 1;
+
+/// 直连隧道传输载体（默认 `Tls`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelTransport {
+    #[default]
+    Tls,
+    Quic,
+    Kcp,
+    Ws,
+    Wss,
+    Tcp,
+}
+
+impl TunnelTransport {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tls" => Some(Self::Tls),
+            "quic" => Some(Self::Quic),
+            "kcp" => Some(Self::Kcp),
+            "ws" => Some(Self::Ws),
+            "wss" => Some(Self::Wss),
+            "tcp" => Some(Self::Tcp),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tls => "tls",
+            Self::Quic => "quic",
+            Self::Kcp => "kcp",
+            Self::Ws => "ws",
+            Self::Wss => "wss",
+            Self::Tcp => "tcp",
+        }
+    }
+
+    /// 传输层是否提供加密（加密载体必须校验 `PEER_CERT`）。
+    pub fn is_encrypted(&self) -> bool {
+        matches!(self, Self::Tls | Self::Wss | Self::Quic)
+    }
+
+    /// L4 端口命名空间（`"tcp"` 或 `"udp"`），用于端口冲突判定。
+    pub fn l4_proto(&self) -> &'static str {
+        match self {
+            Self::Tls | Self::Ws | Self::Wss | Self::Tcp => "tcp",
+            Self::Quic | Self::Kcp => "udp",
+        }
+    }
+}
+
+/// 中继监听器角色（出口或中间跳）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelNodeRole {
+    Middle,
+    Exit,
+}
+
+/// 路由/目标选路策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteStrategy {
+    #[default]
+    Fifo,
+    Round,
+    Rand,
+    BestRtt,
+}
+
+impl RouteStrategy {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fifo" => Some(Self::Fifo),
+            "round" => Some(Self::Round),
+            "rand" => Some(Self::Rand),
+            "best_rtt" => Some(Self::BestRtt),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fifo => "fifo",
+            Self::Round => "round",
+            Self::Rand => "rand",
+            Self::BestRtt => "best_rtt",
+        }
+    }
+}
+
+/// 入口转发监听协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForwardProto {
+    Tcp,
+    Udp,
+    #[default]
+    #[serde(rename = "tcp+udp")]
+    TcpUdp,
+}
+
+impl ForwardProto {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tcp" => Some(Self::Tcp),
+            "udp" => Some(Self::Udp),
+            "tcp+udp" => Some(Self::TcpUdp),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::TcpUdp => "tcp+udp",
+        }
+    }
+
+    pub fn has_tcp(&self) -> bool {
+        matches!(self, Self::Tcp | Self::TcpUdp)
+    }
+
+    pub fn has_udp(&self) -> bool {
+        matches!(self, Self::Udp | Self::TcpUdp)
+    }
+}
+
+/// 业务流 L4 类型（写入 `PeerOpenStream`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamProto {
+    Tcp,
+    Udp,
+}
+
+// ============ 控制面下发实体（S → C） ============
+
+/// 出口 / 中转客户端：监听上游加密多路复用载体。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayListenerSpec {
+    pub id: u64,
+    pub tunnel_id: u64,
+    pub role: TunnelNodeRole,
+    pub enabled: bool,
+    pub listen_addr: String,
+    pub listen_port: u16,
+    #[serde(default)]
+    pub transport: TunnelTransport,
+    pub auth_secret: String,
+    #[serde(default)]
+    pub auth_secret_old: String,
+    #[serde(default)]
+    pub allow_private_targets: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_route_id: Option<u64>,
+}
+
+impl std::fmt::Debug for RelayListenerSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayListenerSpec")
+            .field("id", &self.id)
+            .field("tunnel_id", &self.tunnel_id)
+            .field("role", &self.role)
+            .field("enabled", &self.enabled)
+            .field("listen_addr", &self.listen_addr)
+            .field("listen_port", &self.listen_port)
+            .field("transport", &self.transport)
+            .field(
+                "auth_secret",
+                &if self.auth_secret.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field(
+                "auth_secret_old",
+                &if self.auth_secret_old.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("allow_private_targets", &self.allow_private_targets)
+            .field("next_route_id", &self.next_route_id)
+            .finish()
+    }
+}
+
+/// 入口 / 中转客户端：指向下一跳的候选端点池与隧道级限速。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelRouteSpec {
+    pub id: u64,
+    pub tunnel_id: u64,
+    pub enabled: bool,
+    #[serde(default)]
+    pub strategy: RouteStrategy,
+    #[serde(default = "default_fail_timeout_s")]
+    pub fail_timeout_s: u64,
+    #[serde(default = "default_max_fails")]
+    pub max_fails: u32,
+    #[serde(default)]
+    pub retries: u32,
+    #[serde(default)]
+    pub use_compression: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_limit: Option<String>,
+    pub peers: Vec<PeerTarget>,
+}
+
+fn default_fail_timeout_s() -> u64 {
+    60
+}
+
+fn default_max_fails() -> u32 {
+    1
+}
+
+/// 下一跳候选端点。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerTarget {
+    pub node_id: u64,
+    pub addr: String,
+    #[serde(default)]
+    pub transport: TunnelTransport,
+    pub auth_secret: String,
+    /// 保留字段：v0.10.0 仅支持 0/1（单载体），多载体池留作后续迭代。
+    #[serde(default)]
+    pub pool_carriers: u16,
+}
+
+impl std::fmt::Debug for PeerTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerTarget")
+            .field("node_id", &self.node_id)
+            .field("addr", &self.addr)
+            .field("transport", &self.transport)
+            .field(
+                "auth_secret",
+                &if self.auth_secret.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("pool_carriers", &self.pool_carriers)
+            .finish()
+    }
+}
+
+/// 入口客户端：业务端口监听 + 规则级限速与并发上限。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelForwardSpec {
+    pub id: u64,
+    pub tunnel_id: u64,
+    pub route_id: u64,
+    pub name: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub protocol: ForwardProto,
+    pub bind_addr: String,
+    pub bind_port: u16,
+    pub remote_addrs: Vec<String>,
+    #[serde(default)]
+    pub target_strategy: RouteStrategy,
+    #[serde(default)]
+    pub proxy_proto_in: ProxyProto,
+    #[serde(default)]
+    pub proxy_proto_out: ProxyProto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_limit: Option<String>,
+    #[serde(default)]
+    pub max_conns: u32,
+}
+
+// ============ 控制面上报与诊断消息 ============
+
+/// 入口客户端周期上报的转发规则流量增量（C → S）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelTrafficReport {
+    pub seq: u64,
+    pub items: Vec<ForwardTrafficDelta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardTrafficDelta {
+    pub forward_id: u64,
+    pub delta_in: u64,
+    pub delta_out: u64,
+    pub active_conns: u32,
+}
+
+/// 服务端下发的分段诊断指令（S → C）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelDiagnose {
+    pub request_id: u64,
+    pub tunnel_id: u64,
+    #[serde(default)]
+    pub target_addr: String,
+    #[serde(default = "default_diagnose_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_diagnose_timeout_ms() -> u64 {
+    5000
+}
+
+/// 客户端回报的分段诊断结果（C → S）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelProbeReport {
+    pub request_id: u64,
+    pub tunnel_id: u64,
+    pub results: Vec<ProbeHopResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeHopResult {
+    pub node_id: u64,
+    pub addr: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+// ============ 直连面握手与流首帧（Upstream ↔ Downstream） ============
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerHello {
+    pub tunnel_id: u64,
+    pub version: u8,
+    pub client_id: String,
+    #[serde(default)]
+    pub carrier_index: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerChallenge {
+    pub nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerAuth {
+    pub auth: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerAuthAck {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default = "default_peer_heartbeat_s")]
+    pub heartbeat_interval_s: u32,
+}
+
+fn default_peer_heartbeat_s() -> u32 {
+    15
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerCert {
+    pub nonce_b64: String,
+    pub cert_der_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerPing {
+    pub ts_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerPong {
+    pub ts_ms: i64,
+}
+
+/// 每条业务流首帧：随后 TCP 退化为裸流、UDP 收发 `UDP_PACKET` 帧。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerOpenStream {
+    pub tunnel_id: u64,
+    pub forward_id: u64,
+    pub proto: StreamProto,
+    pub target_addr: String,
+    #[serde(default)]
+    pub src_addr: String,
+    #[serde(default)]
+    pub flags: u8,
+    #[serde(default)]
+    pub proxy_proto_out: ProxyProto,
+    #[serde(default = "default_hop_ttl")]
+    pub hop_ttl: u8,
+}
+
+fn default_hop_ttl() -> u8 {
+    DEFAULT_HOP_TTL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tunnel_transport_defaults_to_tls() {
+        assert_eq!(TunnelTransport::default(), TunnelTransport::Tls);
+        assert!(TunnelTransport::Tls.is_encrypted());
+        assert!(TunnelTransport::Wss.is_encrypted());
+        assert!(TunnelTransport::Quic.is_encrypted());
+        assert!(!TunnelTransport::Tcp.is_encrypted());
+        assert!(!TunnelTransport::Ws.is_encrypted());
+        assert!(!TunnelTransport::Kcp.is_encrypted());
+        assert_eq!(TunnelTransport::Tls.l4_proto(), "tcp");
+        assert_eq!(TunnelTransport::Quic.l4_proto(), "udp");
+        assert_eq!(TunnelTransport::Kcp.l4_proto(), "udp");
+    }
+
+    #[test]
+    fn peer_open_stream_roundtrip() {
+        let open = PeerOpenStream {
+            tunnel_id: 7,
+            forward_id: 12,
+            proto: StreamProto::Tcp,
+            target_addr: "example.com:443".into(),
+            src_addr: "1.2.3.4:5678".into(),
+            flags: crate::forward_flags::COMPRESSED,
+            proxy_proto_out: ProxyProto::V2,
+            hop_ttl: DEFAULT_HOP_TTL,
+        };
+        let raw = serde_json::to_string(&open).unwrap();
+        let back: PeerOpenStream = serde_json::from_str(&raw).unwrap();
+        assert_eq!(open, back);
+    }
+
+    #[test]
+    fn debug_redacts_auth_secrets() {
+        let secret = "deadbeef_secret_never_log_1234567890";
+        let old_secret = "cafebabe_old_secret_never_log_987654";
+        let rl = RelayListenerSpec {
+            id: 1,
+            tunnel_id: 2,
+            role: TunnelNodeRole::Exit,
+            enabled: true,
+            listen_addr: "0.0.0.0".into(),
+            listen_port: 20000,
+            transport: TunnelTransport::Tls,
+            auth_secret: secret.into(),
+            auth_secret_old: old_secret.into(),
+            allow_private_targets: false,
+            next_route_id: None,
+        };
+        let dbg = format!("{rl:?}");
+        assert!(!dbg.contains(secret));
+        assert!(!dbg.contains(old_secret));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let pt = PeerTarget {
+            node_id: 1,
+            addr: "1.2.3.4:20000".into(),
+            transport: TunnelTransport::Tls,
+            auth_secret: secret.into(),
+            pool_carriers: 1,
+        };
+        let pt_dbg = format!("{pt:?}");
+        assert!(!pt_dbg.contains(secret));
+        assert!(pt_dbg.contains("[REDACTED]"));
+    }
+}
