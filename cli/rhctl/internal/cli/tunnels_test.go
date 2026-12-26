@@ -29,18 +29,36 @@ func TestContract_tunnels_list_create_rotate_diagnose(t *testing.T) {
 		got := captureServer(t, func(w http.ResponseWriter) {
 			_, _ = w.Write([]byte(envelopeOK(`{"id":2,"name":"t-quick","protocol":"tls","runtime_status":"pending"}`)))
 		})
-		out, err := runCLI(t, cliArgs(got, "tunnels", "create", "--name", "t-quick", "--entry", "c1", "--exit", "c2", "--exit-port", "31000")...)
+		out, err := runCLI(t, cliArgs(got, "tunnels", "create", "--name", "t-quick", "--entry", "c1", "--exit", "c2", "--exit-port", "31000", "--exit-connect-ip", "203.0.113.10:28888")...)
 		if err != nil {
 			t.Fatalf("err=%v", err)
 		}
 		if got.Method != http.MethodPost || got.Path != "/api/direct-tunnels" {
 			t.Errorf("got %s %s", got.Method, got.Path)
 		}
-		if !strings.Contains(got.Body, `"client_id":"c2"`) || !strings.Contains(got.Body, `"listen_port":31000`) {
+		if !strings.Contains(got.Body, `"client_id":"c2"`) || !strings.Contains(got.Body, `"listen_port":31000`) || !strings.Contains(got.Body, `"connect_ip":"203.0.113.10:28888"`) {
 			t.Errorf("unexpected body: %s", got.Body)
 		}
 		if !strings.Contains(out, "t-quick") {
 			t.Errorf("unexpected out: %s", out)
+		}
+	})
+
+	t.Run("get_shows_connect_ip_column", func(t *testing.T) {
+		got := captureServer(t, func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(envelopeOK(`{"id":2,"name":"t-quick","protocol":"tls","enabled":true,"runtime_status":"running","nodes":[{"id":11,"client_name":"node-a","role":"entry","hop_index":0,"listen_port":0,"connect_ip":"","client_online":true},{"id":12,"client_name":"node-b","role":"exit","hop_index":1,"listen_port":31000,"connect_ip":"203.0.113.10:28888","client_online":true}]}`)))
+		})
+		out, err := runCLI(t, cliArgs(got, "tunnels", "get", "2")...)
+		if err != nil {
+			t.Fatalf("err=%v", err)
+		}
+		if got.Method != http.MethodGet || got.Path != "/api/direct-tunnels/2" {
+			t.Errorf("got %s %s", got.Method, got.Path)
+		}
+		for _, want := range []string{"connect_ip", "203.0.113.10:28888", "31000"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("missing %q in:\n%s", want, out)
+			}
 		}
 	})
 

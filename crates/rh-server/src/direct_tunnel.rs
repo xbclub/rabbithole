@@ -666,6 +666,119 @@ fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
+fn is_valid_rfc1123_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    // 拒绝末段全数字（如 999.999.999.999 这类伪 IPv4）
+    !last_label.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_strict_port(port_str: &str, ctx: &str) -> Result<u16, String> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{ctx}端口非法: {port_str}"));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("{ctx}端口越界(须 1-65535): {port_str}"))?;
+    if port == 0 {
+        return Err(format!("{ctx}端口不能为 0"));
+    }
+    Ok(port)
+}
+
+/// 解析节点 `connect_ip`（支持纯 `IP` / `域名`、`[IPv6]`、`IPv4:port`、`[IPv6]:port`、`domain:port`）。
+/// 返回归一化后的 `(host, Option<ext_port>)`（IPv6 host 不带方括号）。
+pub fn parse_connect_endpoint(raw: &str) -> Result<(String, Option<u16>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("connect_ip 不能为空".into());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("节点 connect_ip 含非法空白或控制字符: {trimmed}"));
+    }
+    // 1. 优先识别纯 IP（保证裸 IPv6 如 2001:db8::8080 绝不被 rsplit_once(':') 误切分）
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return Ok((trimmed.to_string(), None));
+    }
+    // 2. 方括号形式：[IPv6] 或 [IPv6]:port
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(inner) = rest.strip_suffix(']') {
+            if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+                return Ok((inner.to_string(), None));
+            }
+            return Err(format!("方括号内必须是合法 IPv6 地址: {trimmed}"));
+        }
+        let Some((inner, port_str)) = rest.split_once("]:") else {
+            return Err(format!(
+                "IPv6 外部接入格式非法（应为 [IPv6]:port）: {trimmed}"
+            ));
+        };
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("方括号内必须是合法 IPv6 地址: {trimmed}"));
+        }
+        let port = parse_strict_port(port_str, "节点 connect_ip ")?;
+        return Ok((inner.to_string(), Some(port)));
+    }
+    // 3. 单冒号 host:port（禁止 host 含 ':'，捕获裸 IPv6 或多重冒号误填）
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(format!("IPv6 地址带端口须使用 [IPv6]:port 格式: {trimmed}"));
+        }
+        if host.is_empty() {
+            return Err(format!("节点 connect_ip 缺少主机地址: {trimmed}"));
+        }
+        let port = parse_strict_port(port_str, "节点 connect_ip ")?;
+        if host.parse::<std::net::Ipv4Addr>().is_err() && !is_valid_rfc1123_hostname(host) {
+            return Err(format!("节点 connect_ip 主机名非法: {host}"));
+        }
+        return Ok((host.to_string(), Some(port)));
+    }
+    // 4. 无冒号纯域名（纯 IPv4 已在第 1 步命中）
+    if is_valid_rfc1123_hostname(trimmed) {
+        return Ok((trimmed.to_string(), None));
+    }
+    Err(format!("节点 connect_ip 格式非法: {trimmed}"))
+}
+
+fn canonicalize_connect_ip(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let (host, ext_port) = parse_connect_endpoint(trimmed)?;
+    Ok(match ext_port {
+        Some(port) => format_host_port(&host, port),
+        None => host,
+    })
+}
+
+fn default_pool_carriers(transport: TunnelTransport) -> u16 {
+    match transport {
+        TunnelTransport::Quic | TunnelTransport::Kcp => 1,
+        TunnelTransport::Tls
+        | TunnelTransport::Tcp
+        | TunnelTransport::Ws
+        | TunnelTransport::Wss => 2,
+    }
+}
+
 fn validate_remote_addr(addr: &str) -> Result<(), String> {
     let trimmed = addr.trim();
     if trimmed.is_empty() {
@@ -675,22 +788,23 @@ fn validate_remote_addr(addr: &str) -> Result<(), String> {
         let Some((h, p)) = rest.split_once("]:") else {
             return Err(format!("目标地址格式非法: {trimmed}"));
         };
+        if h.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("目标 IPv6 地址非法: {trimmed}"));
+        }
         (h, p)
     } else {
         let Some((h, p)) = trimmed.rsplit_once(':') else {
             return Err(format!("目标地址缺少端口: {trimmed}"));
         };
+        if h.contains(':') {
+            return Err(format!("IPv6 目标地址须使用 [IPv6]:port 格式: {trimmed}"));
+        }
         (h, p)
     };
     if host.trim().is_empty() || host.chars().any(char::is_whitespace) {
         return Err(format!("目标主机非法: {trimmed}"));
     }
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| format!("目标端口非法: {trimmed}"))?;
-    if port == 0 {
-        return Err(format!("目标端口不能为 0: {trimmed}"));
-    }
+    let _ = parse_strict_port(port_str, "目标")?;
     Ok(())
 }
 
@@ -712,7 +826,7 @@ pub fn resolve_dial_host(
 ) -> Option<String> {
     let explicit = connect_ip.trim();
     if !explicit.is_empty() {
-        return Some(explicit.to_string());
+        return parse_connect_endpoint(explicit).ok().map(|(h, _)| h);
     }
     let v4 = (!to_client.public_ipv4.trim().is_empty()).then(|| to_client.public_ipv4.trim());
     let v6 = (!to_client.public_ipv6.trim().is_empty()).then(|| to_client.public_ipv6.trim());
@@ -741,6 +855,31 @@ pub fn resolve_dial_host(
         "v6" => pick_v6.or(intra).map(str::to_string),
         _ => pick_v4.or(pick_v6).or(intra).map(str::to_string),
     }
+}
+
+/// 解析上游实际拨号地址 `host:port`：若 `connect_ip` 显式携带外部映射端口（如 `203.0.113.10:28888`），
+/// 则上游按外部端口拨号而下游仍监听本机 `listen_port`；否则沿用 `listen_port`。
+pub fn resolve_dial_addr(
+    to_client: &ClientRow,
+    connect_ip: &str,
+    listen_port: u16,
+    ip_preference: &str,
+    state: &AppState,
+) -> Option<String> {
+    let explicit = connect_ip.trim();
+    if !explicit.is_empty() {
+        let (host, ext_port) = parse_connect_endpoint(explicit).ok()?;
+        let port = ext_port.unwrap_or(listen_port);
+        if port == 0 {
+            return None;
+        }
+        return Some(format_host_port(&host, port));
+    }
+    if listen_port == 0 {
+        return None;
+    }
+    let host = resolve_dial_host(to_client, "", ip_preference, state)?;
+    Some(format_host_port(&host, listen_port))
 }
 
 /// 检查单客户端上某 `(l4_protos, listen_ip, port)` 是否与已有占用列表冲突。
@@ -853,8 +992,8 @@ async fn validate_and_prepare_tunnel(
         if parse_strategy(&n.strategy).is_none() {
             return Err((4102, format!("节点选路策略非法: {}", n.strategy)));
         }
-        if !n.connect_ip.trim().is_empty() && n.connect_ip.trim().chars().any(char::is_whitespace) {
-            return Err((4102, format!("节点 connect_ip 非法: {}", n.connect_ip)));
+        if n.role != "entry" && !n.connect_ip.trim().is_empty() {
+            parse_connect_endpoint(&n.connect_ip).map_err(|e| (4102, e))?;
         }
         match n.role.as_str() {
             "entry" => {
@@ -921,7 +1060,7 @@ async fn validate_and_prepare_tunnel(
         .collect();
 
     let mut prepared_nodes: Vec<NewDirectTunnelNode> = Vec::with_capacity(req.nodes.len());
-    // 1. entry 节点（无中继监听端口）
+    // 1. entry 节点（无中继监听端口，connect_ip 统一规范为空）
     for n in &entry_clients {
         prepared_nodes.push(NewDirectTunnelNode {
             client_id: n.client_id.clone(),
@@ -929,7 +1068,7 @@ async fn validate_and_prepare_tunnel(
             hop_index: 0,
             listen_port: 0,
             port_auto: false,
-            connect_ip: n.connect_ip.trim().to_string(),
+            connect_ip: String::new(),
             protocol: n.protocol.trim().to_ascii_lowercase(),
             strategy: n.strategy.trim().to_ascii_lowercase(),
             auth_secret: String::new(),
@@ -954,7 +1093,8 @@ async fn validate_and_prepare_tunnel(
         let cli = client_map
             .get(&n.client_id)
             .ok_or_else(|| (4104, format!("客户端不存在: {}", n.client_id)))?;
-        if resolve_dial_host(cli, &n.connect_ip, &ip_pref, state).is_none() {
+        let canonical_connect_ip = canonicalize_connect_ip(&n.connect_ip).map_err(|e| (4102, e))?;
+        if resolve_dial_host(cli, &canonical_connect_ip, &ip_pref, state).is_none() {
             return Err((
                 4106,
                 format!(
@@ -1041,7 +1181,7 @@ async fn validate_and_prepare_tunnel(
             hop_index: resolved_hop,
             listen_port: final_port,
             port_auto,
-            connect_ip: n.connect_ip.trim().to_string(),
+            connect_ip: canonical_connect_ip,
             protocol: nproto,
             strategy: n.strategy.trim().to_ascii_lowercase(),
             auth_secret: secret,
@@ -1217,19 +1357,23 @@ fn compile_tunnel_specs(
             if !next_cli.enabled {
                 continue;
             }
-            let Some(host) =
-                resolve_dial_host(next_cli, &next.connect_ip, &tunnel.ip_preference, state)
-            else {
+            let Some(dial_addr) = resolve_dial_addr(
+                next_cli,
+                &next.connect_ip,
+                next.listen_port,
+                &tunnel.ip_preference,
+                state,
+            ) else {
                 continue;
             };
             let eff_proto = effective_node_proto(&tunnel.protocol, &next.protocol);
             let transport = parse_transport(eff_proto).unwrap_or(TunnelTransport::Tls);
             peers.push(PeerTarget {
                 node_id: next.id as u64,
-                addr: format_host_port(&host, next.listen_port),
+                addr: dial_addr,
                 transport,
                 auth_secret: next.auth_secret.clone(),
-                pool_carriers: 1,
+                pool_carriers: default_pool_carriers(transport),
             });
         }
         let retries = peers.len().saturating_sub(1).min(3) as u32;
@@ -2979,7 +3123,15 @@ pub async fn validate_client_network_compatibility(
             .as_ref()
             .map(|t| t.ip_preference.as_str())
             .unwrap_or("auto");
-        if resolve_dial_host(&candidate_client, &n.connect_ip, ip_pref, state).is_none() {
+        if resolve_dial_addr(
+            &candidate_client,
+            &n.connect_ip,
+            n.listen_port,
+            ip_pref,
+            state,
+        )
+        .is_none()
+        {
             return Err(format!(
                 "修改 IP 后中继节点 {} 在隧道 #{} 无法解析直连地址（请保留公网/内网 IP 或为节点配置 connect_ip）",
                 current_client.name, n.tunnel_id
@@ -4431,5 +4583,164 @@ mod tests {
             f_after_ack.runtime_status, "stopped",
             "隧道停用期间收到的 ServiceRemove ApplyResult(ok=true) 不得把转发规则写回 running"
         );
+    }
+
+    #[test]
+    fn parse_connect_endpoint_and_validate_remote_addr_edges() {
+        // 合法格式：纯 IPv4、纯 IPv6、纯域名、[IPv6]、IPv4:port、[IPv6]:port、domain:port
+        assert_eq!(
+            parse_connect_endpoint("203.0.113.10").unwrap(),
+            ("203.0.113.10".into(), None)
+        );
+        assert_eq!(
+            parse_connect_endpoint("2001:db8::8080").unwrap(),
+            ("2001:db8::8080".into(), None)
+        );
+        assert_eq!(
+            parse_connect_endpoint("[2001:db8::1]").unwrap(),
+            ("2001:db8::1".into(), None)
+        );
+        assert_eq!(
+            parse_connect_endpoint("203.0.113.10:28888").unwrap(),
+            ("203.0.113.10".into(), Some(28888))
+        );
+        assert_eq!(
+            parse_connect_endpoint("[2001:db8::1]:28888").unwrap(),
+            ("2001:db8::1".into(), Some(28888))
+        );
+        assert_eq!(
+            parse_connect_endpoint("relay-01.example.com:28888").unwrap(),
+            ("relay-01.example.com".into(), Some(28888))
+        );
+        assert_eq!(
+            parse_connect_endpoint("relay-01.example.com").unwrap(),
+            ("relay-01.example.com".into(), None)
+        );
+
+        // 非法格式必须全部拒绝
+        for bad in [
+            "",
+            ":28888",
+            "203.0.113.10:",
+            "203.0.113.10:0",
+            "203.0.113.10:+80",
+            "203.0.113.10:65536",
+            "a:b:80",
+            "[example.com]:443",
+            "[1.2.3.4]:80",
+            "bad host:80",
+            "999.999.999.999",
+            "-bad.example.com:80",
+            "bad_host.example.com:80",
+        ] {
+            assert!(
+                parse_connect_endpoint(bad).is_err(),
+                "expected Err for connect_ip={bad:?}"
+            );
+        }
+
+        // 邻近存量修复：validate_remote_addr 拒绝裸 IPv6 与带正号端口
+        assert!(validate_remote_addr("2001:db8::1").is_err());
+        assert!(validate_remote_addr("127.0.0.1:+80").is_err());
+        assert!(validate_remote_addr("[2001:db8::1]:443").is_ok());
+        assert!(validate_remote_addr("example.com:443").is_ok());
+    }
+
+    #[tokio::test]
+    async fn compile_specs_uses_external_mapped_port_and_multi_carrier_defaults() {
+        let state = test_state().await;
+        seed_client(
+            &state,
+            "c-en",
+            "entry",
+            "198.51.100.1",
+            "10000-20000",
+            "sequential",
+            false,
+        )
+        .await;
+        seed_client(
+            &state,
+            "c-ex",
+            "exit",
+            "",
+            "10000-20000",
+            "sequential",
+            false,
+        )
+        .await; // 无公网 IP，仅靠 connect_ip 异端口接入
+
+        let t = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-mapped".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "c-en".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: "should-be-cleared".into(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                    TunnelNodeInput {
+                        client_id: "c-ex".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 15000,
+                        connect_ip: "203.0.113.10:28888".into(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+        // entry 的 connect_ip 应被规范清空
+        assert_eq!(
+            t.nodes
+                .iter()
+                .find(|n| n.role == "entry")
+                .unwrap()
+                .connect_ip,
+            ""
+        );
+
+        let tun_row = state.db.get_direct_tunnel(t.id).await.unwrap().unwrap();
+        let node_rows = state.db.list_direct_tunnel_nodes(t.id).await.unwrap();
+        let clients: HashMap<String, ClientRow> = state
+            .db
+            .list_clients()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.id.clone(), c))
+            .collect();
+        let compiled = compile_tunnel_specs(&state, &tun_row, &node_rows, &[], &clients);
+
+        // 出口本机仍监听 15000
+        let ex_ln = &compiled["c-ex"].listeners[0];
+        assert_eq!(ex_ln.listen_port, 15000);
+        // 入口上游拨号外部映射地址 203.0.113.10:28888，且 TLS 默认 pool_carriers = 2
+        let peer = &compiled["c-en"].routes[0].peers[0];
+        assert_eq!(peer.addr, "203.0.113.10:28888");
+        assert_eq!(peer.pool_carriers, 2);
+
+        // QUIC 传输保持 pool_carriers = 1
+        assert_eq!(default_pool_carriers(TunnelTransport::Quic), 1);
+        assert_eq!(default_pool_carriers(TunnelTransport::Kcp), 1);
+        assert_eq!(default_pool_carriers(TunnelTransport::Tcp), 2);
     }
 }

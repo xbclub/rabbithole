@@ -104,17 +104,57 @@ struct BreakerState {
     open_until: Option<Instant>,
 }
 
+/// 单条物理载体通道（每条载体独立拨号锁、独立 500ms 冷却与无阻塞热路径读锁）。
+struct CarrierLane {
+    carrier_index: u16,
+    active: std::sync::RwLock<Option<Arc<ActiveCarrier>>>,
+    dial_lock: Mutex<()>,
+    last_dial_fail: std::sync::Mutex<Option<Instant>>,
+    warming: AtomicBool,
+}
+
+impl CarrierLane {
+    fn new(carrier_index: u16) -> Self {
+        Self {
+            carrier_index,
+            active: std::sync::RwLock::new(None),
+            dial_lock: Mutex::new(()),
+            last_dial_fail: std::sync::Mutex::new(None),
+            warming: AtomicBool::new(false),
+        }
+    }
+
+    fn is_in_cooldown(&self, now: Instant) -> bool {
+        self.last_dial_fail
+            .lock()
+            .unwrap()
+            .map(|prev| now.duration_since(prev) < Duration::from_millis(500))
+            .unwrap_or(false)
+    }
+}
+
+struct WarmingReset<'a>(&'a AtomicBool);
+impl Drop for WarmingReset<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 struct PeerSlot {
     tunnel_id: u64,
     client_id: String,
     target: PeerTarget,
-    carrier: Mutex<Option<Arc<ActiveCarrier>>>,
+    lanes: Vec<Arc<CarrierLane>>,
+    rr_carrier: AtomicUsize,
     breaker: std::sync::Mutex<BreakerState>,
+    /// 全通道无健康载体时的槽位级 500ms 单航班失败冷却（防止节点宕机时在 500ms 窗内跨 k 条通道重复拨号）。
+    slot_last_dial_fail: std::sync::Mutex<Option<Instant>>,
     ewma_rtt_us: Arc<AtomicU64>,
     last_pong_ms: Arc<AtomicU64>,
-    /// 单航班拨号失败短暂冷却（防高并发排队等待者对死节点串行重拨雪崩）。
-    last_dial_fail: std::sync::Mutex<Option<Instant>>,
-    shutdown: CancellationToken,
+    /// 路由级关闭令牌：供存量活跃载体在 `retire()` 后继续按 60s `CARRIER_DRAIN_GRACE` 优雅排空。
+    route_shutdown: CancellationToken,
+    /// 槽位级退役令牌：`retire()`/`shutdown_now()` 立即取消以中止全部在途拨号，避免阻塞或泄漏。
+    slot_cancel: CancellationToken,
 }
 
 impl PeerSlot {
@@ -122,22 +162,33 @@ impl PeerSlot {
         tunnel_id: u64,
         client_id: String,
         target: PeerTarget,
-        shutdown: CancellationToken,
+        route_shutdown: CancellationToken,
     ) -> Self {
+        let k = target.pool_carriers.clamp(1, 4) as usize;
+        let lanes = (0..k)
+            .map(|i| Arc::new(CarrierLane::new(i as u16)))
+            .collect();
+        let slot_cancel = route_shutdown.child_token();
         Self {
             tunnel_id,
             client_id,
             target,
-            carrier: Mutex::new(None),
+            lanes,
+            rr_carrier: AtomicUsize::new(0),
             breaker: std::sync::Mutex::new(BreakerState {
                 fails: 0,
                 open_until: None,
             }),
+            slot_last_dial_fail: std::sync::Mutex::new(None),
             ewma_rtt_us: Arc::new(AtomicU64::new(0)),
             last_pong_ms: Arc::new(AtomicU64::new(0)),
-            last_dial_fail: std::sync::Mutex::new(None),
-            shutdown,
+            route_shutdown,
+            slot_cancel,
         }
+    }
+
+    fn lane_count(&self) -> usize {
+        self.lanes.len()
     }
 
     fn is_circuit_open(&self, now: Instant) -> bool {
@@ -164,79 +215,198 @@ impl PeerSlot {
         self.ewma_rtt_us.load(Ordering::Relaxed)
     }
 
-    /// 获取或懒加载建立健康载体。
-    /// 拿锁后复查熔断、最近 500ms 单航班失败与关闭令牌，防止并发排队在死节点上串行重拨雪崩。
-    async fn get_or_connect_carrier(&self, respect_breaker: bool) -> Result<Arc<ActiveCarrier>> {
-        let mut guard = self.carrier.lock().await;
-        if self.shutdown.is_cancelled() {
+    /// 热路径选路（零跨 `.await` 锁）+ 懒加载/后台无阻塞多载体扩容。
+    /// 返回 `(lane_idx, carrier, was_fresh_dial)`。
+    async fn get_or_connect_carrier(
+        self: &Arc<Self>,
+        respect_breaker: bool,
+    ) -> Result<(usize, Arc<ActiveCarrier>, bool)> {
+        if self.slot_cancel.is_cancelled() {
             bail!("tunnel route shutdown");
         }
-        if let Some(c) = guard.as_ref() {
-            if !c.is_dead() {
-                return Ok(c.clone());
+        let k = self.lanes.len();
+        let mut healthy: Vec<(usize, Arc<ActiveCarrier>, usize)> = Vec::with_capacity(k);
+        for (idx, lane) in self.lanes.iter().enumerate() {
+            let snap = lane.active.read().unwrap().clone();
+            if let Some(c) = snap {
+                if !c.is_dead() {
+                    let load = c.active_streams.load(Ordering::Relaxed);
+                    healthy.push((idx, c, load));
+                }
             }
-            c.shutdown_immediately();
-            *guard = None;
+        }
+        if !healthy.is_empty() {
+            let rr = self.rr_carrier.fetch_add(1, Ordering::Relaxed) % k;
+            let (best_idx, best_carrier, _) = healthy
+                .iter()
+                .min_by_key(|(idx, _, load)| (*load, (*idx + k - rr) % k))
+                .cloned()
+                .unwrap();
+            if healthy.len() < k {
+                self.maybe_spawn_warmup();
+            }
+            return Ok((best_idx, best_carrier, false));
+        }
+
+        // 冷启动或全通道失效：先检查槽位级 500ms 单航班冷却，避免死节点在 500ms 窗内跨 k 条通道重复重拨
+        let now = Instant::now();
+        if let Some(prev) = *self.slot_last_dial_fail.lock().unwrap() {
+            if now.duration_since(prev) < Duration::from_millis(500) {
+                bail!(
+                    "peer {} dial recently failed (slot singleflight cooldown)",
+                    self.target.node_id
+                );
+            }
+        }
+        let rr = self.rr_carrier.fetch_add(1, Ordering::Relaxed) % k;
+        let chosen = (0..k)
+            .map(|off| (rr + off) % k)
+            .find(|&idx| !self.lanes[idx].is_in_cooldown(now))
+            .unwrap_or(rr);
+        let (carrier, fresh) = match self.dial_lane(&self.lanes[chosen], respect_breaker).await {
+            Ok(v) => v,
+            Err(e) => {
+                *self.slot_last_dial_fail.lock().unwrap() = Some(Instant::now());
+                return Err(e);
+            }
+        };
+        if k > 1 {
+            self.maybe_spawn_warmup();
+        }
+        Ok((chosen, carrier, fresh))
+    }
+
+    /// 为剩余空闲且未冷却的载体通道触发一次非阻塞后台预热拨号（失败不触发 `record_failure`）。
+    fn maybe_spawn_warmup(self: &Arc<Self>) {
+        if self.lanes.len() <= 1 || self.slot_cancel.is_cancelled() {
+            return;
+        }
+        let now = Instant::now();
+        for lane in &self.lanes {
+            let needs_dial = {
+                let g = lane.active.read().unwrap();
+                g.as_ref().map(|c| c.is_dead()).unwrap_or(true)
+            };
+            if !needs_dial || lane.is_in_cooldown(now) {
+                continue;
+            }
+            if lane
+                .warming
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            let slot = self.clone();
+            let lane_c = lane.clone();
+            tokio::spawn(async move {
+                let _reset = WarmingReset(&lane_c.warming);
+                if let Err(e) = slot.dial_lane(&lane_c, false).await {
+                    debug!(
+                        tunnel_id = slot.tunnel_id,
+                        node_id = slot.target.node_id,
+                        carrier_index = lane_c.carrier_index,
+                        error = %e,
+                        "background multi-carrier warmup skipped"
+                    );
+                }
+            });
+        }
+    }
+
+    async fn dial_lane(
+        &self,
+        lane: &Arc<CarrierLane>,
+        respect_breaker: bool,
+    ) -> Result<(Arc<ActiveCarrier>, bool)> {
+        let _dial_guard = lane.dial_lock.lock().await;
+        if self.slot_cancel.is_cancelled() {
+            bail!("tunnel route shutdown");
+        }
+        {
+            let mut w = lane.active.write().unwrap();
+            if let Some(c) = w.as_ref() {
+                if !c.is_dead() {
+                    return Ok((c.clone(), false));
+                }
+                c.shutdown_immediately();
+                *w = None;
+            }
         }
         let now = Instant::now();
         if respect_breaker && self.is_circuit_open(now) {
             bail!("peer {} circuit open", self.target.node_id);
         }
-        // 500ms 单航班失败冷却无条件生效（含单节点/全熔断回落与 attempt==1 并发重拨），
-        // 成功建连会清空 last_dial_fail，故刚断开的首次重拨与每 500ms 一次的自愈探针均可立即执行。
-        if let Some(prev) = *self.last_dial_fail.lock().unwrap() {
-            if now.duration_since(prev) < Duration::from_millis(500) {
-                bail!(
-                    "peer {} dial recently failed (singleflight cooldown)",
-                    self.target.node_id
-                );
-            }
+        if lane.is_in_cooldown(now) {
+            bail!(
+                "peer {} lane {} dial recently failed (singleflight cooldown)",
+                self.target.node_id,
+                lane.carrier_index
+            );
         }
-        match self.dial_new_carrier().await {
+        match self.dial_new_carrier(lane.carrier_index).await {
             Ok(created) => {
-                *self.last_dial_fail.lock().unwrap() = None;
-                *guard = Some(created.clone());
-                Ok(created)
+                *lane.last_dial_fail.lock().unwrap() = None;
+                *self.slot_last_dial_fail.lock().unwrap() = None;
+                let mut w = lane.active.write().unwrap();
+                if self.slot_cancel.is_cancelled() {
+                    drop(w);
+                    created.shutdown_immediately();
+                    bail!("peer slot retired during dial");
+                }
+                *w = Some(created.clone());
+                Ok((created, true))
             }
             Err(e) => {
-                *self.last_dial_fail.lock().unwrap() = Some(Instant::now());
+                *lane.last_dial_fail.lock().unwrap() = Some(Instant::now());
                 Err(e)
             }
         }
     }
 
-    async fn invalidate_carrier(&self, failed: &Arc<ActiveCarrier>) {
-        let mut guard = self.carrier.lock().await;
-        if let Some(curr) = guard.as_ref() {
-            if Arc::ptr_eq(curr, failed) {
-                curr.shutdown_immediately();
-                *guard = None;
+    fn invalidate_lane_carrier(&self, lane_idx: usize, failed: &Arc<ActiveCarrier>) {
+        if let Some(lane) = self.lanes.get(lane_idx) {
+            let mut w = lane.active.write().unwrap();
+            if let Some(curr) = w.as_ref() {
+                if Arc::ptr_eq(curr, failed) {
+                    curr.shutdown_immediately();
+                    *w = None;
+                }
             }
         }
     }
 
+    /// 优雅退役：立即取消 `slot_cancel` 中止在途拨号（不等待 `dial_lock`，绝不阻塞 FIFO 配置 worker），
+    /// 同时将全部存量活跃载体交由 `route_shutdown` 执行 60s `CARRIER_DRAIN_GRACE` 优雅排空。
     async fn retire(&self) {
-        let old = self.carrier.lock().await.take();
-        if let Some(c) = old {
-            c.retire_gracefully(self.shutdown.clone());
+        self.slot_cancel.cancel();
+        for lane in &self.lanes {
+            let old = lane.active.write().unwrap().take();
+            if let Some(c) = old {
+                c.retire_gracefully(self.route_shutdown.clone());
+            }
         }
     }
 
     async fn shutdown_now(&self) {
-        let old = self.carrier.lock().await.take();
-        if let Some(c) = old {
-            c.shutdown_immediately();
+        self.slot_cancel.cancel();
+        for lane in &self.lanes {
+            let old = lane.active.write().unwrap().take();
+            if let Some(c) = old {
+                c.shutdown_immediately();
+            }
         }
     }
 
-    async fn dial_new_carrier(&self) -> Result<Arc<ActiveCarrier>> {
+    async fn dial_new_carrier(&self, carrier_index: u16) -> Result<Arc<ActiveCarrier>> {
         tokio::select! {
-            _ = self.shutdown.cancelled() => bail!("tunnel route shutdown during dial"),
-            res = self.dial_new_carrier_inner() => res,
+            biased;
+            _ = self.slot_cancel.cancelled() => bail!("tunnel route shutdown during dial"),
+            res = self.dial_new_carrier_inner(carrier_index) => res,
         }
     }
 
-    async fn dial_new_carrier_inner(&self) -> Result<Arc<ActiveCarrier>> {
+    async fn dial_new_carrier_inner(&self, carrier_index: u16) -> Result<Arc<ActiveCarrier>> {
         let addr = resolve_peer_addr(&self.target.addr).await?;
         let proto = to_transport_protocol(self.target.transport);
         let encrypted = self.target.transport.is_encrypted();
@@ -266,7 +436,7 @@ impl PeerSlot {
             &mux,
             self.tunnel_id,
             &self.client_id,
-            0,
+            carrier_index,
             self.target.transport,
             &self.target.auth_secret,
             cert_sink.as_ref(),
@@ -274,7 +444,9 @@ impl PeerSlot {
         .await?;
 
         let dead = Arc::new(AtomicBool::new(false));
-        let keepalive_cancel = self.shutdown.child_token();
+        // 注意：保活令牌必须派生自 route_shutdown（而非 slot_cancel），
+        // 这样 retire() 取消 slot_cancel 中止在途拨号时，存量活跃载体仍能完整走完 60s 优雅排空。
+        let keepalive_cancel = self.route_shutdown.child_token();
         let carrier = Arc::new(ActiveCarrier {
             mux: mux.clone(),
             keepalive_cancel: keepalive_cancel.clone(),
@@ -308,13 +480,47 @@ async fn resolve_peer_addr(raw: &str) -> Result<SocketAddr> {
         .ok_or_else(|| anyhow!("failed to resolve peer addr {raw}"))
 }
 
+fn is_valid_sni_dns_name(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    !last_label.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn extract_sni_host(raw: &str) -> String {
-    let host = if let Some(rest) = raw.strip_prefix('[') {
-        rest.split_once("]:").map(|(h, _)| h).unwrap_or(raw)
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let inner = rest
+            .split_once("]:")
+            .map(|(h, _)| h)
+            .or_else(|| rest.strip_suffix(']'))
+            .unwrap_or("");
+        // 方括号形式仅用于 IPv6 字面量，TLS SNI 统一回退 "localhost"（非 IPv6 亦拒绝透传）
+        let _ = inner.parse::<std::net::Ipv6Addr>();
+        return "localhost".to_string();
+    }
+    let host = if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        trimmed
     } else {
-        raw.rsplit_once(':').map(|(h, _)| h).unwrap_or(raw)
+        trimmed.rsplit_once(':').map(|(h, _)| h).unwrap_or(trimmed)
     };
-    if host.parse::<std::net::IpAddr>().is_ok() || host.is_empty() {
+    if host.parse::<std::net::IpAddr>().is_ok() || !is_valid_sni_dns_name(host) {
         "localhost".to_string()
     } else {
         host.to_string()
@@ -375,18 +581,20 @@ impl RouteHandle {
         self.inner.read().await.spec.use_compression
     }
 
-    /// 热更新路由：未变更 peer 复用现有活跃载体；密钥变更或被移除 peer 优雅排空后关停。
+    /// 热更新路由：未变更 peer（含 `pool_carriers`）复用现有活跃载体；密钥/载体数变更或被移除 peer 优雅排空后关停。
     pub async fn update(&self, new_spec: TunnelRouteSpec) {
         let new_bucket = parse_bucket(new_spec.bandwidth_limit.as_deref(), new_spec.tunnel_id);
         let retired: Vec<Arc<PeerSlot>> = {
             let mut g = self.inner.write().await;
-            let mut old_map: HashMap<(u64, String, u8, String), Arc<PeerSlot>> = HashMap::new();
+            let mut old_map: HashMap<(u64, String, u8, String, u16), Arc<PeerSlot>> =
+                HashMap::new();
             for s in g.slots.drain(..) {
                 let key = (
                     s.target.node_id,
                     s.target.addr.clone(),
                     s.target.transport as u8,
                     s.target.auth_secret.clone(),
+                    s.target.pool_carriers.clamp(1, 4),
                 );
                 old_map.insert(key, s);
             }
@@ -397,6 +605,7 @@ impl RouteHandle {
                     p.addr.clone(),
                     p.transport as u8,
                     p.auth_secret.clone(),
+                    p.pool_carriers.clamp(1, 4),
                 );
                 if let Some(reused) = old_map.remove(&key) {
                     next_slots.push(reused);
@@ -500,12 +709,15 @@ impl RouteHandle {
         slot: &Arc<PeerSlot>,
         open_payload: &[u8],
     ) -> Result<(BoxedIo, StreamLease)> {
-        // 首选现有载体；若遇到复用载体刚断开则允许在同槽位重拨一次
-        for attempt in 0..2 {
-            // 若尝试的是未熔断的候选，允许 respect_breaker 阻断并发雪崩；
-            // 全熔断兜底重试时仅在首轮走直拨。
+        // 最多允许淘汰 k 条陈旧缓存载体 + 1 次全新拨号自愈；若全新拨号本身失败则立即终止不重拨。
+        let max_attempts = slot.lane_count() + 1;
+        let mut dialed_fresh = false;
+        for attempt in 0..max_attempts {
             let respect = attempt == 0 && !slot.is_circuit_open(Instant::now());
-            let carrier = slot.get_or_connect_carrier(respect).await?;
+            let (lane_idx, carrier, fresh) = slot.get_or_connect_carrier(respect).await?;
+            if fresh {
+                dialed_fresh = true;
+            }
             let lease = carrier.take_lease();
             match carrier.mux.open_stream().await {
                 Ok(mut stream) => {
@@ -513,30 +725,30 @@ impl RouteHandle {
                         frame::write_frame(&mut stream, FrameType::PEER_OPEN_STREAM, open_payload)
                             .await
                     {
-                        slot.invalidate_carrier(&carrier).await;
+                        slot.invalidate_lane_carrier(lane_idx, &carrier);
                         drop(lease);
-                        if attempt == 0 {
-                            continue;
+                        if fresh || dialed_fresh || attempt + 1 == max_attempts {
+                            return Err(e.into());
                         }
-                        return Err(e.into());
+                        continue;
                     }
                     if let Err(e) = stream.flush().await {
-                        slot.invalidate_carrier(&carrier).await;
+                        slot.invalidate_lane_carrier(lane_idx, &carrier);
                         drop(lease);
-                        if attempt == 0 {
-                            continue;
+                        if fresh || dialed_fresh || attempt + 1 == max_attempts {
+                            return Err(e.into());
                         }
-                        return Err(e.into());
+                        continue;
                     }
                     return Ok((stream, lease));
                 }
                 Err(e) => {
-                    slot.invalidate_carrier(&carrier).await;
+                    slot.invalidate_lane_carrier(lane_idx, &carrier);
                     drop(lease);
-                    if attempt == 0 {
-                        continue;
+                    if fresh || dialed_fresh || attempt + 1 == max_attempts {
+                        return Err(e.into());
                     }
-                    return Err(e.into());
+                    continue;
                 }
             }
         }
@@ -797,5 +1009,312 @@ mod tests {
             .unwrap();
         assert_eq!(&resp, b"pong");
         route.shutdown_all_now().await;
+    }
+
+    #[test]
+    fn extract_sni_host_sanitizes_ips_and_invalid_names() {
+        assert_eq!(
+            extract_sni_host("relay.example.com:28888"),
+            "relay.example.com"
+        );
+        assert_eq!(extract_sni_host("203.0.113.10:28888"), "localhost");
+        assert_eq!(extract_sni_host("[2001:db8::1]:28888"), "localhost");
+        assert_eq!(extract_sni_host("2001:db8::1"), "localhost");
+        assert_eq!(extract_sni_host("bad_host:443"), "localhost");
+        assert_eq!(extract_sni_host("[bad]:443"), "localhost");
+        assert_eq!(extract_sni_host("999.999.999.999:443"), "localhost");
+        assert_eq!(extract_sni_host(""), "localhost");
+    }
+
+    /// 辅助：启动一个可记录 carrier 数量与每 carrier 业务流计数的简易直连 TCP peer 服务端。
+    async fn spawn_mock_peer_server(
+        tunnel_id: u64,
+        sec: String,
+    ) -> (
+        SocketAddr,
+        Arc<AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<Arc<rh_transport::Multiplexer>>>>,
+        Arc<std::sync::Mutex<HashMap<u16, usize>>>,
+        CancellationToken,
+    ) {
+        let srv_cfg = rh_transport::ServerTransportConfig {
+            protocol: rh_transport::Protocol::Tcp,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            multiplex: true,
+            tls: rh_transport::TlsServerOptions::default(),
+            alpn: vec![rh_transport::DEFAULT_ALPN.to_string()],
+        };
+        let mut ln = rh_transport::listen(&srv_cfg, Arc::new(AtomicUsize::new(128)))
+            .await
+            .unwrap();
+        let addr = ln.local_addr;
+        let accepted_carriers = Arc::new(AtomicUsize::new(0));
+        let muxes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let per_carrier_streams = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let cancel = CancellationToken::new();
+
+        let ac = accepted_carriers.clone();
+        let mx = muxes.clone();
+        let pcs = per_carrier_streams.clone();
+        let cc = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cc.cancelled() => break,
+                    res = ln.accept() => {
+                        let Ok(inc) = res else { break };
+                        let sec_c = sec.clone();
+                        let ac_c = ac.clone();
+                        let mx_c = mx.clone();
+                        let pcs_c = pcs.clone();
+                        let cc_c = cc.child_token();
+                        tokio::spawn(async move {
+                            let Ok(mut ctrl) = inc.mux.accept().await else { return };
+                            let Ok(hello) = crate::tunnel::auth::server_handshake(
+                                &mut ctrl,
+                                tunnel_id,
+                                TunnelTransport::Tcp,
+                                &sec_c,
+                                "",
+                                None,
+                            ).await else { return };
+                            let cidx = hello.carrier_index;
+                            ac_c.fetch_add(1, Ordering::AcqRel);
+                            mx_c.lock().unwrap().push(inc.mux.clone());
+                            tokio::spawn(crate::tunnel::auth::run_server_keepalive(ctrl, cc_c.clone()));
+                            loop {
+                                tokio::select! {
+                                    _ = cc_c.cancelled() => break,
+                                    s = inc.mux.accept() => {
+                                        let Ok(mut st) = s else { break };
+                                        *pcs_c.lock().unwrap().entry(cidx).or_insert(0) += 1;
+                                        tokio::spawn(async move {
+                                            let mut buf = bytes::BytesMut::with_capacity(256);
+                                            if frame::read_frame(&mut st, &mut buf).await.is_ok() {
+                                                let _ = st.write_all(&(cidx as u8).to_be_bytes()).await;
+                                                let _ = st.flush().await;
+                                                let _ = st.shutdown().await;
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        (addr, accepted_carriers, muxes, per_carrier_streams, cancel)
+    }
+
+    #[tokio::test]
+    async fn multi_carrier_distributes_evicts_all_stale_and_survives_single_failure() {
+        let sec = "d".repeat(64);
+        let (addr, accepted, muxes, per_carrier, srv_cancel) =
+            spawn_mock_peer_server(88, sec.clone()).await;
+
+        let route = RouteHandle::new(
+            "entry-multi".into(),
+            TunnelRouteSpec {
+                id: 88,
+                tunnel_id: 88,
+                enabled: true,
+                strategy: RouteStrategy::Fifo,
+                fail_timeout_s: 60,
+                max_fails: 1,
+                retries: 0,
+                use_compression: false,
+                bandwidth_limit: None,
+                peers: vec![PeerTarget {
+                    node_id: 1,
+                    addr: addr.to_string(),
+                    transport: TunnelTransport::Tcp,
+                    auth_secret: sec,
+                    pool_carriers: 2,
+                }],
+            },
+            CancellationToken::new(),
+        );
+
+        let open = PeerOpenStream {
+            tunnel_id: 88,
+            forward_id: 1,
+            proto: StreamProto::Tcp,
+            target_addr: "127.0.0.1:80".into(),
+            src_addr: "127.0.0.1:1234".into(),
+            flags: 0,
+            proxy_proto_out: rh_protocol::message::ProxyProto::None,
+            hop_ttl: DEFAULT_HOP_TTL,
+        };
+
+        // 1. 首流触发冷启动 + 后台扩容，等双载体均就绪
+        let (mut s0, l0) = route.open_stream_with_retry(&open).await.unwrap();
+        let mut b = [0u8; 1];
+        tokio::io::AsyncReadExt::read_exact(&mut s0, &mut b)
+            .await
+            .unwrap();
+        drop(s0);
+        drop(l0);
+
+        for _ in 0..40 {
+            if accepted.load(Ordering::Acquire) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            accepted.load(Ordering::Acquire) >= 2,
+            "pool_carriers=2 应后台建立 2 条物理载体"
+        );
+
+        // 2. 连续开 6 条流，验证负载分布到两条不同 carrier_index
+        let mut seen = HashSet::new();
+        for _ in 0..6 {
+            let (mut s, l) = route.open_stream_with_retry(&open).await.unwrap();
+            let mut tag = [0u8; 1];
+            tokio::io::AsyncReadExt::read_exact(&mut s, &mut tag)
+                .await
+                .unwrap();
+            seen.insert(tag[0]);
+            drop(s);
+            drop(l);
+        }
+        assert_eq!(
+            seen.len(),
+            2,
+            "业务流应分散到 0 和 1 两条物理载体: {per_carrier:?}"
+        );
+
+        // 3. 单载体失效：令 0 号载体底层 mux 失效但尚未置 dead，验证开流自动淘汰并无缝切至另一条健康载体，绝不触发槽位熔断
+        {
+            let slot = route.inner.read().await.slots[0].clone();
+            let c0 = slot.lanes[0].active.read().unwrap().clone();
+            if let Some(c0) = c0 {
+                c0.mux.shutdown_all();
+            }
+        }
+        let (mut s_ok, l_ok) = route.open_stream_with_retry(&open).await.unwrap();
+        let mut tag = [0u8; 1];
+        tokio::io::AsyncReadExt::read_exact(&mut s_ok, &mut tag)
+            .await
+            .unwrap();
+        drop(s_ok);
+        drop(l_ok);
+        assert!(
+            !route.inner.read().await.slots[0].is_circuit_open(Instant::now()),
+            "单载体失效但仍有健康载体时不得触发整槽熔断"
+        );
+
+        // 等待后台补回 2 条健康载体
+        for _ in 0..40 {
+            let slot = route.inner.read().await.slots[0].clone();
+            let healthy_cnt = slot
+                .lanes
+                .iter()
+                .filter(|l| {
+                    l.active
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .map(|c| !c.is_dead())
+                        .unwrap_or(false)
+                })
+                .count();
+            if healthy_cnt == 2 && accepted.load(Ordering::Acquire) >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // 4. 全陈旧载体双淘汰 + 首次新拨自愈：同时令两条缓存载体的 mux 失效（dead 尚未翻转），
+        //    验证 try_open_on_slot 按 k+1 预算完成双淘汰后立即新拨自愈，不误熔断。
+        let before_total = accepted.load(Ordering::Acquire);
+        {
+            let slot = route.inner.read().await.slots[0].clone();
+            for lane in &slot.lanes {
+                if let Some(c) = lane.active.read().unwrap().clone() {
+                    c.mux.shutdown_all();
+                }
+            }
+        }
+        let (mut s_heal, l_heal) = route
+            .open_stream_with_retry(&open)
+            .await
+            .expect("全陈旧双载体应完成双淘汰+全新重拨自愈，不误熔断");
+        tokio::io::AsyncReadExt::read_exact(&mut s_heal, &mut tag)
+            .await
+            .unwrap();
+        drop(s_heal);
+        drop(l_heal);
+        assert!(
+            accepted.load(Ordering::Acquire) > before_total,
+            "淘汰全陈旧载体后必须触发全新物理拨号"
+        );
+        assert!(
+            !route.inner.read().await.slots[0].is_circuit_open(Instant::now()),
+            "双淘汰+新拨自愈成功后槽位熔断器应保持关闭"
+        );
+        let _ = &muxes;
+
+        route.shutdown_all_now().await;
+        srv_cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn retire_cancels_inflight_dial_without_blocking_or_leaking() {
+        // 起一个只 accept 不回包（卡在 PEER_AUTH 握手）的哑 TCP 监听，模拟慢/黑洞对端
+        let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bh_addr = blackhole.local_addr().unwrap();
+        let accepted_notify = Arc::new(Notify::new());
+        let accepted_notify_c = accepted_notify.clone();
+        let _hold = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            while let Ok((s, _)) = blackhole.accept().await {
+                accepted_notify_c.notify_waiters();
+                conns.push(s);
+            }
+        });
+
+        let shutdown = CancellationToken::new();
+        let slot = Arc::new(PeerSlot::new(
+            99,
+            "entry-retire".into(),
+            PeerTarget {
+                node_id: 9,
+                addr: bh_addr.to_string(),
+                transport: TunnelTransport::Tcp,
+                auth_secret: "f".repeat(64),
+                pool_carriers: 2,
+            },
+            shutdown.clone(),
+        ));
+
+        let slot_dial = slot.clone();
+        let dial_task = tokio::spawn(async move { slot_dial.get_or_connect_carrier(false).await });
+
+        // 等待拨号已连上黑洞并停在握手阶段
+        tokio::time::timeout(Duration::from_secs(2), accepted_notify.notified())
+            .await
+            .unwrap();
+
+        // retire() 必须立即返回（不等待 5s 超时或 dial_lock）并中止在途拨号
+        let t0 = Instant::now();
+        slot.retire().await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "retire() 不得阻塞等待在途拨号"
+        );
+        let dial_res = tokio::time::timeout(Duration::from_secs(2), dial_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(dial_res.is_err(), "退役后在途拨号必须返回取消错误");
+        for lane in &slot.lanes {
+            assert!(
+                lane.active.read().unwrap().is_none(),
+                "退役槽位不得残留已入槽载体"
+            );
+        }
+        shutdown.cancel();
     }
 }

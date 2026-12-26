@@ -10,6 +10,7 @@
 #   T6: 规则级带宽限速 (TokenBucket)
 #   T7: 主备双出口故障转移 (杀掉主出口自动切备出口)
 #   T8: 多跳链路 A(entry) -> B(middle) -> C(exit) 端到端转发
+#   T9: 出口异端口外部映射 (connect_ip=IP:ext_port) + 多载体池实证与诊断精确校验
 set -u
 BIN_DIR="${1:-target/release}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -557,6 +558,147 @@ if tcp_echo_check "$F3_PORT" "three-hop-entry-mid-exit2"; then
   ok "T8: 多跳链路 entry -> mid -> exit2 端到端转发通过 (port:${F3_PORT})"
 else
   bad "T8: 多跳链路转发失败"
+fi
+
+# ---------- T9: 出口异端口外部映射（connect_ip=IP:ext_port）+ 多载体池实证（防假绿） ----------
+EXT_MAP_PORT=39288
+EXIT_LOCAL_PORT=31029
+MAP_STATS_FILE="${WORK}/t9-map-stats.json"
+for p in "$EXT_MAP_PORT" "$EXIT_LOCAL_PORT"; do
+  if ! python3 -c "import socket,sys; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('127.0.0.1',int(sys.argv[1]))); s.close()" "$p" 2>/dev/null; then
+    bad "T9: 端口 ${p} 已被占用，无法启动外部端口映射代理"
+    exit 1
+  fi
+done
+
+python3 - "$EXT_MAP_PORT" "$EXIT_LOCAL_PORT" "$MAP_STATS_FILE" <<'PYEOF' &
+import json, os, socket, sys, threading
+ext_port, dst_port, stats_path = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+lock = threading.Lock()
+state = {"accepted_conns": 0, "bytes_relayed": 0}
+def flush_stats():
+    tmp = stats_path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, stats_path)
+flush_stats()
+
+def pump(src, dst):
+    try:
+        while True:
+            data = src.recv(32768)
+            if not data:
+                break
+            dst.sendall(data)
+            with lock:
+                state["bytes_relayed"] += len(data)
+                flush_stats()
+    except Exception:
+        pass
+    finally:
+        try: dst.shutdown(socket.SHUT_WR)
+        except Exception: pass
+
+def handle(c):
+    try:
+        u = socket.create_connection(("127.0.0.1", dst_port), timeout=5)
+    except Exception:
+        c.close()
+        return
+    with lock:
+        state["accepted_conns"] += 1
+        flush_stats()
+    t1 = threading.Thread(target=pump, args=(c, u), daemon=True)
+    t2 = threading.Thread(target=pump, args=(u, c), daemon=True)
+    t1.start(); t2.start()
+    t1.join(); t2.join()
+    c.close(); u.close()
+
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", ext_port))
+srv.listen(64)
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+PYEOF
+PIDS+=($!)
+sleep 0.3
+
+T9_RESP=$(api_call POST /api/direct-tunnels "{
+  \"name\": \"dt-ext-mapped\",
+  \"enabled\": true,
+  \"protocol\": \"tls\",
+  \"allow_private_targets\": true,
+  \"nodes\": [
+    {\"client_id\": \"${CID_ENTRY}\", \"role\": \"entry\", \"hop_index\": 0, \"strategy\": \"fifo\"},
+    {\"client_id\": \"${CID_EXIT2}\", \"role\": \"exit\",  \"hop_index\": 1, \"listen_port\": ${EXIT_LOCAL_PORT}, \"connect_ip\": \"127.0.0.1:${EXT_MAP_PORT}\"}
+  ]
+}")
+T9_ID=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["code"]==0, d; print(d["data"]["id"])' "$T9_RESP")
+F9_RESP=$(api_call POST /api/direct-forwards "{
+  \"tunnel_id\": ${T9_ID},
+  \"name\": \"fwd-ext-mapped\",
+  \"enabled\": true,
+  \"protocol\": \"tcp\",
+  \"listen_port\": 0,
+  \"remote_addrs\": [\"127.0.0.1:${ECHO_TCP_PORT}\"]
+}")
+F9_PORT=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["code"]==0, d; print(d["data"]["listen_port"])' "$F9_RESP")
+sleep 0.8
+
+# 先并发跑通 8 路 TCP echo（先校验代理计数 >= 2 与 bytes_relayed > 0，再执行 diagnose 防止探针连接污染计数）
+if python3 - "$F9_PORT" "$MAP_STATS_FILE" <<'PYEOF'
+import concurrent.futures, json, socket, sys, time
+port, stats_path = int(sys.argv[1]), sys.argv[2]
+def one(i):
+    msg = f"mapped-carrier-check-{i:02d}".encode()
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s.settimeout(5)
+    s.sendall(msg)
+    got = b""
+    while len(got) < len(msg):
+        chunk = s.recv(1024)
+        if not chunk:
+            break
+        got += chunk
+    s.close()
+    assert got == msg, f"stream {i} mismatch: {got!r} != {msg!r}"
+
+# 触发首条载体与后台多载体预热后再并发 8 路校验
+one(0)
+time.sleep(0.4)
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    futs = [ex.submit(one, i) for i in range(1, 9)]
+    for f in futs:
+        f.result()
+
+# 等待计数落盘
+time.sleep(0.2)
+with open(stats_path) as f:
+    st = json.load(f)
+assert st["bytes_relayed"] > 0, f"bytes_relayed must be > 0, got {st}"
+assert st["accepted_conns"] >= 2, f"pool_carriers=2 must open >= 2 carriers via ext_port, got {st}"
+PYEOF
+then
+  T9_DIAG=$(api_call POST "/api/direct-tunnels/${T9_ID}/diagnose" '{}')
+  if python3 - "$T9_DIAG" "127.0.0.1:${EXT_MAP_PORT}" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+want_addr = sys.argv[2]
+assert d["code"] == 0, d
+hops = []
+for n in d["data"].get("nodes", []):
+    hops.extend(n.get("results", []))
+assert any(h.get("addr") == want_addr and h.get("ok") is True for h in hops), f"expected ok hop {want_addr}, got {d}"
+PYEOF
+  then
+    ok "T9: 异端口映射(127.0.0.1:${EXT_MAP_PORT} -> :${EXIT_LOCAL_PORT}) + 双载体并发转发与诊断精确校验通过"
+  else
+    bad "T9: 异端口映射诊断 addr 未精确命中 127.0.0.1:${EXT_MAP_PORT}: ${T9_DIAG}"
+  fi
+else
+  bad "T9: 异端口映射代理流量或多载体建连校验失败 (stats: $(cat "$MAP_STATS_FILE" 2>/dev/null || echo missing))"
 fi
 
 echo "========================================"

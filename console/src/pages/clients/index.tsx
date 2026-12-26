@@ -53,6 +53,13 @@ import {
 import { Input } from '@/components/ui/input';
 import { MenubarItem } from '@/components/ui/menubar';
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import {
   Sheet,
   SheetContent,
   SheetDescription,
@@ -1093,21 +1100,22 @@ export default function ClientsPage() {
                       render={({ field }) => (
                         <FormItem>
                           <FormLabel>自动分配模式</FormLabel>
-                          <FormControl>
-                            <select
-                              aria-label="自动分配模式"
-                              value={field.value}
-                              onChange={(e) =>
-                                field.onChange(
-                                  e.target.value === 'random' ? 'random' : 'sequential',
-                                )
-                              }
-                              className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
-                            >
-                              <option value="sequential">顺序分配 (sequential)</option>
-                              <option value="random">随机分配 (random)</option>
-                            </select>
-                          </FormControl>
+                          <Select
+                            value={field.value}
+                            onValueChange={(next) =>
+                              field.onChange(next === 'random' ? 'random' : 'sequential')
+                            }
+                          >
+                            <FormControl>
+                              <SelectTrigger className="w-full" aria-label="自动分配模式">
+                                <SelectValue />
+                              </SelectTrigger>
+                            </FormControl>
+                            <SelectContent>
+                              <SelectItem value="sequential">顺序分配（推荐）</SelectItem>
+                              <SelectItem value="random">随机分配</SelectItem>
+                            </SelectContent>
+                          </Select>
                           <FormMessage />
                         </FormItem>
                       )}

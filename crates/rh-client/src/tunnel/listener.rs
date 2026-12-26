@@ -348,24 +348,26 @@ async fn handle_business_stream(
         );
     }
 
-    // 保留同包抵达的后续字节
-    let stream = if !buf.is_empty() {
-        PrependedIo::wrap(stream, buf.to_vec())
+    // 非压缩路径不再把裸 RhMuxStream 额外包进 PrependedIo，直接将同包余留字节透传给下游；
+    // 压缩分支在 handle_exit_hop 中先 PrependedIo::wrap 再 compress_stream，确保不破坏 Snappy 帧边界。
+    let prefix = if buf.is_empty() {
+        Vec::new()
     } else {
-        stream
+        buf.to_vec()
     };
 
     match cfg.role {
         TunnelNodeRole::Middle => {
-            handle_middle_hop(stream, open, &cfg, &route_lookup, cancel).await
+            handle_middle_hop(stream, prefix, open, &cfg, &route_lookup, cancel).await
         }
-        TunnelNodeRole::Exit => handle_exit_hop(stream, open, &cfg, udp_sem, cancel).await,
+        TunnelNodeRole::Exit => handle_exit_hop(stream, prefix, open, &cfg, udp_sem, cancel).await,
     }
 }
 
 /// 中间跳透传：钳制 `hop_ttl <= 8` 并递减，向 `next_route_id` 开流，双端 `RhMuxStream` 走零拷贝 `mux_relay_mux`。
 async fn handle_middle_hop(
     upstream: BoxedIo,
+    prefix: Vec<u8>,
     open: PeerOpenStream,
     cfg: &RelayListenerSpec,
     route_lookup: &RouteLookup,
@@ -383,7 +385,19 @@ async fn handle_middle_hop(
     let mut next_open = open;
     next_open.hop_ttl = clamped_ttl - 1;
 
-    let (downstream, _lease) = route.open_stream_with_retry(&next_open).await?;
+    let (mut downstream, _lease) = route.open_stream_with_retry(&next_open).await?;
+    if !prefix.is_empty() {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            res = tokio::time::timeout(OPEN_STREAM_TIMEOUT, async {
+                downstream.write_all(&prefix).await?;
+                downstream.flush().await
+            }) => {
+                res.map_err(|_| anyhow!("middle prefix write timeout"))??;
+            }
+        }
+    }
     bridge_two_streams(upstream, downstream, cancel).await;
     Ok(())
 }
@@ -391,6 +405,7 @@ async fn handle_middle_hop(
 /// 出口跳：先做 SSRF 校验并直拨解析后的 `SocketAddr`，再执行 TCP/UDP 转发。
 async fn handle_exit_hop(
     stream: BoxedIo,
+    prefix: Vec<u8>,
     open: PeerOpenStream,
     cfg: &RelayListenerSpec,
     udp_sem: Arc<Semaphore>,
@@ -406,20 +421,26 @@ async fn handle_exit_hop(
             res.map_err(|_| anyhow!("resolve target {} timeout", open.target_addr))??
         }
     };
-    let stream = if open.flags & forward_flags::COMPRESSED != 0 {
-        rh_transport::compress_stream(stream).await
+    let (stream, prefix) = if open.flags & forward_flags::COMPRESSED != 0 {
+        let wrapped = if !prefix.is_empty() {
+            PrependedIo::wrap(stream, prefix)
+        } else {
+            stream
+        };
+        (rh_transport::compress_stream(wrapped).await, Vec::new())
     } else {
-        stream
+        (stream, prefix)
     };
 
     match open.proto {
-        StreamProto::Tcp => handle_exit_tcp(stream, &open, &addrs, cancel).await,
-        StreamProto::Udp => handle_exit_udp(stream, &addrs, udp_sem, cancel).await,
+        StreamProto::Tcp => handle_exit_tcp(stream, prefix, &open, &addrs, cancel).await,
+        StreamProto::Udp => handle_exit_udp(stream, prefix, &addrs, udp_sem, cancel).await,
     }
 }
 
 async fn handle_exit_tcp(
     stream: BoxedIo,
+    prefix: Vec<u8>,
     open: &PeerOpenStream,
     addrs: &[SocketAddr],
     cancel: CancellationToken,
@@ -449,7 +470,23 @@ async fn handle_exit_tcp(
                 ProxyProto::V2 => proxyproto::encode_v2(&info),
                 ProxyProto::None => unreachable!(),
             };
-            tcp.write_all(&hdr).await?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(()),
+                res = tokio::time::timeout(EXIT_DIAL_TIMEOUT, tcp.write_all(&hdr)) => {
+                    res.map_err(|_| anyhow!("exit proxy proto write timeout"))??;
+                }
+            }
+        }
+    }
+
+    if !prefix.is_empty() {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            res = tokio::time::timeout(EXIT_DIAL_TIMEOUT, tcp.write_all(&prefix)) => {
+                res.map_err(|_| anyhow!("exit tcp prefix write timeout"))??;
+            }
         }
     }
 
@@ -459,6 +496,7 @@ async fn handle_exit_tcp(
 
 async fn handle_exit_udp(
     stream: BoxedIo,
+    prefix: Vec<u8>,
     addrs: &[SocketAddr],
     udp_sem: Arc<Semaphore>,
     cancel: CancellationToken,
@@ -476,11 +514,11 @@ async fn handle_exit_udp(
     sock.connect(target).await?;
 
     match rh_transport::split_boxed_io(stream) {
-        Ok((sr, sw)) => run_exit_udp_loop(sr, sw, sock, target, cancel).await,
+        Ok((sr, sw)) => run_exit_udp_loop(sr, sw, prefix, sock, target, cancel).await,
         Err(orig) => {
             // 极少数无法无锁拆半的流（如压缩流），退回 tokio::io::split
             let (sr, sw) = tokio::io::split(orig);
-            run_exit_udp_loop(sr, sw, sock, target, cancel).await
+            run_exit_udp_loop(sr, sw, prefix, sock, target, cancel).await
         }
     }
     Ok(())
@@ -490,6 +528,7 @@ async fn handle_exit_udp(
 async fn run_exit_udp_loop<R, W>(
     mut sr: R,
     mut sw: W,
+    prefix: Vec<u8>,
     sock: UdpSocket,
     target: SocketAddr,
     cancel: CancellationToken,
@@ -497,7 +536,10 @@ async fn run_exit_udp_loop<R, W>(
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut fbuf = BytesMut::with_capacity(4096);
+    let mut fbuf = BytesMut::with_capacity(4096.max(prefix.len()));
+    if !prefix.is_empty() {
+        fbuf.extend_from_slice(&prefix);
+    }
     let mut rbuf = vec![0u8; 65536];
     let src_label = target.to_string();
     let idle = tokio::time::sleep(EXIT_UDP_IDLE_TIMEOUT);
@@ -954,5 +996,286 @@ mod tests {
         );
         permits.pop();
         assert!(tracker.try_enter(v6_mapped).is_some());
+    }
+
+    /// 构造单次 write_all 合并 `PEER_OPEN_STREAM` 帧 + 后续首包载荷字节（覆盖 V1.2 四条分支）。
+    fn encode_open_frame(open: &PeerOpenStream) -> BytesMut {
+        let payload = serde_json::to_vec(open).unwrap();
+        let mut out = BytesMut::with_capacity(frame::HEADER_LEN + payload.len() + 64);
+        frame::encode_frame(&mut out, FrameType::PEER_OPEN_STREAM, &payload);
+        out
+    }
+
+    #[tokio::test]
+    async fn piggybacked_prefix_four_branches_tcp_compressed_udp_middle() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        // 1. 本地 TCP echo 服务
+        let tcp_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_echo_addr = tcp_echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 2. 本地 UDP echo 服务
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_echo_addr = udp_echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+                let _ = udp_echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let shutdown = CancellationToken::new();
+        let exit_cfg = Arc::new(RwLock::new(RelayListenerSpec {
+            id: 10,
+            tunnel_id: 77,
+            role: TunnelNodeRole::Exit,
+            enabled: true,
+            listen_addr: "127.0.0.1".into(),
+            listen_port: 0,
+            transport: TunnelTransport::Tcp,
+            auth_secret: "a".repeat(64),
+            auth_secret_old: String::new(),
+            allow_private_targets: true,
+            next_route_id: None,
+        }));
+        let udp_sem = Arc::new(Semaphore::new(64));
+
+        // 分支 1：非压缩 Exit TCP（PEER_OPEN_STREAM 与首包载荷同包抵达）
+        {
+            let (mut client_io, server_io) = tokio::io::duplex(4096);
+            let cfg_c = exit_cfg.clone();
+            let sem_c = udp_sem.clone();
+            let cancel_c = shutdown.child_token();
+            let srv = tokio::spawn(async move {
+                handle_business_stream(
+                    Box::new(server_io),
+                    cfg_c,
+                    Arc::new(|_| None),
+                    sem_c,
+                    cancel_c,
+                )
+                .await
+            });
+            let open = PeerOpenStream {
+                tunnel_id: 77,
+                forward_id: 1,
+                proto: StreamProto::Tcp,
+                target_addr: tcp_echo_addr.to_string(),
+                src_addr: "127.0.0.1:10001".into(),
+                flags: 0,
+                proxy_proto_out: ProxyProto::None,
+                hop_ttl: DEFAULT_HOP_TTL,
+            };
+            let mut coalesced = encode_open_frame(&open);
+            coalesced.extend_from_slice(b"plain-tcp-prefix");
+            client_io.write_all(&coalesced).await.unwrap();
+            client_io.flush().await.unwrap();
+            let mut out = [0u8; 16];
+            client_io.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, b"plain-tcp-prefix");
+            drop(client_io);
+            let _ = srv.await;
+        }
+
+        // 分支 2：压缩 Exit TCP（PEER_OPEN_STREAM 与 Snappy 帧同包抵达，不可损坏解压流）
+        {
+            let (mut client_io, server_io) = tokio::io::duplex(4096);
+            let cfg_c = exit_cfg.clone();
+            let sem_c = udp_sem.clone();
+            let cancel_c = shutdown.child_token();
+            let srv = tokio::spawn(async move {
+                handle_business_stream(
+                    Box::new(server_io),
+                    cfg_c,
+                    Arc::new(|_| None),
+                    sem_c,
+                    cancel_c,
+                )
+                .await
+            });
+            let open = PeerOpenStream {
+                tunnel_id: 77,
+                forward_id: 2,
+                proto: StreamProto::Tcp,
+                target_addr: tcp_echo_addr.to_string(),
+                src_addr: "127.0.0.1:10002".into(),
+                flags: forward_flags::COMPRESSED,
+                proxy_proto_out: ProxyProto::None,
+                hop_ttl: DEFAULT_HOP_TTL,
+            };
+            // 先用临时 duplex 生成真实 Snappy 压缩首包字节，与 OPEN 帧拼成一个包一次写入
+            let (snappy_in, mut snappy_wire) = tokio::io::duplex(4096);
+            let mut comp_writer = rh_transport::compress_stream(Box::new(snappy_in)).await;
+            comp_writer.write_all(b"snappy-tcp-prefix").await.unwrap();
+            comp_writer.flush().await.unwrap();
+            let mut compressed_bytes = vec![0u8; 256];
+            let cn = snappy_wire.read(&mut compressed_bytes).await.unwrap();
+            compressed_bytes.truncate(cn);
+
+            let mut coalesced = encode_open_frame(&open);
+            coalesced.extend_from_slice(&compressed_bytes);
+            client_io.write_all(&coalesced).await.unwrap();
+            client_io.flush().await.unwrap();
+
+            // 读回出口回写的 Snappy 压缩响应并验证明文完整一致
+            let mut comp_reader = rh_transport::compress_stream(Box::new(client_io)).await;
+            let mut out = [0u8; 17];
+            comp_reader.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, b"snappy-tcp-prefix");
+            drop(comp_reader);
+            let _ = srv.await;
+        }
+
+        // 分支 3：非压缩 Exit UDP（PEER_OPEN_STREAM 与首个 UDP_PACKET 帧同包抵达，不可丢包/失步）
+        {
+            let (mut client_io, server_io) = tokio::io::duplex(4096);
+            let cfg_c = exit_cfg.clone();
+            let sem_c = udp_sem.clone();
+            let cancel_c = shutdown.child_token();
+            let srv = tokio::spawn(async move {
+                handle_business_stream(
+                    Box::new(server_io),
+                    cfg_c,
+                    Arc::new(|_| None),
+                    sem_c,
+                    cancel_c,
+                )
+                .await
+            });
+            let open = PeerOpenStream {
+                tunnel_id: 77,
+                forward_id: 3,
+                proto: StreamProto::Udp,
+                target_addr: udp_echo_addr.to_string(),
+                src_addr: "127.0.0.1:10003".into(),
+                flags: 0,
+                proxy_proto_out: ProxyProto::None,
+                hop_ttl: DEFAULT_HOP_TTL,
+            };
+            let udp_payload = udp_packet::encode("127.0.0.1:10003", b"udp-first-dgram");
+            let mut coalesced = encode_open_frame(&open);
+            frame::encode_frame(&mut coalesced, FrameType::UDP_PACKET, &udp_payload);
+            client_io.write_all(&coalesced).await.unwrap();
+            client_io.flush().await.unwrap();
+
+            let mut rbuf = BytesMut::with_capacity(256);
+            let (ty, payload) = frame::read_frame(&mut client_io, &mut rbuf).await.unwrap();
+            assert_eq!(ty, FrameType::UDP_PACKET);
+            let (_, body) = udp_packet::decode(&payload).unwrap();
+            assert_eq!(body, b"udp-first-dgram");
+            drop(client_io);
+            let _ = srv.await;
+        }
+
+        // 分支 4：Middle 跳（PEER_OPEN_STREAM 与首包载荷同包抵达，直写下游流不丢字节）
+        {
+            let sec_exit = "b".repeat(64);
+            let exit_port = TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let exit_handle = start_relay_listener(
+                RelayListenerSpec {
+                    id: 22,
+                    tunnel_id: 77,
+                    role: TunnelNodeRole::Exit,
+                    enabled: true,
+                    listen_addr: "127.0.0.1".into(),
+                    listen_port: exit_port,
+                    transport: TunnelTransport::Tcp,
+                    auth_secret: sec_exit.clone(),
+                    auth_secret_old: String::new(),
+                    allow_private_targets: true,
+                    next_route_id: None,
+                },
+                Arc::new(|_| None),
+                shutdown.clone(),
+            )
+            .await
+            .unwrap();
+            let mid_route = Arc::new(RouteHandle::new(
+                "mid-prefix".into(),
+                TunnelRouteSpec {
+                    id: 770,
+                    tunnel_id: 77,
+                    enabled: true,
+                    strategy: RouteStrategy::Fifo,
+                    fail_timeout_s: 60,
+                    max_fails: 1,
+                    retries: 0,
+                    use_compression: false,
+                    bandwidth_limit: None,
+                    peers: vec![PeerTarget {
+                        node_id: 22,
+                        addr: format!("127.0.0.1:{exit_port}"),
+                        transport: TunnelTransport::Tcp,
+                        auth_secret: sec_exit,
+                        pool_carriers: 1,
+                    }],
+                },
+                shutdown.clone(),
+            ));
+            let mid_cfg = Arc::new(RwLock::new(RelayListenerSpec {
+                id: 21,
+                tunnel_id: 77,
+                role: TunnelNodeRole::Middle,
+                enabled: true,
+                listen_addr: "127.0.0.1".into(),
+                listen_port: 0,
+                transport: TunnelTransport::Tcp,
+                auth_secret: "c".repeat(64),
+                auth_secret_old: String::new(),
+                allow_private_targets: false,
+                next_route_id: Some(770),
+            }));
+            let (mut client_io, server_io) = tokio::io::duplex(4096);
+            let mid_route_c = mid_route.clone();
+            let cancel_c = shutdown.child_token();
+            let srv = tokio::spawn(async move {
+                handle_business_stream(
+                    Box::new(server_io),
+                    mid_cfg,
+                    Arc::new(move |rid| (rid == 770).then(|| mid_route_c.clone())),
+                    Arc::new(Semaphore::new(16)),
+                    cancel_c,
+                )
+                .await
+            });
+            let open = PeerOpenStream {
+                tunnel_id: 77,
+                forward_id: 4,
+                proto: StreamProto::Tcp,
+                target_addr: tcp_echo_addr.to_string(),
+                src_addr: "127.0.0.1:10004".into(),
+                flags: 0,
+                proxy_proto_out: ProxyProto::None,
+                hop_ttl: DEFAULT_HOP_TTL,
+            };
+            let mut coalesced = encode_open_frame(&open);
+            coalesced.extend_from_slice(b"middle-hop-prefix");
+            client_io.write_all(&coalesced).await.unwrap();
+            client_io.flush().await.unwrap();
+            let mut out = [0u8; 17];
+            client_io.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, b"middle-hop-prefix");
+            drop(client_io);
+            let _ = srv.await;
+            mid_route.shutdown_all_now().await;
+            exit_handle.stop_and_wait().await;
+        }
+        shutdown.cancel();
     }
 }

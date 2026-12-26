@@ -15,7 +15,6 @@ import {
   PanelLeftOpen,
   PanelTop,
   Radio,
-  Route,
   Server,
   Settings,
   ShieldCheck,
@@ -27,7 +26,6 @@ import { Link, NavLink, Outlet, useLocation, useNavigate, useSearchParams } from
 
 import { logoutApi } from '@/api/auth';
 import {
-  listDirectForwards,
   listDirectTunnels,
   listServices,
   listVisitors,
@@ -480,10 +478,6 @@ function SidebarShell({
   const servicesQ = useQuery({ queryKey: qk.services(), queryFn: () => listServices() });
   const visitorsQ = useQuery({ queryKey: qk.visitors(), queryFn: () => listVisitors() });
   const directTunnelsQ = useQuery({ queryKey: qk.directTunnels, queryFn: listDirectTunnels });
-  const directForwardsQ = useQuery({
-    queryKey: qk.directForwards(),
-    queryFn: () => listDirectForwards(),
-  });
 
   const tunnelCounts = useMemo(() => {
     const allServices = servicesQ.data ?? [];
@@ -506,9 +500,8 @@ function SidebarShell({
       secret,
       visitors: allVisitors.length,
       directTunnels: (directTunnelsQ.data ?? []).length,
-      directForwards: (directForwardsQ.data ?? []).length,
     };
-  }, [servicesQ.data, visitorsQ.data, directTunnelsQ.data, directForwardsQ.data]);
+  }, [servicesQ.data, visitorsQ.data, directTunnelsQ.data]);
 
   const isVisitorsTab = pathname === ROUTES.secret && searchParams.get('tab') === 'visitors';
   const isAllLens = pathname === ROUTES.tcp && searchParams.get('lens') === 'all';
@@ -600,16 +593,8 @@ function SidebarShell({
           title: '直连隧道',
           to: ROUTES.tunnels,
           icon: Waypoints,
-          active: pathname === ROUTES.tunnels,
+          active: pathname === ROUTES.tunnels || pathname === ROUTES.forwards,
           badge: tunnelCounts.directTunnels,
-        },
-        {
-          key: 'tunnel-direct-forwards',
-          title: '直连转发',
-          to: ROUTES.forwards,
-          icon: Route,
-          active: pathname === ROUTES.forwards,
-          badge: tunnelCounts.directForwards,
         },
       ],
     },

@@ -112,6 +112,7 @@ func newTunnelsGetCmd() *cobra.Command {
 							Role       string `json:"role"`
 							HopIndex   int64  `json:"hop_index"`
 							ListenPort uint16 `json:"listen_port"`
+							ConnectIP  string `json:"connect_ip"`
 							Online     bool   `json:"client_online"`
 						} `json:"nodes"`
 					}
@@ -120,17 +121,22 @@ func newTunnelsGetCmd() *cobra.Command {
 					}
 					rows := make([][]string, 0, len(t.Nodes))
 					for _, n := range t.Nodes {
+						conn := n.ConnectIP
+						if conn == "" {
+							conn = "-"
+						}
 						rows = append(rows, []string{
 							strconv.FormatInt(n.ID, 10),
 							n.Role,
 							strconv.FormatInt(n.HopIndex, 10),
 							n.ClientName,
 							strconv.Itoa(int(n.ListenPort)),
+							conn,
 							boolStr(n.Online),
 						})
 					}
 					return WriteTable(os.Stdout,
-						[]string{"node_id", "role", "hop", "client", "listen_port", "online"}, rows)
+						[]string{"node_id", "role", "hop", "client", "listen_port", "connect_ip", "online"}, rows)
 				})
 			})
 		},
@@ -164,7 +170,7 @@ func readAllStdin() ([]byte, error) {
 func newTunnelsCreateCmd() *cobra.Command {
 	var file string
 	var name, proto, ipPref, bw, remark string
-	var entryID, exitID string
+	var entryID, exitID, exitConnectIP string
 	var exitPort uint16
 	var compress, allowPriv, disabled bool
 	cmd := &cobra.Command{
@@ -194,7 +200,13 @@ func newTunnelsCreateCmd() *cobra.Command {
 					Remark:              remark,
 					Nodes: []api.TunnelNodeInput{
 						{ClientID: entryID, Role: "entry", HopIndex: 0},
-						{ClientID: exitID, Role: "exit", HopIndex: 1, ListenPort: exitPort},
+						{
+							ClientID:   exitID,
+							Role:       "exit",
+							HopIndex:   1,
+							ListenPort: exitPort,
+							ConnectIP:  strings.TrimSpace(exitConnectIP),
+						},
 					},
 				}
 			}
@@ -227,7 +239,8 @@ func newTunnelsCreateCmd() *cobra.Command {
 	f.StringVar(&ipPref, "ip-preference", "auto", "拨号地址偏好 auto|v4|v6")
 	f.StringVar(&entryID, "entry", "", "快捷单跳入口客户端 ID")
 	f.StringVar(&exitID, "exit", "", "快捷单跳出口客户端 ID")
-	f.Uint16Var(&exitPort, "exit-port", 0, "快捷单跳出口监听端口(0=自动分配)")
+	f.Uint16Var(&exitPort, "exit-port", 0, "快捷单跳出口本机监听端口(0=自动分配)")
+	f.StringVar(&exitConnectIP, "exit-connect-ip", "", "快捷单跳出口外部接入地址(可选，支持 IP / 域名 / IP:port / [IPv6]:port)")
 	f.StringVar(&bw, "bandwidth-limit", "", "隧道级带宽限速(如 10MB)")
 	f.BoolVar(&compress, "compression", false, "启用隧道压缩")
 	f.BoolVar(&allowPriv, "allow-private-targets", false, "允许访问私网目标(需与出口节点设置取交集)")

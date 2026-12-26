@@ -10,7 +10,6 @@ import {
   Plus,
   Radio,
   RefreshCw,
-  Route,
   Search,
   Server,
   Trash2,
@@ -27,7 +26,6 @@ import {
   disableService,
   enableService,
   listClients,
-  listDirectForwards,
   listDirectTunnels,
   listServices,
   listVisitors,
@@ -126,10 +124,6 @@ export function TunnelHubLensBar() {
   const servicesQ = useQuery({ queryKey: qk.services(), queryFn: () => listServices() });
   const visitorsQ = useQuery({ queryKey: qk.visitors(), queryFn: () => listVisitors() });
   const directTunnelsQ = useQuery({ queryKey: qk.directTunnels, queryFn: listDirectTunnels });
-  const directForwardsQ = useQuery({
-    queryKey: qk.directForwards(),
-    queryFn: () => listDirectForwards(),
-  });
 
   const counts = useMemo(() => {
     const allServices = servicesQ.data ?? [];
@@ -152,9 +146,8 @@ export function TunnelHubLensBar() {
       secret,
       visitors: allVisitors.length,
       directTunnels: (directTunnelsQ.data ?? []).length,
-      directForwards: (directForwardsQ.data ?? []).length,
     };
-  }, [servicesQ.data, visitorsQ.data, directTunnelsQ.data, directForwardsQ.data]);
+  }, [servicesQ.data, visitorsQ.data, directTunnelsQ.data]);
 
   const isVisitorsTab = pathname === ROUTES.secret && searchParams.get('tab') === 'visitors';
   const isAllLens = pathname === ROUTES.tcp && searchParams.get('lens') === 'all';
@@ -213,16 +206,8 @@ export function TunnelHubLensBar() {
       label: '直连隧道',
       count: counts.directTunnels,
       icon: Waypoints,
-      active: pathname === ROUTES.tunnels,
+      active: pathname === ROUTES.tunnels || pathname === ROUTES.forwards,
       to: ROUTES.tunnels,
-    },
-    {
-      key: 'direct-forwards',
-      label: '直连转发',
-      count: counts.directForwards,
-      icon: Route,
-      active: pathname === ROUTES.forwards,
-      to: ROUTES.forwards,
     },
   ];
 
