@@ -70,55 +70,73 @@ pub async fn handle_diagnose(runtime: Arc<TunnelRuntime>, diag: TunnelDiagnose) 
     if let Some((listener_id, allow_private)) =
         runtime.lookup_exit_listener_by_tunnel(diag.tunnel_id).await
     {
-        if diag.target_addr.trim().is_empty() {
+        let targets: Vec<String> = if !diag.target_addrs.is_empty() {
+            diag.target_addrs
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else if !diag.target_addr.trim().is_empty() {
+            vec![diag.target_addr.trim().to_string()]
+        } else {
+            Vec::new()
+        };
+
+        if targets.is_empty() {
             // 未指定出口目标时，仅做出口监听器在位健康自检，避免健康出口误报 failed
             results.push(ProbeHopResult {
                 node_id: listener_id,
                 addr: "exit-listener".into(),
                 ok: true,
                 rtt_ms: Some(0),
+                handshake_ms: None,
                 error: None,
             });
         } else {
-            let started = Instant::now();
-            let probe = tokio::time::timeout(timeout, async {
-                let addrs =
-                    ssrf::resolve_and_check_target(&diag.target_addr, allow_private).await?;
-                let mut last_err = None;
-                for addr in addrs {
-                    match TcpStream::connect(addr).await {
-                        Ok(_) => return Ok::<(), std::io::Error>(()),
-                        Err(e) => last_err = Some(e),
+            let futs = targets.into_iter().map(|target_addr| async move {
+                let started = Instant::now();
+                let probe = tokio::time::timeout(timeout, async {
+                    let addrs = ssrf::resolve_and_check_target(&target_addr, allow_private).await?;
+                    let mut last_err = None;
+                    for addr in addrs {
+                        match TcpStream::connect(addr).await {
+                            Ok(_) => return Ok::<(), std::io::Error>(()),
+                            Err(e) => last_err = Some(e),
+                        }
                     }
+                    Err(last_err.unwrap_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::NotConnected, "dial failed")
+                    }))
+                })
+                .await;
+                match probe {
+                    Ok(Ok(())) => ProbeHopResult {
+                        node_id: listener_id,
+                        addr: target_addr,
+                        ok: true,
+                        rtt_ms: Some(started.elapsed().as_millis() as u64),
+                        handshake_ms: None,
+                        error: None,
+                    },
+                    Ok(Err(e)) => ProbeHopResult {
+                        node_id: listener_id,
+                        addr: target_addr,
+                        ok: false,
+                        rtt_ms: None,
+                        handshake_ms: None,
+                        error: Some(e.to_string()),
+                    },
+                    Err(_) => ProbeHopResult {
+                        node_id: listener_id,
+                        addr: target_addr,
+                        ok: false,
+                        rtt_ms: None,
+                        handshake_ms: None,
+                        error: Some("target probe timeout".into()),
+                    },
                 }
-                Err(last_err.unwrap_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotConnected, "dial failed")
-                }))
-            })
-            .await;
-            match probe {
-                Ok(Ok(())) => results.push(ProbeHopResult {
-                    node_id: listener_id,
-                    addr: diag.target_addr.clone(),
-                    ok: true,
-                    rtt_ms: Some(started.elapsed().as_millis() as u64),
-                    error: None,
-                }),
-                Ok(Err(e)) => results.push(ProbeHopResult {
-                    node_id: listener_id,
-                    addr: diag.target_addr.clone(),
-                    ok: false,
-                    rtt_ms: None,
-                    error: Some(e.to_string()),
-                }),
-                Err(_) => results.push(ProbeHopResult {
-                    node_id: listener_id,
-                    addr: diag.target_addr.clone(),
-                    ok: false,
-                    rtt_ms: None,
-                    error: Some("target probe timeout".into()),
-                }),
-            }
+            });
+            results.extend(futures::future::join_all(futs).await);
         }
     }
 
@@ -128,6 +146,7 @@ pub async fn handle_diagnose(runtime: Arc<TunnelRuntime>, diag: TunnelDiagnose) 
             addr: String::new(),
             ok: false,
             rtt_ms: None,
+            handshake_ms: None,
             error: Some(format!(
                 "no route or exit listener found for tunnel {} on client",
                 diag.tunnel_id

@@ -323,6 +323,9 @@ pub struct TunnelDiagnose {
     pub tunnel_id: u64,
     #[serde(default)]
     pub target_addr: String,
+    /// 多目标并发探测列表（转发规则级诊断时携带全部 `remote_addrs`；老客户端自动回落读 `target_addr`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_addrs: Vec<String>,
     #[serde(default = "default_diagnose_timeout_ms")]
     pub timeout_ms: u64,
 }
@@ -344,8 +347,12 @@ pub struct ProbeHopResult {
     pub node_id: u64,
     pub addr: String,
     pub ok: bool,
+    /// 单跳真实 1-RTT 延迟（中继跳经 PEER_PING/PEER_PONG 实测；出口跳为目标 TCP 建连 1-RTT）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<u64>,
+    /// 可选：冷启动完整建连 + TLS/PEER_AUTH/PEER_CERT 安全握手总耗时（毫秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

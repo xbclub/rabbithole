@@ -312,8 +312,12 @@ export interface UpsertDirectForwardPayload {
 
 export interface TunnelDiagnoseResult {
   tunnel_id: number;
+  forward_id?: number;
+  forward_name?: string;
+  listen_port?: number;
   request_id: number;
   target_addr: null | string;
+  target_addrs?: string[];
   nodes: Array<{
     client_id: string;
     client_name: string;
@@ -326,6 +330,7 @@ export interface TunnelDiagnoseResult {
       addr: string;
       ok: boolean;
       rtt_ms?: number;
+      handshake_ms?: number;
       error?: string;
     }>;
   }>;
@@ -403,6 +408,9 @@ export async function reallocateDirectForwardPort(
 }
 export async function resetDirectForwardTraffic(id: number): Promise<unknown> {
   return httpPost(`/direct-forwards/${id}/reset-traffic`);
+}
+export async function diagnoseDirectForward(id: number): Promise<TunnelDiagnoseResult> {
+  return httpPost<TunnelDiagnoseResult>(`/direct-forwards/${id}/diagnose`, {});
 }
 
 // ---------- certs(F6 契约;后端 M3 落地前 404,页面容错) ----------

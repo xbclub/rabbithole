@@ -346,8 +346,16 @@ pub struct DiagnoseNodeReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct TunnelDiagnoseResponse {
     pub tunnel_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forward_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forward_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
     pub request_id: u64,
     pub target_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_addrs: Vec<String>,
     pub nodes: Vec<DiagnoseNodeReport>,
 }
 
@@ -2244,18 +2252,54 @@ pub async fn rotate_tunnel_secrets(
     Ok(versions)
 }
 
+/// 按转发规则执行全链路分段诊断：自动带入规则绑定的全部 `remote_addrs`，无需手工填写目标地址。
+pub async fn diagnose_forward(
+    state: &Arc<AppState>,
+    forward_id: i64,
+) -> Result<TunnelDiagnoseResponse, (i32, String)> {
+    let Some(fwd) = state
+        .db
+        .get_direct_forward(forward_id)
+        .await
+        .map_err(|e| (500, format!("{e}")))?
+    else {
+        return Err((4204, "转发规则不存在".into()));
+    };
+    diagnose_tunnel_inner(state, fwd.tunnel_id, fwd.remote_addrs.clone(), Some(&fwd)).await
+}
+
 /// 分段诊断（R3.3 / R3.4）：限频 + 向具备 capability 的参与节点下发 `TUNNEL_DIAGNOSE` 并收集回报。
 pub async fn diagnose_tunnel(
     state: &Arc<AppState>,
     tunnel_id: i64,
     target_addr: Option<String>,
 ) -> Result<TunnelDiagnoseResponse, (i32, String)> {
-    let clean_target = target_addr
+    let targets: Vec<String> = target_addr
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(ref addr) = clean_target {
-        validate_remote_addr(addr).map_err(|e| (4102, e))?;
+        .filter(|s| !s.is_empty())
+        .into_iter()
+        .collect();
+    diagnose_tunnel_inner(state, tunnel_id, targets, None).await
+}
+
+async fn diagnose_tunnel_inner(
+    state: &Arc<AppState>,
+    tunnel_id: i64,
+    raw_targets: Vec<String>,
+    forward: Option<&DirectTunnelForwardRow>,
+) -> Result<TunnelDiagnoseResponse, (i32, String)> {
+    let mut clean_targets = Vec::with_capacity(raw_targets.len());
+    for raw in raw_targets {
+        let t = raw.trim().to_string();
+        if t.is_empty() {
+            continue;
+        }
+        validate_remote_addr(&t).map_err(|e| (4102, e))?;
+        if !clean_targets.contains(&t) {
+            clean_targets.push(t);
+        }
     }
+    let primary_target = clean_targets.first().cloned();
     // 先校验隧道存在再进入限频器，防止以不存在的随机 tunnel_id 撑大限频 map
     if state
         .db
@@ -2339,9 +2383,14 @@ pub async fn diagnose_tunnel(
             request_id,
             tunnel_id: tunnel_id as u64,
             target_addr: if n.role == "exit" {
-                clean_target.clone().unwrap_or_default()
+                primary_target.clone().unwrap_or_default()
             } else {
                 String::new()
+            },
+            target_addrs: if n.role == "exit" {
+                clean_targets.clone()
+            } else {
+                Vec::new()
             },
             timeout_ms: 5000,
         };
@@ -2430,8 +2479,12 @@ pub async fn diagnose_tunnel(
     }
     Ok(TunnelDiagnoseResponse {
         tunnel_id,
+        forward_id: forward.map(|f| f.id),
+        forward_name: forward.map(|f| f.name.clone()),
+        listen_port: forward.map(|f| f.listen_port),
         request_id,
-        target_addr: clean_target,
+        target_addr: primary_target,
+        target_addrs: clean_targets,
         nodes: ordered,
     })
 }
@@ -4742,5 +4795,180 @@ mod tests {
         assert_eq!(default_pool_carriers(TunnelTransport::Quic), 1);
         assert_eq!(default_pool_carriers(TunnelTransport::Kcp), 1);
         assert_eq!(default_pool_carriers(TunnelTransport::Tcp), 2);
+    }
+
+    #[tokio::test]
+    async fn diagnose_forward_automatically_probes_all_rule_targets_and_rejects_missing() {
+        let state = test_state().await;
+        // 不存在的规则 ID 应返回 4204
+        let missing = diagnose_forward(&state, 99999).await.unwrap_err();
+        assert_eq!(missing.0, 4204);
+
+        seed_client(
+            &state,
+            "c-en",
+            "entry-a",
+            "198.51.100.1",
+            "20000-20010",
+            "sequential",
+            false,
+        )
+        .await;
+        seed_client(
+            &state,
+            "c-ex",
+            "exit-b",
+            "198.51.100.2",
+            "30000-30010",
+            "sequential",
+            true,
+        )
+        .await;
+
+        let t = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-diag-fwd".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "c-en".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                    TunnelNodeInput {
+                        client_id: "c-ex".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 30001,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+        let fwd = create_forward(
+            &state,
+            UpsertForwardReq {
+                tunnel_id: t.id,
+                name: "fwd-multi-target".into(),
+                enabled: true,
+                protocol: "tcp".into(),
+                listen_ip: String::new(),
+                listen_port: 20001,
+                remote_addrs: vec!["93.184.216.34:443".into(), "93.184.216.35:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // 注册在线入口与出口会话并拦截下发的 TunnelDiagnose 指令
+        let (tx_en, mut rx_en) = tokio::sync::mpsc::channel(16);
+        let (tx_ex, mut rx_ex) = tokio::sync::mpsc::channel(16);
+        let sess_en = Session::new_with_meta(
+            "c-en".into(),
+            "s-en".into(),
+            1,
+            tokio_util::sync::CancellationToken::new(),
+            tx_en,
+            vec!["direct_tunnel".into()],
+            vec![],
+        );
+        let sess_ex = Session::new_with_meta(
+            "c-ex".into(),
+            "s-ex".into(),
+            2,
+            tokio_util::sync::CancellationToken::new(),
+            tx_ex,
+            vec!["direct_tunnel".into()],
+            vec![],
+        );
+        state.sessions.register(sess_en.clone());
+        state.sessions.register(sess_ex.clone());
+
+        let st_bg = state.clone();
+        let reply_task = tokio::spawn(async move {
+            let mut got_exit_targets = Vec::new();
+            for (sess, rx) in [(sess_en, &mut rx_en), (sess_ex, &mut rx_ex)] {
+                while let Some(msg) = rx.recv().await {
+                    if let ServerMessage::TunnelDiagnose(d) = msg {
+                        let results = if sess.client_id == "c-en" {
+                            vec![ProbeHopResult {
+                                node_id: 2,
+                                addr: "198.51.100.2:30001".into(),
+                                ok: true,
+                                rtt_ms: Some(8),
+                                handshake_ms: Some(32),
+                                error: None,
+                            }]
+                        } else {
+                            got_exit_targets = d.target_addrs.clone();
+                            d.target_addrs
+                                .iter()
+                                .map(|a| ProbeHopResult {
+                                    node_id: 2,
+                                    addr: a.clone(),
+                                    ok: true,
+                                    rtt_ms: Some(14),
+                                    handshake_ms: None,
+                                    error: None,
+                                })
+                                .collect()
+                        };
+                        on_probe_report(
+                            &st_bg,
+                            &sess,
+                            TunnelProbeReport {
+                                request_id: d.request_id,
+                                tunnel_id: d.tunnel_id,
+                                results,
+                            },
+                        )
+                        .await;
+                        break;
+                    }
+                }
+            }
+            got_exit_targets
+        });
+
+        let res = diagnose_forward(&state, fwd.id).await.unwrap();
+        let exit_targets = reply_task.await.unwrap();
+        assert_eq!(res.forward_id, Some(fwd.id));
+        assert_eq!(res.forward_name.as_deref(), Some("fwd-multi-target"));
+        assert_eq!(res.listen_port, Some(20001));
+        assert_eq!(
+            exit_targets,
+            vec![
+                "93.184.216.34:443".to_string(),
+                "93.184.216.35:443".to_string()
+            ]
+        );
+        assert_eq!(res.nodes.len(), 2);
+        assert_eq!(res.nodes[0].results[0].rtt_ms, Some(8));
+        assert_eq!(res.nodes[0].results[0].handshake_ms, Some(32));
+        assert_eq!(res.nodes[1].results.len(), 2);
     }
 }

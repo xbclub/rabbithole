@@ -242,6 +242,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/direct-forwards/{id}/reset-traffic",
             post(reset_direct_forward_traffic),
         )
+        .route(
+            "/api/direct-forwards/{id}/diagnose",
+            post(diagnose_direct_forward),
+        )
         .with_state(state.clone())
         .route_layer(middleware::from_fn(guard(
             state.clone(),
@@ -3905,6 +3909,16 @@ async fn diagnose_direct_tunnel(
 ) -> Response {
     let target_addr = body.and_then(|Json(r)| r.target_addr);
     match crate::direct_tunnel::diagnose_tunnel(&state, id, target_addr).await {
+        Ok(res) => ok(res),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+async fn diagnose_direct_forward(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Response {
+    match crate::direct_tunnel::diagnose_forward(&state, id).await {
         Ok(res) => ok(res),
         Err((code, msg)) => err(code, &msg),
     }

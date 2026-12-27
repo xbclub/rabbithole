@@ -23,7 +23,7 @@ import {
   createDirectTunnel,
   deleteDirectForward,
   deleteDirectTunnel,
-  diagnoseDirectTunnel,
+  diagnoseDirectForward,
   disableDirectForward,
   disableDirectTunnel,
   enableDirectForward,
@@ -213,8 +213,7 @@ export default function DirectTunnelsPage({
   const [deleteTunnelTarget, setDeleteTunnelTarget] = useState<DirectTunnelRow | null>(null);
   const [deleteForwardTarget, setDeleteForwardTarget] = useState<DirectForwardRow | null>(null);
   const [rotateTarget, setRotateTarget] = useState<DirectTunnelRow | null>(null);
-  const [diagTarget, setDiagTarget] = useState<DirectTunnelRow | null>(null);
-  const [diagAddr, setDiagAddr] = useState('');
+  const [diagForward, setDiagForward] = useState<DirectForwardRow | null>(null);
   const [diagResult, setDiagResult] = useState<TunnelDiagnoseResult | null>(null);
 
   const invalidateAll = () => {
@@ -262,11 +261,16 @@ export default function DirectTunnelsPage({
   });
 
   const diagMut = useMutation({
-    mutationFn: ({ id, target }: { id: number; target?: string }) =>
-      diagnoseDirectTunnel(id, target),
+    mutationFn: (forwardId: number) => diagnoseDirectForward(forwardId),
     onSuccess: (res) => setDiagResult(res),
     onError: (e: Error) => feedbackError(`诊断失败: ${e.message}`),
   });
+
+  function openForwardDiagnose(f: DirectForwardRow) {
+    setDiagForward(f);
+    setDiagResult(null);
+    diagMut.mutate(f.id);
+  }
 
   // ---------- 转发规则变更 ----------
   const toggleForwardMut = useMutation({
@@ -554,6 +558,17 @@ export default function DirectTunnelsPage({
             aria-label={`${f.name} 启用`}
             onCheckedChange={(next) => toggleForwardMut.mutate({ id: f.id, next })}
           />
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 px-2 text-xs text-primary hover:text-primary"
+            title="对该转发规则执行全链路分段连通性与延迟诊断"
+            onClick={() => openForwardDiagnose(f)}
+          >
+            <Activity className="size-3" />
+            诊断
+          </Button>
           <Button
             type="button"
             variant="ghost"
@@ -1036,20 +1051,6 @@ export default function DirectTunnelsPage({
                         type="button"
                         variant="ghost"
                         size="sm"
-                        onClick={() => {
-                          setDiagTarget(t);
-                          setDiagAddr('');
-                          setDiagResult(null);
-                          diagMut.mutate({ id: t.id });
-                        }}
-                      >
-                        <Activity className="size-3.5" />
-                        诊断
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
                         onClick={() => setRotateTarget(t)}
                       >
                         <KeyRound className="size-3.5" />
@@ -1475,77 +1476,163 @@ export default function DirectTunnelsPage({
         defaultTunnelId={forwardDefaultTunnelId}
       />
 
-      {/* ---------- 诊断弹窗 ---------- */}
-      <Dialog open={diagTarget !== null} onOpenChange={(o) => !o && setDiagTarget(null)}>
+      {/* ---------- 转发规则全链路诊断弹窗 ---------- */}
+      <Dialog open={diagForward !== null} onOpenChange={(o) => !o && setDiagForward(null)}>
         <DialogContent className="sm:max-w-xl">
           <DialogHeader>
-            <DialogTitle>链路连通性诊断 · {diagTarget?.name}</DialogTitle>
+            <DialogTitle>转发规则全链路诊断 · {diagForward?.name}</DialogTitle>
             <DialogDescription>
-              向入口/中转节点实时触发拨号握手并测量每跳 RTT；可选填入目标 host:port 顺带验证出口连通。
+              自动按该规则绑定的直连隧道与目标地址执行分段探测：中继段测量真实单跳 1-RTT（PEER_PING/PONG）及全握手耗时，出口段测量至业务目标 TCP 1-RTT。
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-3">
-            <div className="flex gap-2">
-              <Input
-                value={diagAddr}
-                onChange={(e) => setDiagAddr(e.target.value)}
-                placeholder="可选：测试目标 host:port（如 198.51.100.10:443）"
-              />
-              <Button
-                type="button"
-                disabled={diagMut.isPending || !diagTarget}
-                onClick={() =>
-                  diagTarget &&
-                  diagMut.mutate({ id: diagTarget.id, target: diagAddr.trim() || undefined })
+          {(() => {
+            const diagTunnel = diagForward
+              ? tunnels.find((t) => t.id === diagForward.tunnel_id)
+              : undefined;
+            const nodeById = new Map((diagTunnel?.nodes ?? []).map((nd) => [nd.id, nd]));
+            // 估算端到端总单程往返（每跳取最小成功 RTT 求和）
+            let totalRttMs: number | null = null;
+            if (diagResult && diagResult.nodes.length > 0) {
+              const hopMin = new Map<number, number>();
+              let allOk = true;
+              for (const n of diagResult.nodes) {
+                const okRtts = (n.results ?? [])
+                  .filter((r) => r.ok && typeof r.rtt_ms === 'number')
+                  .map((r) => r.rtt_ms as number);
+                if (okRtts.length === 0) {
+                  allOk = false;
+                  break;
                 }
-              >
-                {diagMut.isPending ? <Loader2 className="size-4 animate-spin" /> : '重新探测'}
-              </Button>
-            </div>
-            {diagResult ? (
-              <div className="space-y-2 rounded-lg border border-border/80 bg-muted/20 p-3 text-xs">
-                {diagResult.nodes.map((n, idx) => (
-                  <div
-                    key={`${n.client_id}-${idx}`}
-                    className="space-y-1 border-b border-border/50 pb-2 last:border-b-0 last:pb-0"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium">
-                        {n.client_name}（{n.role}）
-                      </span>
-                      <StatusBadge
-                        signal={n.status === 'ok' ? 'ok' : n.status === 'timeout' ? 'warn' : 'error'}
-                        text={n.status}
-                      />
+                const best = Math.min(...okRtts);
+                const prev = hopMin.get(n.hop_index);
+                hopMin.set(n.hop_index, prev === undefined ? best : Math.min(prev, best));
+              }
+              if (allOk && hopMin.size > 0) {
+                totalRttMs = Array.from(hopMin.values()).reduce((a, b) => a + b, 0);
+              }
+            }
+            const roleLabel = (role: string) =>
+              role === 'entry' ? '入口' : role === 'middle' ? '中转' : '出口';
+
+            return (
+              <div className="space-y-3">
+                {diagForward ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/30 px-3 py-2 text-xs">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <Mono className="font-semibold text-foreground">
+                        {diagForward.listen_ip || '默认'}:{diagForward.listen_port}
+                      </Mono>
+                      <ArrowRight className="size-3 text-muted-foreground" />
+                      <Badge variant="outline" className="text-[11px]">
+                        {diagTunnel?.name ?? diagForward.tunnel_name ?? `#${diagForward.tunnel_id}`}
+                      </Badge>
+                      <ArrowRight className="size-3 text-muted-foreground" />
+                      <Mono className="truncate text-foreground">
+                        {diagForward.remote_addrs.join(', ')}
+                      </Mono>
                     </div>
-                    {n.results?.map((h, hi) => (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 shrink-0 text-xs"
+                      disabled={diagMut.isPending}
+                      onClick={() => diagMut.mutate(diagForward.id)}
+                    >
+                      {diagMut.isPending ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="size-3" />
+                      )}
+                      重新诊断
+                    </Button>
+                  </div>
+                ) : null}
+
+                {diagResult ? (
+                  <div className="space-y-2 rounded-lg border border-border/80 bg-muted/20 p-3 text-xs">
+                    {totalRttMs !== null ? (
+                      <div className="flex items-center justify-between rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1.5 text-emerald-700 dark:text-emerald-300">
+                        <span className="font-medium">预计端到端业务往返延迟（常驻池）</span>
+                        <Mono className="font-semibold">≈ {totalRttMs}ms</Mono>
+                      </div>
+                    ) : null}
+
+                    {diagResult.nodes.map((n, idx) => (
                       <div
-                        key={hi}
-                        className="flex items-center justify-between gap-2 pl-2 text-muted-foreground"
+                        key={`${n.client_id}-${idx}`}
+                        className="space-y-1.5 border-b border-border/50 pb-2 last:border-b-0 last:pb-0"
                       >
-                        <Mono>{h.addr}</Mono>
-                        <span>
-                          {h.ok
-                            ? `OK · ${h.rtt_ms ?? 0}ms`
-                            : `FAIL · ${h.error ?? 'unreachable'}`}
-                        </span>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-foreground">
+                            {roleLabel(n.role)} · {n.client_name}
+                          </span>
+                          <StatusBadge
+                            signal={
+                              n.status === 'ok'
+                                ? 'ok'
+                                : n.status === 'timeout'
+                                  ? 'warn'
+                                  : 'error'
+                            }
+                            text={n.status}
+                          />
+                        </div>
+                        {n.results?.map((h, hi) => {
+                          const nextNode = n.role !== 'exit' ? nodeById.get(h.node_id) : undefined;
+                          const segLabel =
+                            n.role === 'exit'
+                              ? `${n.client_name} → 目标`
+                              : nextNode
+                                ? `${n.client_name} → ${nextNode.client_name}`
+                                : `${n.client_name} → 下一跳`;
+                          return (
+                            <div
+                              key={hi}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-background/80 px-2.5 py-1.5 text-muted-foreground"
+                            >
+                              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                <span className="font-medium text-foreground">{segLabel}</span>
+                                <Mono className="text-[11px]">{h.addr}</Mono>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-2">
+                                {h.ok ? (
+                                  <>
+                                    <Mono className="font-semibold text-emerald-600 dark:text-emerald-400">
+                                      {h.rtt_ms ?? 0}ms
+                                    </Mono>
+                                    {typeof h.handshake_ms === 'number' ? (
+                                      <span className="text-[11px] text-muted-foreground">
+                                        (全握手 {h.handshake_ms}ms)
+                                      </span>
+                                    ) : null}
+                                  </>
+                                ) : (
+                                  <span className="text-destructive">
+                                    FAIL · {h.error ?? 'unreachable'}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                        {n.message && (!n.results || n.results.length === 0) ? (
+                          <p className="pl-2 text-muted-foreground">{n.message}</p>
+                        ) : null}
                       </div>
                     ))}
-                    {n.message && (!n.results || n.results.length === 0) ? (
-                      <p className="pl-2 text-muted-foreground">{n.message}</p>
-                    ) : null}
                   </div>
-                ))}
+                ) : diagMut.isPending ? (
+                  <div className="flex items-center justify-center gap-2 py-6 text-xs text-muted-foreground">
+                    <Loader2 className="size-4 animate-spin" />
+                    正在执行全链路分段诊断…
+                  </div>
+                ) : null}
               </div>
-            ) : diagMut.isPending ? (
-              <div className="flex items-center justify-center gap-2 py-6 text-xs text-muted-foreground">
-                <Loader2 className="size-4 animate-spin" />
-                正在执行分段握手探测…
-              </div>
-            ) : null}
-          </div>
+            );
+          })()}
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setDiagTarget(null)}>
+            <Button type="button" variant="outline" onClick={() => setDiagForward(null)}>
               关闭
             </Button>
           </DialogFooter>

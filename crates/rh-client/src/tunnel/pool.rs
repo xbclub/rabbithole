@@ -836,7 +836,7 @@ impl RouteHandle {
                 };
                 let mux = rh_transport::connect(&cfg).await?;
                 let _guard = MuxShutdownGuard::new(mux.clone());
-                let (_ctrl, _) = client_handshake(
+                let (mut ctrl, _) = client_handshake(
                     &mux,
                     slot.tunnel_id,
                     &slot.client_id,
@@ -846,14 +846,28 @@ impl RouteHandle {
                     cert_sink.as_ref(),
                 )
                 .await?;
-                Ok::<(), anyhow::Error>(())
+                let handshake_ms = started.elapsed().as_millis() as u64;
+                // 在刚完成认证的 0 号控制流上执行 1 次 PEER_PING -> PEER_PONG，
+                // 测得真实单跳 1-RTT（避免把 ~4 RTT 的冷启动全握手耗时误显示为单跳延迟）。
+                let ping_started = Instant::now();
+                let ping_payload = serde_json::to_vec(&rh_protocol::PeerPing { ts_ms: 0 })?;
+                frame::write_frame(&mut ctrl, FrameType::PEER_PING, &ping_payload).await?;
+                ctrl.flush().await?;
+                let mut pbuf = bytes::BytesMut::with_capacity(128);
+                let (ty, _) = frame::read_frame(&mut ctrl, &mut pbuf).await?;
+                if ty != FrameType::PEER_PONG {
+                    bail!("expected PEER_PONG during probe, got {ty:?}");
+                }
+                let ping_rtt_ms = ping_started.elapsed().as_millis() as u64;
+                Ok::<(u64, u64), anyhow::Error>((ping_rtt_ms, handshake_ms))
             };
             match tokio::time::timeout(timeout, probe_fut).await {
-                Ok(Ok(())) => ProbeHopResult {
+                Ok(Ok((rtt_ms, handshake_ms))) => ProbeHopResult {
                     node_id: slot.target.node_id,
                     addr: slot.target.addr.clone(),
                     ok: true,
-                    rtt_ms: Some(started.elapsed().as_millis() as u64),
+                    rtt_ms: Some(rtt_ms),
+                    handshake_ms: Some(handshake_ms),
                     error: None,
                 },
                 Ok(Err(e)) => ProbeHopResult {
@@ -861,6 +875,7 @@ impl RouteHandle {
                     addr: slot.target.addr.clone(),
                     ok: false,
                     rtt_ms: None,
+                    handshake_ms: None,
                     error: Some(e.to_string()),
                 },
                 Err(_) => ProbeHopResult {
@@ -868,6 +883,7 @@ impl RouteHandle {
                     addr: slot.target.addr.clone(),
                     ok: false,
                     rtt_ms: None,
+                    handshake_ms: None,
                     error: Some("probe timeout".into()),
                 },
             }

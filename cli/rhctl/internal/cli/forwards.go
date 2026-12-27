@@ -33,6 +33,7 @@ func newForwardsCmd() *cobra.Command {
 		newForwardsDisableCmd(),
 		newForwardsReallocatePortCmd(),
 		newForwardsResetTrafficCmd(),
+		newForwardsDiagnoseCmd(),
 		newForwardsDeleteCmd(),
 	)
 	return cmd
@@ -291,6 +292,61 @@ func newForwardsResetTrafficCmd() *cobra.Command {
 				}
 				return output(raw, func() error {
 					return WriteTable(os.Stdout, []string{"id", "reset"}, [][]string{{args[0], "true"}})
+				})
+			})
+		},
+	}
+}
+
+func newForwardsDiagnoseCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "diagnose <id>",
+		Short: "按转发规则触发全链路分段连通性与延迟诊断(自动探测规则目标)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return withClient(func(c *api.Client) error {
+				var raw json.RawMessage
+				path := "/api/direct-forwards/" + url.PathEscape(args[0]) + "/diagnose"
+				if err := c.Do(cmd.Context(), http.MethodPost, path, map[string]any{}, &raw); err != nil {
+					return err
+				}
+				return output(raw, func() error {
+					var resp struct {
+						Nodes []struct {
+							ClientName string `json:"client_name"`
+							Role       string `json:"role"`
+							Status     string `json:"status"`
+							Message    string `json:"message"`
+							Results    []struct {
+								Addr  string `json:"addr"`
+								OK    bool   `json:"ok"`
+								RTTMs *int64 `json:"rtt_ms"`
+								Error string `json:"error"`
+							} `json:"results"`
+						} `json:"nodes"`
+					}
+					if err := json.Unmarshal(raw, &resp); err != nil {
+						return fmt.Errorf("响应解码失败: %w", err)
+					}
+					var rows [][]string
+					for _, n := range resp.Nodes {
+						if len(n.Results) == 0 {
+							rows = append(rows, []string{n.Role, n.ClientName, n.Status, "-", "-", n.Message})
+							continue
+						}
+						for _, r := range n.Results {
+							rtt := "-"
+							if r.RTTMs != nil {
+								rtt = fmt.Sprintf("%dms", *r.RTTMs)
+							}
+							detail := n.Message
+							if !r.OK && r.Error != "" {
+								detail = r.Error
+							}
+							rows = append(rows, []string{n.Role, n.ClientName, boolStr(r.OK), r.Addr, rtt, detail})
+						}
+					}
+					return WriteTable(os.Stdout, []string{"role", "client", "ok", "addr", "rtt", "message"}, rows)
 				})
 			})
 		},
