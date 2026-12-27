@@ -23,6 +23,7 @@ import {
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { buildClientDockerCompose } from '@/features/clients/snippets';
 import { focusFirstControl } from '@/lib/dialog-focus';
 import { feedbackSuccess, feedbackWarning } from '@/lib/feedback';
 import { cn } from '@/lib/utils';
@@ -31,7 +32,7 @@ const PROTOCOLS = ['tls', 'tcp', 'ws', 'wss', 'quic', 'kcp'] as const;
 const SCRIPT_URL =
   'https://raw.githubusercontent.com/xbclub/rabbithole/main/deploy/install-client.sh';
 
-type SnippetTab = 'docker' | 'script' | 'toml';
+type SnippetTab = 'docker' | 'compose' | 'script' | 'toml';
 
 async function copyToClipboard(text: string): Promise<void> {
   try {
@@ -141,6 +142,17 @@ export function SecretModal({
         ...(tlsInsecure ? ['  -e RH_TLS_INSECURE=true \\'] : []),
         '  ghcr.io/xbclub/rabbithole-client:latest',
       ].join('\n'),
+    [serverAddr, protocol, id, secret, tlsInsecure],
+  );
+  const dockerCompose = useMemo(
+    () =>
+      buildClientDockerCompose({
+        serverAddr,
+        protocol,
+        clientId: id,
+        secret,
+        tlsInsecure,
+      }),
     [serverAddr, protocol, id, secret, tlsInsecure],
   );
   const toml = useMemo(
@@ -254,18 +266,21 @@ export function SecretModal({
         </div>
 
         <Tabs value={tab} onValueChange={(value) => setTab(value as SnippetTab)} className="gap-3">
-          <TabsList className="grid w-full grid-cols-3">
+          <TabsList className="grid h-auto w-full grid-cols-2 sm:grid-cols-4">
             <TabsTrigger value="script" className="text-xs">
               <span className="sm:hidden">安装脚本</span>
-              <span className="max-sm:hidden">一键安装脚本(推荐)</span>
+              <span className="max-sm:hidden">一键安装脚本</span>
             </TabsTrigger>
             <TabsTrigger value="docker" className="text-xs">
               <span className="sm:hidden">Docker</span>
-              <span className="max-sm:hidden">Docker 一键命令</span>
+              <span className="max-sm:hidden">Docker 命令</span>
+            </TabsTrigger>
+            <TabsTrigger value="compose" className="text-xs">
+              Docker Compose
             </TabsTrigger>
             <TabsTrigger value="toml" className="text-xs">
               <span className="sm:hidden">TOML 模板</span>
-              <span className="max-sm:hidden">rh-client.toml 模板</span>
+              <span className="max-sm:hidden">TOML 模板</span>
             </TabsTrigger>
           </TabsList>
           <TabsContent value="script" className="space-y-2">
@@ -277,6 +292,19 @@ export function SecretModal({
           </TabsContent>
           <TabsContent value="docker">
             <CommandBlock label="复制 Docker 命令" text={dockerCmd} shellTitle="docker-cli" />
+          </TabsContent>
+          <TabsContent value="compose" className="space-y-2">
+            <CommandBlock
+              label="复制 Docker Compose"
+              text={dockerCompose}
+              shellTitle="docker-compose.yml"
+            />
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              保存为 <span className="rh-mono">docker-compose.yml</span> 后执行{' '}
+              <span className="rh-mono">docker compose up -d</span>；默认采用{' '}
+              <span className="rh-mono">network_mode: host</span>{' '}
+              便于访问宿主机本地服务及动态监听直连隧道端口。
+            </p>
           </TabsContent>
           <TabsContent value="toml">
             <Collapsible open={tomlOpen} onOpenChange={setTomlOpen} className="space-y-2">
