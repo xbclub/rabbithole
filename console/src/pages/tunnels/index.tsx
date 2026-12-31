@@ -2,8 +2,10 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   ChevronDown,
   Globe,
   KeyRound,
@@ -695,11 +697,31 @@ export default function DirectTunnelsPage({
             <ArrowRight className="size-3 shrink-0" />
             <Mono className="truncate text-foreground">{f.remote_addrs.join(', ')}</Mono>
             <span className="text-border">|</span>
-            <span>
-              流量{' '}
-              <Mono className="text-foreground">
-                {fmtBytes(f.bytes_in)} / {fmtBytes(f.bytes_out)}
-              </Mono>
+            <span className="inline-flex items-center gap-1.5">
+              <span>流量</span>
+              <span
+                className="inline-flex items-center gap-0.5 text-foreground"
+                title="上传（用户 → 目标）"
+              >
+                <ArrowUp
+                  aria-hidden="true"
+                  className="size-3 shrink-0 text-sky-600 dark:text-sky-400"
+                />
+                <span className="sr-only">上传</span>
+                <Mono>{fmtBytes(f.bytes_in)}</Mono>
+              </span>
+              <span className="text-muted-foreground/50">/</span>
+              <span
+                className="inline-flex items-center gap-0.5 text-foreground"
+                title="下载（目标 → 用户）"
+              >
+                <ArrowDown
+                  aria-hidden="true"
+                  className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400"
+                />
+                <span className="sr-only">下载</span>
+                <Mono>{fmtBytes(f.bytes_out)}</Mono>
+              </span>
             </span>
             <span>
               连接{' '}
