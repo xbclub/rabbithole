@@ -86,8 +86,8 @@ pub struct DirectTunnelState {
     reset_epochs: Mutex<HashMap<i64, u64>>,
     /// 串行化 `flush_traffic_to_db` 与 `reset_forward_traffic` 的 DB 读写，彻底消除 epoch TOCTOU 回灌窗口。
     traffic_db_lock: Mutex<()>,
-    /// 实时活跃连接数镜像（按 `(forward_id, entry_client_id)` 维度维护，多入口汇总求和）。
-    active_conns_live: dashmap::DashMap<(i64, String), u32>,
+    /// 实时活跃连接数镜像（键为 `(forward_id, entry_client_id)`，值为 `(tunnel_id, active_conns)`，多入口汇总求和）。
+    active_conns_live: dashmap::DashMap<(i64, String), (i64, u32)>,
     /// 分段诊断等待者：`(request_id, client_id) -> sender`。
     probe_waiters: Mutex<HashMap<(u64, String), oneshot::Sender<TunnelProbeReport>>>,
     /// 分段诊断请求号发号器。
@@ -140,8 +140,70 @@ impl DirectTunnelState {
         self.active_conns_live
             .iter()
             .filter(|e| e.key().0 == forward_id)
-            .map(|e| *e.value())
+            .map(|e| e.value().1)
             .fold(0u32, u32::saturating_add)
+    }
+
+    /// 单个入口节点上的实时活跃连接数。
+    pub fn live_active_conns_for_entry(&self, forward_id: i64, client_id: &str) -> u32 {
+        self.active_conns_live
+            .get(&(forward_id, client_id.to_string()))
+            .map(|e| e.value().1)
+            .unwrap_or(0)
+    }
+
+    /// 两阶段清零指定转发规则的全部入口活跃连接，并同步刷新 Prometheus gauge 为 0（杜绝 DashMap 分片自锁）。
+    pub fn clear_active_conns_for_forward(
+        &self,
+        metrics: &crate::state::Metrics,
+        tunnel_id: i64,
+        forward_id: i64,
+    ) {
+        self.active_conns_live
+            .retain(|(fid, _), _| *fid != forward_id);
+        metrics.set_direct_forward_active_conns(tunnel_id, forward_id, 0);
+    }
+
+    /// 两阶段按条件清理某条转发规则下部分入口节点的活跃连接，退出 `retain` 释放分片锁后再重算并刷新 Prometheus gauge。
+    pub fn clear_active_conns_for_forward_clients<F>(
+        &self,
+        metrics: &crate::state::Metrics,
+        tunnel_id: i64,
+        forward_id: i64,
+        remove_client: F,
+    ) where
+        F: Fn(&str) -> bool,
+    {
+        let mut removed = false;
+        self.active_conns_live.retain(|(fid, cid), _| {
+            if *fid == forward_id && remove_client(cid.as_str()) {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if removed {
+            let total = self.live_active_conns(forward_id);
+            metrics.set_direct_forward_active_conns(tunnel_id, forward_id, total);
+        }
+    }
+
+    /// 两阶段清理指定客户端在所有转发规则上的活跃连接，退出 `retain` 释放分片锁后再按 `(tunnel_id, forward_id)` 刷新 Prometheus gauge。
+    pub fn clear_active_conns_for_client(&self, metrics: &crate::state::Metrics, client_id: &str) {
+        let mut affected: HashSet<(i64, i64)> = HashSet::new();
+        self.active_conns_live.retain(|(fid, cid), (tid, _)| {
+            if cid == client_id {
+                affected.insert((*tid, *fid));
+                false
+            } else {
+                true
+            }
+        });
+        for (tid, fid) in affected {
+            let total = self.live_active_conns(fid);
+            metrics.set_direct_forward_active_conns(tid, fid, total);
+        }
     }
 
     /// 叠加内存中尚未落库的流量增量，使管理面实时看到最新流量。
@@ -157,6 +219,14 @@ impl Default for DirectTunnelState {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 客户端会话下线清理：仅操作无锁 DashMap 与 Prometheus gauge（绝不获取 `tunnel_locks` 或访问 DB，严守锁序），
+/// 不改写 `node_statuses`（保持客户端数据面断控不断流语义）。
+pub fn on_client_disconnected(state: &AppState, client_id: &str) {
+    state
+        .direct_tunnels
+        .clear_active_conns_for_client(&state.metrics, client_id);
 }
 
 /// 按 `client_id` 严格字典序升序获取客户端串行锁（去重防自锁）。
@@ -282,8 +352,21 @@ pub struct DirectTunnelNodeView {
     pub strategy: String,
     pub auth_version: i64,
     pub priority: i64,
+    pub runtime_status: String,
+    pub runtime_message: String,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ForwardEntryStatusView {
+    pub client_id: String,
+    pub client_name: String,
+    pub client_online: bool,
+    pub bind_addr: String,
+    pub status: String,
+    pub message: String,
+    pub active_conns: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -327,6 +410,7 @@ pub struct DirectTunnelForwardView {
     pub active_conns: u32,
     pub runtime_status: String,
     pub runtime_message: String,
+    pub entry_statuses: Vec<ForwardEntryStatusView>,
     pub remark: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -380,14 +464,24 @@ pub async fn list_tunnel_views(state: &Arc<AppState>) -> Result<Vec<DirectTunnel
     let clients = state.db.list_clients().await.map_err(|e| format!("{e}"))?;
     let client_map: HashMap<&str, &ClientRow> =
         clients.iter().map(|c| (c.id.as_str(), c)).collect();
+    let tunnel_enabled: HashMap<i64, bool> = tunnels.iter().map(|t| (t.id, t.enabled)).collect();
+    let node_status_snap = state.direct_tunnels.node_statuses.read().await;
 
     let mut nodes_by_tid: HashMap<i64, Vec<DirectTunnelNodeView>> = HashMap::new();
     for n in all_nodes {
+        let t_enabled = tunnel_enabled.get(&n.tunnel_id).copied().unwrap_or(false);
         nodes_by_tid
             .entry(n.tunnel_id)
             .or_default()
-            .push(build_node_view(state, &n, &client_map));
+            .push(build_node_view(
+                state,
+                t_enabled,
+                &n,
+                &client_map,
+                &node_status_snap,
+            ));
     }
+    drop(node_status_snap);
     let mut fwd_counts: HashMap<i64, usize> = HashMap::new();
     for f in &all_forwards {
         *fwd_counts.entry(f.tunnel_id).or_insert(0) += 1;
@@ -444,10 +538,12 @@ pub async fn get_tunnel_view(
     let clients = state.db.list_clients().await.map_err(|e| format!("{e}"))?;
     let client_map: HashMap<&str, &ClientRow> =
         clients.iter().map(|c| (c.id.as_str(), c)).collect();
+    let node_status_snap = state.direct_tunnels.node_statuses.read().await;
     let node_views = nodes
         .iter()
-        .map(|n| build_node_view(state, n, &client_map))
+        .map(|n| build_node_view(state, t.enabled, n, &client_map, &node_status_snap))
         .collect();
+    drop(node_status_snap);
     Ok(Some(DirectTunnelView {
         id: t.id,
         name: t.name,
@@ -467,18 +563,67 @@ pub async fn get_tunnel_view(
     }))
 }
 
+fn compute_node_runtime_status(
+    tunnel_enabled: bool,
+    n: &DirectTunnelNodeRow,
+    cli: Option<&ClientRow>,
+    node_statuses: &HashMap<(String, u64, String), NodeApplyStatus>,
+) -> (String, String) {
+    if !tunnel_enabled {
+        return ("stopped".to_string(), String::new());
+    }
+    if cli.is_some_and(|c| !c.enabled) {
+        return ("error".to_string(), "节点已禁用".to_string());
+    }
+    let mut keys = Vec::new();
+    if n.role == "middle" || n.role == "exit" {
+        keys.push((
+            ENTITY_RELAY_LISTENER.to_string(),
+            n.id as u64,
+            n.client_id.clone(),
+        ));
+    }
+    if n.role == "entry" || n.role == "middle" {
+        keys.push((
+            ENTITY_TUNNEL_ROUTE.to_string(),
+            route_id_for(n.tunnel_id, n.hop_index),
+            n.client_id.clone(),
+        ));
+    }
+    if keys.is_empty() {
+        return ("pending".to_string(), String::new());
+    }
+    let mut worst_st = "running";
+    let mut worst_msg = "";
+    for key in keys {
+        let (st, msg) = match node_statuses.get(&key) {
+            Some(v) => (v.status.as_str(), v.message.as_str()),
+            None => ("pending", ""),
+        };
+        if status_severity(st) > status_severity(worst_st) {
+            worst_st = st;
+            worst_msg = msg;
+        }
+    }
+    (worst_st.to_string(), worst_msg.to_string())
+}
+
 fn build_node_view(
     state: &AppState,
+    tunnel_enabled: bool,
     n: &DirectTunnelNodeRow,
     client_map: &HashMap<&str, &ClientRow>,
+    node_statuses: &HashMap<(String, u64, String), NodeApplyStatus>,
 ) -> DirectTunnelNodeView {
     let sess = state.sessions.get(&n.client_id);
+    let cli = client_map.get(n.client_id.as_str()).copied();
+    let (runtime_status, runtime_message) =
+        compute_node_runtime_status(tunnel_enabled, n, cli, node_statuses);
     DirectTunnelNodeView {
         id: n.id,
         tunnel_id: n.tunnel_id,
         client_id: n.client_id.clone(),
-        client_name: client_map
-            .get(n.client_id.as_str())
+        client_name: cli
             .map(|c| c.name.clone())
             .unwrap_or_else(|| n.client_id.clone()),
         client_online: sess.is_some(),
@@ -494,9 +639,67 @@ fn build_node_view(
         strategy: n.strategy.clone(),
         auth_version: n.auth_version,
         priority: n.priority,
+        runtime_status,
+        runtime_message,
         created_at: n.created_at,
         updated_at: n.updated_at,
     }
+}
+
+fn build_forward_entry_statuses(
+    state: &AppState,
+    tunnel_enabled: bool,
+    f: &DirectTunnelForwardRow,
+    entry_nodes: &[&DirectTunnelNodeRow],
+    client_map: &HashMap<&str, &ClientRow>,
+    node_statuses: &HashMap<(String, u64, String), NodeApplyStatus>,
+) -> Vec<ForwardEntryStatusView> {
+    let mut out = Vec::with_capacity(entry_nodes.len());
+    for n in entry_nodes {
+        let cli = client_map.get(n.client_id.as_str()).copied();
+        let client_name = cli
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| n.client_id.clone());
+        let bind_addr = match cli {
+            Some(c) => effective_listen_ip_str(&f.listen_ip, c),
+            None => {
+                if f.listen_ip.trim().is_empty() {
+                    "0.0.0.0".to_string()
+                } else {
+                    f.listen_ip.trim().to_string()
+                }
+            }
+        };
+        let (status, message, active_conns) = if !tunnel_enabled || !f.enabled {
+            ("stopped".to_string(), String::new(), 0)
+        } else if cli.is_some_and(|c| !c.enabled) {
+            ("error".to_string(), "入口节点已禁用".to_string(), 0)
+        } else {
+            let key = (
+                ENTITY_TUNNEL_FORWARD.to_string(),
+                f.id as u64,
+                n.client_id.clone(),
+            );
+            let (st, msg) = match node_statuses.get(&key) {
+                Some(v) => (v.status.clone(), v.message.clone()),
+                None => ("pending".to_string(), String::new()),
+            };
+            let ac = state
+                .direct_tunnels
+                .live_active_conns_for_entry(f.id, &n.client_id);
+            (st, msg, ac)
+        };
+        out.push(ForwardEntryStatusView {
+            client_id: n.client_id.clone(),
+            client_name,
+            client_online: state.sessions.get(&n.client_id).is_some(),
+            bind_addr,
+            status,
+            message,
+            active_conns,
+        });
+    }
+    out
 }
 
 pub async fn list_forward_views(
@@ -513,14 +716,59 @@ pub async fn list_forward_views(
         .list_direct_tunnels()
         .await
         .map_err(|e| format!("{e}"))?;
-    let tmap: HashMap<i64, String> = tunnels.into_iter().map(|t| (t.id, t.name)).collect();
+    let all_nodes = state
+        .db
+        .list_all_direct_tunnel_nodes()
+        .await
+        .map_err(|e| format!("{e}"))?;
+    let clients = state.db.list_clients().await.map_err(|e| format!("{e}"))?;
+    let tmap: HashMap<i64, (String, bool)> = tunnels
+        .into_iter()
+        .map(|t| (t.id, (t.name, t.enabled)))
+        .collect();
+    let client_map: HashMap<&str, &ClientRow> =
+        clients.iter().map(|c| (c.id.as_str(), c)).collect();
+    let mut entries_by_tid: HashMap<i64, Vec<&DirectTunnelNodeRow>> = HashMap::new();
+    for n in &all_nodes {
+        if n.role == "entry" {
+            entries_by_tid.entry(n.tunnel_id).or_default().push(n);
+        }
+    }
+    let node_status_snap = state.direct_tunnels.node_statuses.read().await;
+    let mut prepared_entries: Vec<Vec<ForwardEntryStatusView>> = Vec::with_capacity(forwards.len());
+    for f in &forwards {
+        let tenabled = tmap.get(&f.tunnel_id).map(|(_, e)| *e).unwrap_or(false);
+        let entry_nodes = entries_by_tid
+            .get(&f.tunnel_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        prepared_entries.push(build_forward_entry_statuses(
+            state,
+            tenabled,
+            f,
+            entry_nodes,
+            &client_map,
+            &node_status_snap,
+        ));
+    }
+    drop(node_status_snap);
+
     let mut out = Vec::with_capacity(forwards.len());
-    for f in forwards {
+    for (f, entry_statuses) in forwards.into_iter().zip(prepared_entries) {
         let (pin, pout) = state.direct_tunnels.pending_traffic_of(f.id).await;
+        let (tname, tenabled) = tmap
+            .get(&f.tunnel_id)
+            .map(|(n, e)| (n.clone(), *e))
+            .unwrap_or_else(|| (String::new(), false));
+        let active_conns = if tenabled && f.enabled {
+            state.direct_tunnels.live_active_conns(f.id)
+        } else {
+            0
+        };
         out.push(DirectTunnelForwardView {
             id: f.id,
             tunnel_id: f.tunnel_id,
-            tunnel_name: tmap.get(&f.tunnel_id).cloned().unwrap_or_default(),
+            tunnel_name: tname,
             name: f.name,
             enabled: f.enabled,
             protocol: f.protocol,
@@ -535,9 +783,10 @@ pub async fn list_forward_views(
             max_conns: f.max_conns,
             bytes_in: (f.bytes_in.max(0) as u64).saturating_add(pin),
             bytes_out: (f.bytes_out.max(0) as u64).saturating_add(pout),
-            active_conns: state.direct_tunnels.live_active_conns(f.id),
+            active_conns,
             runtime_status: f.runtime_status,
             runtime_message: f.runtime_message,
+            entry_statuses,
             remark: f.remark,
             created_at: f.created_at,
             updated_at: f.updated_at,
@@ -558,15 +807,35 @@ pub async fn get_forward_view(
     else {
         return Ok(None);
     };
-    let tname = state
+    let tunnel = state.db.get_direct_tunnel(f.tunnel_id).await.ok().flatten();
+    let tname = tunnel.as_ref().map(|t| t.name.clone()).unwrap_or_default();
+    let tenabled = tunnel.as_ref().map(|t| t.enabled).unwrap_or(false);
+    let tnodes = state
         .db
-        .get_direct_tunnel(f.tunnel_id)
+        .list_direct_tunnel_nodes(f.tunnel_id)
         .await
-        .ok()
-        .flatten()
-        .map(|t| t.name)
-        .unwrap_or_default();
+        .map_err(|e| format!("{e}"))?;
+    let clients = state.db.list_clients().await.map_err(|e| format!("{e}"))?;
+    let client_map: HashMap<&str, &ClientRow> =
+        clients.iter().map(|c| (c.id.as_str(), c)).collect();
+    let entry_nodes: Vec<&DirectTunnelNodeRow> =
+        tnodes.iter().filter(|n| n.role == "entry").collect();
+    let node_status_snap = state.direct_tunnels.node_statuses.read().await;
+    let entry_statuses = build_forward_entry_statuses(
+        state,
+        tenabled,
+        &f,
+        &entry_nodes,
+        &client_map,
+        &node_status_snap,
+    );
+    drop(node_status_snap);
     let (pin, pout) = state.direct_tunnels.pending_traffic_of(f.id).await;
+    let active_conns = if tenabled && f.enabled {
+        state.direct_tunnels.live_active_conns(f.id)
+    } else {
+        0
+    };
     Ok(Some(DirectTunnelForwardView {
         id: f.id,
         tunnel_id: f.tunnel_id,
@@ -585,9 +854,10 @@ pub async fn get_forward_view(
         max_conns: f.max_conns,
         bytes_in: (f.bytes_in.max(0) as u64).saturating_add(pin),
         bytes_out: (f.bytes_out.max(0) as u64).saturating_add(pout),
-        active_conns: state.direct_tunnels.live_active_conns(f.id),
+        active_conns,
         runtime_status: f.runtime_status,
         runtime_message: f.runtime_message,
+        entry_statuses,
         remark: f.remark,
         created_at: f.created_at,
         updated_at: f.updated_at,
@@ -938,7 +1208,6 @@ struct PreparedTunnel {
     tunnel: NewDirectTunnel,
     nodes: Vec<NewDirectTunnelNode>,
     affected_clients: Vec<String>,
-    removed_clients: Vec<String>,
 }
 
 async fn validate_and_prepare_tunnel(
@@ -1199,7 +1468,7 @@ async fn validate_and_prepare_tunnel(
         });
     }
 
-    // 3. 若隧道编辑新增了 entry 节点，复核全部既有转发规则的端口范围与跨表冲突（R3.2）
+    // 3. 若隧道编辑新增了 entry 节点，复核全部既有转发规则的端口范围、跨表冲突及同隧道既有规则互冲突（R1.2 / B-3）
     if !existing_forwards.is_empty() {
         let old_entries: HashSet<&str> = existing_nodes
             .iter()
@@ -1220,36 +1489,75 @@ async fn validate_and_prepare_tunnel(
                     ),
                 )
             })?;
-            let occupied = state
+            let mut occupied = state
                 .db
                 .list_client_occupied_ports(&cli.id, existing_tunnel_id, None, None)
                 .await
                 .map_err(|e| (500, format!("{e}")))?;
+            let mut range_errors: Vec<String> = Vec::new();
+            let mut conflict_errors: Vec<String> = Vec::new();
             for f in existing_forwards {
                 if !range_set.allows_manual(f.listen_port) {
-                    return Err((
-                        4107,
-                        format!(
-                            "新入口节点 {} 端口范围({})不允许既有转发规则 {} 的端口 {}",
-                            cli.name, cli.port_range, f.name, f.listen_port
-                        ),
-                    ));
+                    range_errors.push(format!("{}(:{})", f.name, f.listen_port));
                 }
                 let lip = effective_listen_ip(&f.listen_ip, cli).map_err(|e| (4102, e))?;
+                let lip_str = effective_listen_ip_str(&f.listen_ip, cli);
                 let l4s: &[&str] = match f.protocol.as_str() {
                     "tcp" => &["tcp"],
                     "udp" => &["udp"],
                     _ => &["tcp", "udp"],
                 };
                 if let Some(msg) = has_port_conflict(&occupied, l4s, lip, f.listen_port) {
-                    return Err((
-                        4108,
-                        format!(
-                            "新入口节点 {} 与既有转发规则 {} 冲突: {msg}",
-                            cli.name, f.name
-                        ),
-                    ));
+                    conflict_errors.push(format!("{}(:{}): {msg}", f.name, f.listen_port));
                 }
+                for &p in l4s {
+                    occupied.push(OccupiedPort {
+                        proto: p.to_string(),
+                        bind_ip: lip_str.clone(),
+                        port: f.listen_port,
+                        source: format!("direct_forward:{}", f.name),
+                    });
+                }
+            }
+            if !conflict_errors.is_empty() {
+                let preview = conflict_errors
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("；");
+                let suffix = if conflict_errors.len() > 5 {
+                    format!("（共 {} 条冲突）", conflict_errors.len())
+                } else {
+                    String::new()
+                };
+                return Err((
+                    4108,
+                    format!(
+                        "新入口节点 {} 与既有转发规则端口冲突: {preview}{suffix}",
+                        cli.name
+                    ),
+                ));
+            }
+            if !range_errors.is_empty() {
+                let preview = range_errors
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let suffix = if range_errors.len() > 5 {
+                    format!(" 等共 {} 条", range_errors.len())
+                } else {
+                    String::new()
+                };
+                return Err((
+                    4107,
+                    format!(
+                        "新入口节点 {} 端口范围({})不允许既有转发规则: {preview}{suffix}",
+                        cli.name, cli.port_range
+                    ),
+                ));
             }
         }
     }
@@ -1280,7 +1588,6 @@ async fn validate_and_prepare_tunnel(
         },
         nodes: prepared_nodes,
         affected_clients: affected_set.into_iter().collect(),
-        removed_clients,
     })
 }
 
@@ -1876,15 +2183,15 @@ pub async fn update_tunnel(
     }
     let _cli_g = lock_clients(state, &lock_cids).await;
 
-    if state
+    let Some(old_tunnel) = state
         .db
         .get_direct_tunnel(id)
         .await
         .map_err(|e| (500, format!("{e}")))?
-        .is_none()
-    {
+    else {
         return Err((4104, "隧道不存在".into()));
-    }
+    };
+    let was_enabled = old_tunnel.enabled;
     let existing_forwards = state
         .db
         .list_direct_forwards(Some(id))
@@ -1905,18 +2212,30 @@ pub async fn update_tunnel(
     for cid in &prep.affected_clients {
         state.bump_cfg_gen(cid);
     }
-    // 仅清理本隧道的旧状态缓存（按本隧道实体精确清理，绝不跨隧道按 client_id 误清）
+    let old_entry_set: HashSet<&str> = existing_nodes
+        .iter()
+        .filter(|n| n.role == "entry")
+        .map(|n| n.client_id.as_str())
+        .collect();
+    let new_entry_set: HashSet<&str> = prep
+        .nodes
+        .iter()
+        .filter(|n| n.role == "entry")
+        .map(|n| n.client_id.as_str())
+        .collect();
+    let entries_changed = old_entry_set != new_entry_set;
+    // 仅清理本隧道的旧状态缓存（按 new_entry_set 精确清理，同时覆盖入口摘除与 entry->middle/exit 角色迁移）
     {
         let old_node_ids: HashSet<u64> = existing_nodes.iter().map(|n| n.id as u64).collect();
         let fwd_ids: HashSet<u64> = existing_forwards.iter().map(|f| f.id as u64).collect();
-        let removed_set: HashSet<&str> = prep.removed_clients.iter().map(String::as_str).collect();
         let tunnel_disabled = !prep.tunnel.enabled;
         let mut st = state.direct_tunnels.node_statuses.write().await;
         st.retain(|(et, eid, cid), _| match et.as_str() {
             ENTITY_RELAY_LISTENER => !old_node_ids.contains(eid),
             ENTITY_TUNNEL_ROUTE => (*eid >> 4) != id as u64,
             ENTITY_TUNNEL_FORWARD => {
-                !(fwd_ids.contains(eid) && (tunnel_disabled || removed_set.contains(cid.as_str())))
+                !(fwd_ids.contains(eid)
+                    && (tunnel_disabled || !new_entry_set.contains(cid.as_str())))
             }
             _ => true,
         });
@@ -1925,12 +2244,20 @@ pub async fn update_tunnel(
         for f in &existing_forwards {
             state
                 .direct_tunnels
-                .active_conns_live
-                .retain(|(fid, _), _| *fid != f.id);
+                .clear_active_conns_for_forward(&state.metrics, id, f.id);
             let _ = state
                 .db
                 .update_direct_forward_runtime(f.id, "stopped", "")
                 .await;
+        }
+    } else if entries_changed {
+        for f in &existing_forwards {
+            state.direct_tunnels.clear_active_conns_for_forward_clients(
+                &state.metrics,
+                id,
+                f.id,
+                |cid| !new_entry_set.contains(cid),
+            );
         }
     }
     drop(_cli_g);
@@ -1941,6 +2268,13 @@ pub async fn update_tunnel(
         state.db.list_direct_tunnel_nodes(id).await,
         state.db.list_direct_forwards(Some(id)).await,
     ) {
+        // 推送前先同步重聚转发与隧道状态（确保新增入口或 false->true 启用时 DB 与 entry_statuses 严格对齐）
+        if t.enabled && (entries_changed || !was_enabled) {
+            for f in &forwards {
+                aggregate_forward_status(state, f.id, &nodes).await;
+            }
+            aggregate_tunnel_status(state, id).await;
+        }
         push_tunnel_rollout(state, &t, &nodes, &forwards, &existing_nodes, &revs).await;
     }
     state
@@ -2000,12 +2334,11 @@ pub async fn set_tunnel_enabled(
         });
     }
     if !enabled {
-        // 停用隧道时同步把名下转发规则运行时状态置为 stopped（不改 enabled 位）并清理活跃连接计数
+        // 停用隧道时同步把名下转发规则运行时状态置为 stopped（不改 enabled 位）并清理活跃连接计数与 Prometheus gauge
         for f in &forwards {
             state
                 .direct_tunnels
-                .active_conns_live
-                .retain(|(fid, _), _| *fid != f.id);
+                .clear_active_conns_for_forward(&state.metrics, id, f.id);
             let _ = state
                 .db
                 .update_direct_forward_runtime(f.id, "stopped", "")
@@ -2015,6 +2348,12 @@ pub async fn set_tunnel_enabled(
     drop(_cli_g);
 
     if let Ok(Some(t)) = state.db.get_direct_tunnel(id).await {
+        if enabled {
+            for f in &forwards {
+                aggregate_forward_status(state, f.id, &nodes).await;
+            }
+            aggregate_tunnel_status(state, id).await;
+        }
         push_tunnel_rollout(state, &t, &nodes, &forwards, &[], &revs).await;
     }
     state
@@ -2601,7 +2940,22 @@ async fn allocate_or_check_forward_port(
     // 自动分配：求全部入口节点的有效端口范围交集
     let common = PortRangeSet::intersect_for_auto(&ranges);
     if common.is_empty() {
-        return Err((4209, "入口节点端口范围无交集，无法自动分配端口".into()));
+        let details = entry_clients
+            .iter()
+            .map(|c| {
+                let r = if c.port_range.trim().is_empty() {
+                    "默认(10000-60000)"
+                } else {
+                    c.port_range.trim()
+                };
+                format!("{}({})", c.name, r)
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+        return Err((
+            4209,
+            format!("入口节点端口范围无交集，无法自动分配端口: {details}"),
+        ));
     }
     let mode = mode_override
         .filter(|m| matches!(*m, "sequential" | "random"))
@@ -2768,6 +3122,11 @@ pub async fn create_forward(
     drop(_port_g);
 
     if let Ok(Some(row)) = state.db.get_direct_forward(fid).await {
+        if tunnel.enabled && row.enabled && entries.iter().any(|c| !c.enabled) {
+            if let Ok(tnodes) = state.db.list_direct_tunnel_nodes(row.tunnel_id).await {
+                aggregate_forward_status(state, row.id, &tnodes).await;
+            }
+        }
         push_single_forward(state, &tunnel, &row, &entries, &revs).await;
     }
     state
@@ -2914,6 +3273,21 @@ pub async fn update_forward(
         let mut st = state.direct_tunnels.node_statuses.write().await;
         st.retain(|(et, eid, _), _| !(et == ENTITY_TUNNEL_FORWARD && *eid == id as u64));
     }
+    if old_row.tunnel_id != req.tunnel_id {
+        // 跨隧道迁移：清空全部入口（含同时属于新旧隧道的共享入口）的活跃连接镜像，并移除旧 (old_tid, id) 指标序列；
+        // 若目标规则或目标隧道为停用状态，无需再为目标创建零值序列
+        state
+            .direct_tunnels
+            .active_conns_live
+            .retain(|(fid, _), _| *fid != id);
+        state
+            .metrics
+            .remove_direct_forward_metrics(old_row.tunnel_id, id);
+    } else if !upd.enabled || !tunnel.enabled {
+        state
+            .direct_tunnels
+            .clear_active_conns_for_forward(&state.metrics, req.tunnel_id, id);
+    }
     drop(_cli_g);
     drop(_port_g);
 
@@ -2926,6 +3300,11 @@ pub async fn update_forward(
         }
     }
     if let Ok(Some(row)) = state.db.get_direct_forward(id).await {
+        if tunnel.enabled && row.enabled && new_entries.iter().any(|c| !c.enabled) {
+            if let Ok(tnodes) = state.db.list_direct_tunnel_nodes(row.tunnel_id).await {
+                aggregate_forward_status(state, row.id, &tnodes).await;
+            }
+        }
         push_single_forward(state, &tunnel, &row, &new_entries, &revs).await;
     }
     get_forward_view(state, id)
@@ -2962,12 +3341,16 @@ pub async fn set_forward_enabled(
     if !enabled {
         state
             .direct_tunnels
-            .active_conns_live
-            .retain(|(fid, _), _| *fid != id);
+            .clear_active_conns_for_forward(&state.metrics, fwd.tunnel_id, id);
     }
     drop(_cli_g);
 
     if let Ok(Some(row)) = state.db.get_direct_forward(id).await {
+        if tunnel.enabled && row.enabled && entries.iter().any(|c| !c.enabled) {
+            if let Ok(tnodes) = state.db.list_direct_tunnel_nodes(row.tunnel_id).await {
+                aggregate_forward_status(state, row.id, &tnodes).await;
+            }
+        }
         push_single_forward(state, &tunnel, &row, &entries, &revs).await;
     }
     Ok(())
@@ -3012,10 +3395,19 @@ pub async fn reallocate_forward_port(
         let mut st = state.direct_tunnels.node_statuses.write().await;
         st.retain(|(et, eid, _), _| !(et == ENTITY_TUNNEL_FORWARD && *eid == id as u64));
     }
+    // 换口重建监听：清零旧端口残留活跃连接镜像与 Prometheus gauge
+    state
+        .direct_tunnels
+        .clear_active_conns_for_forward(&state.metrics, fwd.tunnel_id, id);
     drop(_cli_g);
     drop(_port_g);
 
     if let Ok(Some(row)) = state.db.get_direct_forward(id).await {
+        if tunnel.enabled && row.enabled && entries.iter().any(|c| !c.enabled) {
+            if let Ok(tnodes) = state.db.list_direct_tunnel_nodes(row.tunnel_id).await {
+                aggregate_forward_status(state, row.id, &tnodes).await;
+            }
+        }
         push_single_forward(state, &tunnel, &row, &entries, &revs).await;
     }
     get_forward_view(state, id)
@@ -3268,8 +3660,7 @@ pub async fn on_client_changed(state: &Arc<AppState>, client_id: &str, disabled_
     if disabled_now {
         state
             .direct_tunnels
-            .active_conns_live
-            .retain(|(_, cid), _| cid != client_id);
+            .clear_active_conns_for_client(&state.metrics, client_id);
     }
     for tid in tids {
         let Ok(Some(t)) = state.db.get_direct_tunnel(tid).await else {
@@ -3295,15 +3686,22 @@ pub async fn on_client_changed(state: &Arc<AppState>, client_id: &str, disabled_
                 }
             }
         }
-        // 清理本隧道旧节点状态缓存（禁用/启用/网络变更后重新按实况聚合）
+        // 清理本隧道旧节点状态缓存（含该客户端名下 ENTITY_TUNNEL_FORWARD，确保禁用/启用/网络变更后与 entry_statuses 严格一致）
         {
             let node_ids: HashSet<u64> = tnodes.iter().map(|n| n.id as u64).collect();
+            let fwd_ids: HashSet<u64> = forwards.iter().map(|f| f.id as u64).collect();
             let mut st = state.direct_tunnels.node_statuses.write().await;
-            st.retain(|(et, eid, _), _| match et.as_str() {
+            st.retain(|(et, eid, cid), _| match et.as_str() {
                 ENTITY_RELAY_LISTENER => !node_ids.contains(eid),
                 ENTITY_TUNNEL_ROUTE => (*eid >> 4) != tid as u64,
+                ENTITY_TUNNEL_FORWARD => !(fwd_ids.contains(eid) && cid == client_id),
                 _ => true,
             });
+        }
+        // 先于 rollout 立即收敛 DB 运行态，减少与并发 on_apply_result 竞态并确保禁用客户端立即同步为 error
+        aggregate_tunnel_status(state, tid).await;
+        for f in &forwards {
+            aggregate_forward_status(state, f.id, &tnodes).await;
         }
         if disabled_now {
             let my_rev = rev_for(&revs, client_id);
@@ -3351,7 +3749,6 @@ pub async fn on_client_changed(state: &Arc<AppState>, client_id: &str, disabled_
         }
         // 推送最新收敛配置（含 allow_private_egress 撤权、IP/listen_ip 变更、禁用摘除或启用恢复）
         push_tunnel_rollout(state, &t, &tnodes, &forwards, &[], &revs).await;
-        aggregate_tunnel_status(state, tid).await;
     }
 }
 
@@ -3581,6 +3978,19 @@ async fn record_node_status(
     );
 }
 
+fn format_node_attributed_msg(client_name: &str, raw_msg: &str) -> String {
+    let trimmed = raw_msg.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let prefix = format!("[{client_name}] ");
+    if trimmed.starts_with(&prefix) {
+        trimmed.to_string()
+    } else {
+        format!("{prefix}{trimmed}")
+    }
+}
+
 async fn aggregate_tunnel_status(state: &AppState, tunnel_id: i64) {
     let Ok(Some(tunnel)) = state.db.get_direct_tunnel(tunnel_id).await else {
         return;
@@ -3598,42 +4008,27 @@ async fn aggregate_tunnel_status(state: &AppState, tunnel_id: i64) {
         let g = state.direct_tunnels.node_statuses.read().await;
         let mut worst_status = "running".to_string();
         let mut worst_msg = String::new();
+        // 按节点（client_id）粒度合并（middle 同时有 listener + route 时只计 1 个节点），并统计处于最高异常严重级的去重节点数
+        let mut worst_bad_clients: HashSet<&str> = HashSet::new();
         for n in &nodes {
-            // 若参与节点本身已禁用，显式计入 error，防止上游 ApplyResult(ok=true) 将残缺隧道覆写回 running
-            if let Some(cli) = client_map.get(n.client_id.as_str()) {
-                if !cli.enabled {
-                    if status_severity("error") > status_severity(&worst_status) {
-                        worst_status = "error".to_string();
-                        worst_msg = format!("参与节点 {} 已禁用", cli.name);
-                    }
-                    continue;
+            let cli = client_map.get(n.client_id.as_str()).copied();
+            let cname = cli.map(|c| c.name.as_str()).unwrap_or(n.client_id.as_str());
+            let (node_st, node_raw_msg) = compute_node_runtime_status(true, n, cli, &g);
+            let node_sev = status_severity(&node_st);
+            let cur_sev = status_severity(&worst_status);
+            if node_sev > cur_sev {
+                worst_status = node_st;
+                worst_msg = format_node_attributed_msg(cname, &node_raw_msg);
+                worst_bad_clients.clear();
+                if node_sev >= 3 {
+                    worst_bad_clients.insert(n.client_id.as_str());
                 }
+            } else if node_sev == cur_sev && node_sev >= 3 {
+                worst_bad_clients.insert(n.client_id.as_str());
             }
-            let mut keys = Vec::new();
-            if n.role == "middle" || n.role == "exit" {
-                keys.push((
-                    ENTITY_RELAY_LISTENER.to_string(),
-                    n.id as u64,
-                    n.client_id.clone(),
-                ));
-            }
-            if n.role == "entry" || n.role == "middle" {
-                keys.push((
-                    ENTITY_TUNNEL_ROUTE.to_string(),
-                    route_id_for(tunnel_id, n.hop_index),
-                    n.client_id.clone(),
-                ));
-            }
-            for key in keys {
-                let (st, msg) = match g.get(&key) {
-                    Some(v) => (v.status.as_str(), v.message.as_str()),
-                    None => ("pending", ""),
-                };
-                if status_severity(st) > status_severity(&worst_status) {
-                    worst_status = st.to_string();
-                    worst_msg = msg.to_string();
-                }
-            }
+        }
+        if worst_bad_clients.len() > 1 && !worst_msg.is_empty() {
+            worst_msg.push_str(&format!("（共 {} 个节点异常）", worst_bad_clients.len()));
         }
         (worst_status, worst_msg)
     };
@@ -3670,29 +4065,38 @@ async fn aggregate_forward_status(
         let g = state.direct_tunnels.node_statuses.read().await;
         let mut worst_status = "running".to_string();
         let mut worst_msg = String::new();
+        let mut worst_bad_entries: HashSet<&str> = HashSet::new();
         for n in tunnel_nodes.iter().filter(|n| n.role == "entry") {
-            if let Some(cli) = client_map.get(n.client_id.as_str()) {
-                if !cli.enabled {
-                    if status_severity("error") > status_severity(&worst_status) {
-                        worst_status = "error".to_string();
-                        worst_msg = format!("入口节点 {} 已禁用", cli.name);
-                    }
-                    continue;
+            let cli = client_map.get(n.client_id.as_str()).copied();
+            let cname = cli.map(|c| c.name.as_str()).unwrap_or(n.client_id.as_str());
+            let (entry_st, entry_raw_msg) = if cli.is_some_and(|c| !c.enabled) {
+                ("error", "入口节点已禁用")
+            } else {
+                let key = (
+                    ENTITY_TUNNEL_FORWARD.to_string(),
+                    forward_id as u64,
+                    n.client_id.clone(),
+                );
+                match g.get(&key) {
+                    Some(v) => (v.status.as_str(), v.message.as_str()),
+                    None => ("pending", ""),
                 }
-            }
-            let key = (
-                ENTITY_TUNNEL_FORWARD.to_string(),
-                forward_id as u64,
-                n.client_id.clone(),
-            );
-            let (st, msg) = match g.get(&key) {
-                Some(v) => (v.status.as_str(), v.message.as_str()),
-                None => ("pending", ""),
             };
-            if status_severity(st) > status_severity(&worst_status) {
-                worst_status = st.to_string();
-                worst_msg = msg.to_string();
+            let sev = status_severity(entry_st);
+            let cur_sev = status_severity(&worst_status);
+            if sev > cur_sev {
+                worst_status = entry_st.to_string();
+                worst_msg = format_node_attributed_msg(cname, entry_raw_msg);
+                worst_bad_entries.clear();
+                if sev >= 3 {
+                    worst_bad_entries.insert(n.client_id.as_str());
+                }
+            } else if sev == cur_sev && sev >= 3 {
+                worst_bad_entries.insert(n.client_id.as_str());
             }
+        }
+        if worst_bad_entries.len() > 1 && !worst_msg.is_empty() {
+            worst_msg.push_str(&format!("（共 {} 个入口异常）", worst_bad_entries.len()));
         }
         (worst_status, worst_msg)
     };
@@ -3716,7 +4120,7 @@ pub async fn on_traffic_report(state: &AppState, sess: &Session, report: TunnelT
         );
         return;
     }
-    // 校验属主：仅接受该客户端作为 entry 节点的隧道名下 forward_id
+    // 预筛候选隧道（不持 serial_lock，后续按 tunnel_id 升序拿 tunnel_locks 严守全局锁序，防并发变更后在途上报回灌僵尸指标）
     let Ok(my_nodes) = state
         .db
         .list_direct_tunnel_nodes_for_client(&sess.client_id)
@@ -3724,21 +4128,54 @@ pub async fn on_traffic_report(state: &AppState, sess: &Session, report: TunnelT
     else {
         return;
     };
-    let entry_tids: HashSet<i64> = my_nodes
+    let cand_tids: Vec<i64> = my_nodes
         .iter()
         .filter(|n| n.role == "entry")
         .map(|n| n.tunnel_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    if entry_tids.is_empty() {
+    if cand_tids.is_empty() {
         return;
     }
 
-    // 按该客户端作为 entry 的隧道批量拉取 forward_id -> tunnel_id 映射，消除逐条 N+1 查询
+    let _tun_g = state.direct_tunnels.lock_tunnels(&cand_tids).await;
+    // 锁内复核客户端启用态（防止客户端已禁用但控制面未断时在途上报回写 active_conns_live）
+    let client_enabled = state
+        .db
+        .get_client(&sess.client_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|c| c.enabled)
+        .unwrap_or(false);
+    if !client_enabled {
+        return;
+    }
+
+    // 锁内复核各候选隧道启用态、入口属主与转发规则启用态
     let mut owned_fwds: HashMap<i64, i64> = HashMap::new();
-    for tid in &entry_tids {
-        if let Ok(list) = state.db.list_direct_forwards(Some(*tid)).await {
+    for &tid in &cand_tids {
+        let Ok(Some(t)) = state.db.get_direct_tunnel(tid).await else {
+            continue;
+        };
+        if !t.enabled {
+            continue;
+        }
+        let Ok(tnodes) = state.db.list_direct_tunnel_nodes(tid).await else {
+            continue;
+        };
+        if !tnodes
+            .iter()
+            .any(|n| n.role == "entry" && n.client_id == sess.client_id)
+        {
+            continue;
+        }
+        if let Ok(list) = state.db.list_direct_forwards(Some(tid)).await {
             for f in list {
-                owned_fwds.insert(f.id, f.tunnel_id);
+                if f.enabled {
+                    owned_fwds.insert(f.id, f.tunnel_id);
+                }
             }
         }
     }
@@ -3750,7 +4187,7 @@ pub async fn on_traffic_report(state: &AppState, sess: &Session, report: TunnelT
             warn!(
                 client = %sess.client_id,
                 forward_id = fid,
-                "traffic report for non-owned direct forward; ignored"
+                "traffic report for non-owned or disabled direct forward; ignored"
             );
             continue;
         };
@@ -3762,6 +4199,12 @@ pub async fn on_traffic_report(state: &AppState, sess: &Session, report: TunnelT
 
     let epochs = state.direct_tunnels.reset_epochs.lock().await;
     let mut buf = state.direct_tunnels.traffic_buffer.lock().await;
+    // 写入活跃连接镜像前复核当前会话是否仍活跃（防止与 on_session_down 清理并发交错写活已下线会话的 gauge）；
+    // bytes_in/bytes_out 属已发生的流量增量，照常累计。
+    let is_live_session = state
+        .sessions
+        .get(&sess.client_id)
+        .is_some_and(|cur| cur.session_id == sess.session_id);
     for (fid, tid, di, do_, ac) in verified {
         let cur_epoch = epochs.get(&fid).copied().unwrap_or(0);
         let entry = buf.entry(fid).or_insert(TrafficPending {
@@ -3777,15 +4220,17 @@ pub async fn on_traffic_report(state: &AppState, sess: &Session, report: TunnelT
         entry.delta_in = entry.delta_in.saturating_add(di);
         entry.delta_out = entry.delta_out.saturating_add(do_);
 
-        state
-            .direct_tunnels
-            .active_conns_live
-            .insert((fid, sess.client_id.clone()), ac);
-        let total_active = state.direct_tunnels.live_active_conns(fid);
         state.metrics.count_direct_forward_bytes(tid, fid, di, do_);
-        state
-            .metrics
-            .set_direct_forward_active_conns(tid, fid, total_active);
+        if is_live_session {
+            state
+                .direct_tunnels
+                .active_conns_live
+                .insert((fid, sess.client_id.clone()), (tid, ac));
+            let total_active = state.direct_tunnels.live_active_conns(fid);
+            state
+                .metrics
+                .set_direct_forward_active_conns(tid, fid, total_active);
+        }
     }
 }
 
@@ -4970,5 +5415,665 @@ mod tests {
         assert_eq!(res.nodes[0].results[0].rtt_ms, Some(8));
         assert_eq!(res.nodes[0].results[0].handshake_ms, Some(32));
         assert_eq!(res.nodes[1].results.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn multi_entry_status_views_attribution_and_cleanup_paths() {
+        let state = test_state().await;
+        seed_client(
+            &state,
+            "en-a",
+            "entry-a",
+            "198.51.100.1",
+            "20000-20020",
+            "sequential",
+            false,
+        )
+        .await;
+        seed_client(
+            &state,
+            "en-b",
+            "entry-b",
+            "198.51.100.2",
+            "20010-20030",
+            "sequential",
+            false,
+        )
+        .await;
+        seed_client(
+            &state,
+            "ex-1",
+            "exit-1",
+            "198.51.100.9",
+            "30000-30010",
+            "sequential",
+            true,
+        )
+        .await;
+
+        let t = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-multi-entry".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "en-a".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                    TunnelNodeInput {
+                        client_id: "en-b".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "round".into(),
+                        priority: 100,
+                    },
+                    TunnelNodeInput {
+                        client_id: "ex-1".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 30001,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+        // 自动分配端口须落在两入口交集 20010-20020 的最小端口 20010
+        let f = create_forward(
+            &state,
+            UpsertForwardReq {
+                tunnel_id: t.id,
+                name: "fwd-multi".into(),
+                enabled: true,
+                protocol: "tcp".into(),
+                listen_ip: String::new(),
+                listen_port: 0,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.listen_port, 20010);
+        assert_eq!(f.entry_statuses.len(), 2);
+        assert!(f.entry_statuses.iter().all(|e| e.status == "pending"));
+
+        // 模拟 en-a 回报 running，en-b 回报 bind_error
+        let (tx_a, _rx_a) = tokio::sync::mpsc::channel(8);
+        let (tx_b, _rx_b) = tokio::sync::mpsc::channel(8);
+        let sess_a = Session::new_with_meta(
+            "en-a".into(),
+            "sa".into(),
+            1,
+            tokio_util::sync::CancellationToken::new(),
+            tx_a,
+            vec!["direct_tunnel".into()],
+            vec![],
+        );
+        let sess_b = Session::new_with_meta(
+            "en-b".into(),
+            "sb".into(),
+            2,
+            tokio_util::sync::CancellationToken::new(),
+            tx_b,
+            vec!["direct_tunnel".into()],
+            vec![],
+        );
+        state.sessions.register(sess_a.clone());
+        state.sessions.register(sess_b.clone());
+
+        on_apply_result(
+            &state,
+            &sess_a,
+            &ApplyResult {
+                revision: 2,
+                ok: true,
+                service_id: Some(f.id as u64),
+                entity: Some(ENTITY_TUNNEL_FORWARD.into()),
+                error: None,
+            },
+        )
+        .await;
+        on_apply_result(
+            &state,
+            &sess_b,
+            &ApplyResult {
+                revision: 2,
+                ok: false,
+                service_id: Some(f.id as u64),
+                entity: Some(ENTITY_TUNNEL_FORWARD.into()),
+                error: Some(rh_protocol::message::ApplyError {
+                    service_id: Some(f.id as u64),
+                    entity: Some(ENTITY_TUNNEL_FORWARD.into()),
+                    reason: "bind failed: address already in use".into(),
+                }),
+            },
+        )
+        .await;
+
+        // 上报两入口活跃连接与流量，校验求和与每入口明细
+        on_traffic_report(
+            &state,
+            &sess_a,
+            TunnelTrafficReport {
+                seq: 1,
+                items: vec![rh_protocol::ForwardTrafficDelta {
+                    forward_id: f.id as u64,
+                    delta_in: 1000,
+                    delta_out: 2000,
+                    active_conns: 3,
+                }],
+            },
+        )
+        .await;
+        on_traffic_report(
+            &state,
+            &sess_b,
+            TunnelTrafficReport {
+                seq: 1,
+                items: vec![rh_protocol::ForwardTrafficDelta {
+                    forward_id: f.id as u64,
+                    delta_in: 500,
+                    delta_out: 700,
+                    active_conns: 4,
+                }],
+            },
+        )
+        .await;
+
+        let fv = get_forward_view(&state, f.id).await.unwrap().unwrap();
+        assert_eq!(fv.runtime_status, "bind_error");
+        assert!(fv.runtime_message.starts_with("[entry-b] "));
+        assert_eq!(fv.active_conns, 7);
+        assert_eq!(fv.bytes_in, 1500);
+        assert_eq!(fv.bytes_out, 2700);
+        let ea = fv
+            .entry_statuses
+            .iter()
+            .find(|e| e.client_id == "en-a")
+            .unwrap();
+        let eb = fv
+            .entry_statuses
+            .iter()
+            .find(|e| e.client_id == "en-b")
+            .unwrap();
+        assert_eq!(ea.status, "running");
+        assert_eq!(ea.active_conns, 3);
+        assert_eq!(eb.status, "bind_error");
+        assert_eq!(eb.active_conns, 4);
+
+        // 入口 b 断线清理活跃连接，仅保留入口 a 的 3，且不篡改 node_statuses
+        state.sessions.remove_if_current("en-b", &sess_b);
+        on_client_disconnected(&state, "en-b");
+        let fv_after_dc = get_forward_view(&state, f.id).await.unwrap().unwrap();
+        assert_eq!(fv_after_dc.active_conns, 3);
+        assert_eq!(
+            fv_after_dc
+                .entry_statuses
+                .iter()
+                .find(|e| e.client_id == "en-b")
+                .unwrap()
+                .status,
+            "bind_error"
+        );
+        // 已下线会话 en-b 的在途上报：字节增量照常累计，但不得写活 active_conns_live（回归 A-1）
+        on_traffic_report(
+            &state,
+            &sess_b,
+            TunnelTrafficReport {
+                seq: 2,
+                items: vec![rh_protocol::ForwardTrafficDelta {
+                    forward_id: f.id as u64,
+                    delta_in: 10,
+                    delta_out: 10,
+                    active_conns: 9,
+                }],
+            },
+        )
+        .await;
+        assert_eq!(state.direct_tunnels.live_active_conns(f.id), 3);
+
+        // 重新上线 en-b 并上报活跃连接 5，然后热编辑隧道摘除 en-b -> 应立即清零 en-b 活跃连接并将规则状态收敛回 running
+        state.sessions.register(sess_b.clone());
+        on_traffic_report(
+            &state,
+            &sess_b,
+            TunnelTrafficReport {
+                seq: 3,
+                items: vec![rh_protocol::ForwardTrafficDelta {
+                    forward_id: f.id as u64,
+                    delta_in: 10,
+                    delta_out: 10,
+                    active_conns: 5,
+                }],
+            },
+        )
+        .await;
+        assert_eq!(state.direct_tunnels.live_active_conns(f.id), 8);
+
+        update_tunnel(
+            &state,
+            t.id,
+            UpsertTunnelReq {
+                name: "dt-multi-entry".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "en-a".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                    TunnelNodeInput {
+                        client_id: "ex-1".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 30001,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+        let fv_after_rm = get_forward_view(&state, f.id).await.unwrap().unwrap();
+        assert_eq!(fv_after_rm.runtime_status, "running");
+        assert_eq!(fv_after_rm.active_conns, 3);
+        assert_eq!(fv_after_rm.entry_statuses.len(), 1);
+
+        // 已摘除的 en-b 若有在途流量上报，必须被锁内复核忽略，不得回灌 active_conns
+        on_traffic_report(
+            &state,
+            &sess_b,
+            TunnelTrafficReport {
+                seq: 3,
+                items: vec![rh_protocol::ForwardTrafficDelta {
+                    forward_id: f.id as u64,
+                    delta_in: 9999,
+                    delta_out: 9999,
+                    active_conns: 99,
+                }],
+            },
+        )
+        .await;
+        assert_eq!(state.direct_tunnels.live_active_conns(f.id), 3);
+
+        // 禁用 en-a 后调用 on_client_changed -> 转发主状态与 entry_statuses 必须同步变为 error 且 active_conns=0
+        state.db.set_client_enabled("en-a", false).await.unwrap();
+        on_client_changed(&state, "en-a", true).await;
+        let fv_disabled = get_forward_view(&state, f.id).await.unwrap().unwrap();
+        assert_eq!(fv_disabled.runtime_status, "error");
+        assert!(fv_disabled.runtime_message.contains("[entry-a]"));
+        assert_eq!(fv_disabled.active_conns, 0);
+        assert_eq!(fv_disabled.entry_statuses[0].status, "error");
+        assert_eq!(fv_disabled.entry_statuses[0].active_conns, 0);
+
+        // 客户端禁用期间在途上报必须被拦截，不得回灌 active_conns
+        on_traffic_report(
+            &state,
+            &sess_a,
+            TunnelTrafficReport {
+                seq: 4,
+                items: vec![rh_protocol::ForwardTrafficDelta {
+                    forward_id: f.id as u64,
+                    delta_in: 123,
+                    delta_out: 456,
+                    active_conns: 12,
+                }],
+            },
+        )
+        .await;
+        assert_eq!(state.direct_tunnels.live_active_conns(f.id), 0);
+
+        // 含已禁用入口的启用隧道下新建转发规则 -> runtime_status 必须即时收敛为 error 与 entry_statuses 一致（回归 B-1）
+        let f_with_disabled_entry = create_forward(
+            &state,
+            UpsertForwardReq {
+                tunnel_id: t.id,
+                name: "fwd-disabled-entry".into(),
+                enabled: true,
+                protocol: "tcp".into(),
+                listen_ip: String::new(),
+                listen_port: 20011,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(f_with_disabled_entry.runtime_status, "error");
+        assert!(f_with_disabled_entry.runtime_message.contains("[entry-a]"));
+        assert_eq!(f_with_disabled_entry.entry_statuses[0].status, "error");
+    }
+
+    #[tokio::test]
+    async fn adding_new_entry_detects_intra_tunnel_forward_conflicts_and_disjoint_ranges() {
+        let state = test_state().await;
+        seed_client(
+            &state,
+            "en-1",
+            "entry-1",
+            "198.51.100.1",
+            "20000-20010",
+            "sequential",
+            false,
+        )
+        .await;
+        state
+            .db
+            .update_client_network(
+                "en-1",
+                &ClientNetworkUpdate {
+                    listen_ip: Some("127.0.0.1".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        seed_client(
+            &state,
+            "en-wild",
+            "entry-wild",
+            "198.51.100.2",
+            "20000-20010",
+            "sequential",
+            false,
+        )
+        .await; // 默认 listen_ip = 0.0.0.0
+        seed_client(
+            &state,
+            "en-disjoint",
+            "entry-disjoint",
+            "198.51.100.3",
+            "30000-30010",
+            "sequential",
+            false,
+        )
+        .await;
+        seed_client(
+            &state,
+            "ex-1",
+            "exit-1",
+            "198.51.100.9",
+            "40000-40010",
+            "sequential",
+            true,
+        )
+        .await;
+
+        let t = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-conflict-check".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "en-1".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                    TunnelNodeInput {
+                        client_id: "ex-1".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 40001,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+        // 在 en-1(listen_ip=127.0.0.1) 上两条规则共用端口 20005 但不同 IP 合法
+        create_forward(
+            &state,
+            UpsertForwardReq {
+                tunnel_id: t.id,
+                name: "f-default".into(),
+                enabled: true,
+                protocol: "tcp".into(),
+                listen_ip: String::new(),
+                listen_port: 20005,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        create_forward(
+            &state,
+            UpsertForwardReq {
+                tunnel_id: t.id,
+                name: "f-specific".into(),
+                enabled: true,
+                protocol: "tcp".into(),
+                listen_ip: "127.0.0.2".into(),
+                listen_port: 20005,
+                remote_addrs: vec!["93.184.216.35:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // 新增默认 0.0.0.0 的 en-wild 时，f-default(0.0.0.0:20005) 与 f-specific(127.0.0.2:20005) 必然互冲突 -> 必须返回 4108
+        let err = update_tunnel(
+            &state,
+            t.id,
+            UpsertTunnelReq {
+                name: "dt-conflict-check".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "en-1".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                    TunnelNodeInput {
+                        client_id: "en-wild".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                    TunnelNodeInput {
+                        client_id: "ex-1".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 40001,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, 4108, "expected 4108 conflict, got: {err:?}");
+
+        // 停用隧道下创建自动端口转发规则，DB 初始状态须为 stopped（与 entry_statuses 一致）
+        let t2 = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-disjoint".into(),
+                enabled: false,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "en-1".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                    TunnelNodeInput {
+                        client_id: "en-disjoint".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                    TunnelNodeInput {
+                        client_id: "ex-1".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 40002,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+        // 无交集自动分配端口报错须包含各入口名称与端口范围
+        let no_inter = create_forward(
+            &state,
+            UpsertForwardReq {
+                tunnel_id: t2.id,
+                name: "f-no-inter".into(),
+                enabled: true,
+                protocol: "tcp".into(),
+                listen_ip: String::new(),
+                listen_port: 0,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(no_inter.0, 4209);
+        assert!(no_inter.1.contains("entry-1(20000-20010)"));
+        assert!(no_inter.1.contains("entry-disjoint(30000-30010)"));
+
+        // 停用隧道下创建单入口转发规则 -> runtime_status 与 entry_statuses 均为 stopped
+        set_tunnel_enabled(&state, t.id, false).await.unwrap();
+        let f_stopped = create_forward(
+            &state,
+            UpsertForwardReq {
+                tunnel_id: t.id,
+                name: "f-under-stopped".into(),
+                enabled: true,
+                protocol: "tcp".into(),
+                listen_ip: String::new(),
+                listen_port: 20006,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(f_stopped.runtime_status, "stopped");
+        assert_eq!(f_stopped.entry_statuses[0].status, "stopped");
     }
 }

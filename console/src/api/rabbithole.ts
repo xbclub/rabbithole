@@ -223,8 +223,20 @@ export interface DirectTunnelNodeView {
   strategy: string;
   auth_version: number;
   priority: number;
+  runtime_status?: string;
+  runtime_message?: string;
   created_at: number;
   updated_at: number;
+}
+
+export interface ForwardEntryStatusView {
+  client_id: string;
+  client_name: string;
+  client_online: boolean;
+  bind_addr: string;
+  status: string;
+  message: string;
+  active_conns: number;
 }
 
 export interface DirectTunnelRow {
@@ -289,6 +301,7 @@ export interface DirectForwardRow {
   active_conns: number;
   runtime_status: string;
   runtime_message: string;
+  entry_statuses?: ForwardEntryStatusView[];
   remark: string;
   created_at: number;
   updated_at: number;

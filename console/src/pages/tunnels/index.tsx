@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   ChevronDown,
   Globe,
@@ -71,7 +72,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { Separator } from '@/components/ui/separator';
 import {
   Sheet,
   SheetContent,
@@ -84,9 +84,12 @@ import { Switch } from '@/components/ui/switch';
 import { DirectForwardSheet } from '@/features/direct-tunnel/forward-sheet';
 import {
   MAX_MIDDLE_HOPS,
+  formatBindEndpoint,
   formatNodeEndpointLabel,
+  intersectEntryPortRanges,
   normalizeChain,
   splitConnectEndpoint,
+  summarizeDiagnoseByEntry,
   tunnelStatusSignal,
 } from '@/features/direct-tunnel/helpers';
 import type { TunnelFormNode } from '@/features/direct-tunnel/helpers';
@@ -426,6 +429,22 @@ export default function DirectTunnelsPage({
     });
   }
 
+  function addEntryNode() {
+    setNodes((prev) => {
+      const firstEntry = prev.find((n) => n.role === 'entry');
+      const newEntry = makeFormNode('entry', '');
+      if (firstEntry?.strategy) {
+        newEntry.strategy = firstEntry.strategy;
+      }
+      let lastEntryIdx = -1;
+      prev.forEach((n, idx) => {
+        if (n.role === 'entry') lastEntryIdx = idx;
+      });
+      if (lastEntryIdx === -1) return [newEntry, ...prev];
+      return [...prev.slice(0, lastEntryIdx + 1), newEntry, ...prev.slice(lastEntryIdx + 1)];
+    });
+  }
+
   function addBackupExit() {
     setNodes((prev) => [...prev, makeFormNode('exit', '')]);
   }
@@ -493,8 +512,38 @@ export default function DirectTunnelsPage({
 
   const showEntryStrategy = exitNodes.length > 1 || middleNodes.length > 1;
 
+  const entryPortCheck = useMemo(() => {
+    if (entryNodes.length <= 1) return null;
+    const selectedEntries = entryNodes.filter((n) => Boolean(n.client_id));
+    if (selectedEntries.length <= 1) return null;
+    const intersection = intersectEntryPortRanges(
+      selectedEntries.map((n) => clientById.get(n.client_id)?.port_range),
+    );
+    const invalidClientName =
+      intersection.invalidIndex !== undefined
+        ? clientById.get(selectedEntries[intersection.invalidIndex]?.client_id ?? '')?.name ?? ''
+        : '';
+    return { intersection, invalidClientName };
+  }, [entryNodes, clientById]);
+
+  const usedClientIdByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const n of nodes) {
+      if (n.client_id) map.set(n.client_id, n._key);
+    }
+    return map;
+  }, [nodes]);
+
+  function isClientTakenByOther(clientId: string, selfKey: string): boolean {
+    const owner = usedClientIdByKey.get(clientId);
+    return owner !== undefined && owner !== selfKey;
+  }
+
   // ---------- 渲染单条转发规则（隧道内嵌与全量标签共用） ----------
   function renderForwardRow(f: DirectForwardRow, showTunnelBadge: boolean) {
+    const entryStatuses = f.entry_statuses ?? [];
+    const isMultiEntry = entryStatuses.length > 1;
+
     return (
       <div
         key={f.id}
@@ -520,9 +569,10 @@ export default function DirectTunnelsPage({
             <span>
               入口{' '}
               <Mono className="text-foreground">
-                {f.listen_ip || '默认'}:{f.listen_port}
+                {formatBindEndpoint(f.listen_ip || '默认', f.listen_port)}
               </Mono>
               {f.port_auto ? ' (自动)' : ''}
+              {isMultiEntry ? ` · ${entryStatuses.length} 个入口` : ''}
             </span>
             <ArrowRight className="size-3 shrink-0" />
             <Mono className="truncate text-foreground">{f.remote_addrs.join(', ')}</Mono>
@@ -539,13 +589,59 @@ export default function DirectTunnelsPage({
                 {f.active_conns}
                 {f.max_conns > 0 ? `/${f.max_conns}` : ''}
               </Mono>
+              {isMultiEntry && f.max_conns > 0 ? ' (单入口)' : ''}
             </span>
             {f.bandwidth_limit ? (
               <span>
                 限速 <Mono>{f.bandwidth_limit}</Mono>
+                {isMultiEntry ? ' (单入口)' : ''}
               </span>
             ) : null}
           </div>
+          {isMultiEntry ? (
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
+              {entryStatuses.map((es) => {
+                const isErr = es.status === 'bind_error' || es.status === 'error';
+                const dotClass =
+                  es.status === 'running'
+                    ? 'bg-emerald-500'
+                    : isErr
+                      ? 'bg-destructive'
+                      : es.status === 'pending'
+                        ? 'bg-amber-500'
+                        : 'bg-muted-foreground/40';
+                return (
+                  <span
+                    key={es.client_id}
+                    title={es.message || `${es.client_name} · ${es.status}`}
+                    className={cn(
+                      'inline-flex flex-wrap items-center gap-1.5 rounded-md border px-2 py-0.5',
+                      isErr
+                        ? 'border-destructive/40 bg-destructive/5 text-destructive'
+                        : 'border-border/70 bg-muted/30 text-muted-foreground',
+                    )}
+                  >
+                    <span className={cn('size-1.5 rounded-full', dotClass)} />
+                    <span className={cn('font-medium', isErr ? 'text-destructive' : 'text-foreground')}>
+                      {es.client_name}
+                    </span>
+                    <Mono className="text-[10px]">
+                      {formatBindEndpoint(es.bind_addr, f.listen_port)}
+                    </Mono>
+                    <span className="text-[10px]">({es.active_conns}连)</span>
+                    {!es.client_online ? (
+                      <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground">
+                        离线
+                      </span>
+                    ) : null}
+                    {isErr && es.message ? (
+                      <span className="max-w-52 truncate text-[10px]">{es.message}</span>
+                    ) : null}
+                  </span>
+                );
+              })}
+            </div>
+          ) : null}
           {f.runtime_message ? (
             <p className="text-xs text-destructive">{f.runtime_message}</p>
           ) : null}
@@ -574,7 +670,11 @@ export default function DirectTunnelsPage({
             variant="ghost"
             size="sm"
             className="h-7 px-2 text-xs"
-            title="从入口端口池重新分配端口"
+            title={
+              isMultiEntry
+                ? '从全部入口端口池交集重新分配端口（将同步更换所有入口监听端口）'
+                : '从入口端口池重新分配端口'
+            }
             onClick={() => reallocForwardMut.mutate(f.id)}
           >
             <Shuffle className="size-3" />
@@ -687,11 +787,15 @@ export default function DirectTunnelsPage({
                 <SelectValue placeholder="选择客户端节点…" />
               </SelectTrigger>
               <SelectContent>
-                {clients.map((c) => (
-                  <SelectItem key={c.id} value={c.id}>
-                    {c.name}（{c.online ? '在线' : '离线'} · {clientIpHint(c)}）
-                  </SelectItem>
-                ))}
+                {clients.map((c) => {
+                  const taken = isClientTakenByOther(c.id, node._key);
+                  return (
+                    <SelectItem key={c.id} value={c.id} disabled={taken}>
+                      {c.name}（{c.online ? '在线' : '离线'} · {clientIpHint(c)}
+                      {taken ? ' · 已选' : ''}）
+                    </SelectItem>
+                  );
+                })}
               </SelectContent>
             </Select>
           </div>
@@ -863,19 +967,40 @@ export default function DirectTunnelsPage({
                 <ArrowRight className="size-3.5" />
               </div>
             ) : null}
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div
+              className={cn(
+                'flex flex-wrap items-center gap-1.5',
+                hop === 0 && list.length > 1
+                  ? 'rounded-lg border border-primary/25 bg-primary/5 px-2 py-1'
+                  : '',
+              )}
+            >
+              {hop === 0 && list.length > 1 ? (
+                <span className="text-[10px] font-semibold text-primary">
+                  入口 ×{list.length}
+                </span>
+              ) : null}
               {list.map((n) => {
                 const ep = formatNodeEndpointLabel(n);
                 const roleTag = n.role === 'entry' ? '入口' : n.role === 'middle' ? '中转' : '出口';
+                const nodeErr = n.runtime_status === 'bind_error' || n.runtime_status === 'error';
                 return (
                   <span
                     key={n.id}
-                    className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-border/80 bg-background px-2 py-1"
+                    title={n.runtime_message || undefined}
+                    className={cn(
+                      'inline-flex flex-wrap items-center gap-1.5 rounded-lg border bg-background px-2 py-1',
+                      nodeErr ? 'border-destructive/50' : 'border-border/80',
+                    )}
                   >
                     <span
                       className={cn(
                         'size-1.5 rounded-full',
-                        n.client_online ? 'bg-emerald-500' : 'bg-muted-foreground/40',
+                        nodeErr
+                          ? 'bg-destructive'
+                          : n.client_online
+                            ? 'bg-emerald-500'
+                            : 'bg-muted-foreground/40',
                       )}
                     />
                     <span className="text-[10px] font-medium text-muted-foreground">{roleTag}</span>
@@ -894,7 +1019,11 @@ export default function DirectTunnelsPage({
                         ) : null}
                       </>
                     )}
-                    {!n.client_online ? (
+                    {nodeErr ? (
+                      <Badge variant="destructive" className="px-1 py-0 text-[10px]">
+                        {n.runtime_status}
+                      </Badge>
+                    ) : !n.client_online ? (
                       <Badge
                         variant="outline"
                         className="px-1 py-0 text-[10px] text-muted-foreground"
@@ -1194,6 +1323,7 @@ export default function DirectTunnelsPage({
               <span className="inline-flex items-center gap-1 rounded-md bg-primary/10 px-2 py-0.5 font-medium text-primary">
                 <Server className="size-3" />
                 {clientById.get(entryNodes[0]?.client_id ?? '')?.name ?? '待选入口'}
+                {entryNodes.length > 1 ? ` +${entryNodes.length - 1}入口` : ''}
               </span>
               {middleNodes.map((m) => {
                 const cName = clientById.get(m.client_id)?.name ?? '待选中转';
@@ -1251,58 +1381,133 @@ export default function DirectTunnelsPage({
 
             {/* 步骤 1 · 入口节点 */}
             <section className="space-y-3 rounded-xl border border-border/80 bg-card/60 p-4">
-              <div className="flex items-center gap-2">
-                <span className="flex size-5 items-center justify-center rounded-full bg-primary text-[11px] font-bold text-primary-foreground">
-                  1
-                </span>
-                <h3 className="text-sm font-semibold text-foreground">入口节点（接收业务流量）</h3>
-                <Separator className="flex-1" />
-              </div>
-              {entryNodes.map((en) => (
-                <div
-                  key={en._key}
-                  className={cn('grid gap-3', showEntryStrategy ? 'sm:grid-cols-[1fr_160px]' : '')}
-                >
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">选择入口节点</Label>
-                    <Select
-                      value={en.client_id || undefined}
-                      onValueChange={(v) => updateFormNode(en._key, { client_id: v })}
-                    >
-                      <SelectTrigger className="w-full" aria-label="选择入口节点">
-                        <SelectValue placeholder="选择客户端节点…" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {clients.map((c) => (
-                          <SelectItem key={c.id} value={c.id}>
-                            {c.name}（{c.online ? '在线' : '离线'}）
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  {showEntryStrategy ? (
-                    <div className="space-y-1.5">
-                      <Label className="text-xs">多节点选路策略</Label>
-                      <Select
-                        value={en.strategy || 'fifo'}
-                        onValueChange={(v) => updateFormNode(en._key, { strategy: v })}
-                      >
-                        <SelectTrigger className="w-full" aria-label="多节点选路策略">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {STRATEGY_OPTIONS.map((s) => (
-                            <SelectItem key={s.value} value={s.value}>
-                              {s.label}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  ) : null}
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="flex size-5 items-center justify-center rounded-full bg-primary text-[11px] font-bold text-primary-foreground">
+                    1
+                  </span>
+                  <h3 className="text-sm font-semibold text-foreground">
+                    入口节点（接收业务流量{entryNodes.length > 1 ? ` · 共 ${entryNodes.length} 个` : ''}）
+                  </h3>
                 </div>
-              ))}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={addEntryNode}
+                >
+                  <Plus className="size-3" />
+                  添加入口节点
+                </Button>
+              </div>
+              <div className="space-y-2.5">
+                {entryNodes.map((en, idx) => {
+                  const selectedClient = clientById.get(en.client_id);
+                  const entryLabel = entryNodes.length > 1 ? `入口 ${idx + 1}` : '入口节点';
+                  return (
+                    <div
+                      key={en._key}
+                      className="space-y-2.5 rounded-xl border border-border/75 bg-background/70 p-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <Badge
+                            variant="outline"
+                            className="border-primary/30 bg-primary/10 text-[11px] font-medium text-primary"
+                          >
+                            {entryLabel}
+                          </Badge>
+                          {selectedClient ? (
+                            <span className="text-muted-foreground">
+                              地址 <Mono>{clientIpHint(selectedClient)}</Mono> · 端口池{' '}
+                              <Mono>{selectedClient.port_range || '默认(10000-60000)'}</Mono>
+                            </span>
+                          ) : null}
+                        </div>
+                        {entryNodes.length > 1 ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`移除 ${entryLabel}`}
+                            className="text-destructive hover:text-destructive"
+                            onClick={() => removeFormNode(en._key)}
+                          >
+                            <Trash2 className="size-3.5" />
+                          </Button>
+                        ) : null}
+                      </div>
+                      <div
+                        className={cn(
+                          'grid gap-3',
+                          showEntryStrategy ? 'sm:grid-cols-[1fr_160px]' : '',
+                        )}
+                      >
+                        <div className="space-y-1.5">
+                          <Label className="text-xs">选择入口节点</Label>
+                          <Select
+                            value={en.client_id || undefined}
+                            onValueChange={(v) => updateFormNode(en._key, { client_id: v })}
+                          >
+                            <SelectTrigger className="w-full" aria-label={`选择${entryLabel}`}>
+                              <SelectValue placeholder="选择客户端节点…" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {clients.map((c) => {
+                                const taken = isClientTakenByOther(c.id, en._key);
+                                return (
+                                  <SelectItem key={c.id} value={c.id} disabled={taken}>
+                                    {c.name}（{c.online ? '在线' : '离线'}
+                                    {taken ? ' · 已选' : ''}）
+                                  </SelectItem>
+                                );
+                              })}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        {showEntryStrategy ? (
+                          <div className="space-y-1.5">
+                            <Label className="text-xs">多节点选路策略</Label>
+                            <Select
+                              value={en.strategy || 'fifo'}
+                              onValueChange={(v) => updateFormNode(en._key, { strategy: v })}
+                            >
+                              <SelectTrigger className="w-full" aria-label={`${entryLabel}选路策略`}>
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {STRATEGY_OPTIONS.map((s) => (
+                                  <SelectItem key={s.value} value={s.value}>
+                                    {s.label}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {entryPortCheck ? (
+                entryPortCheck.intersection.hasIntersection ? (
+                  <p className="text-xs text-muted-foreground">
+                    多入口自动分配交集端口范围：<Mono>{entryPortCheck.intersection.formatted}</Mono>
+                    （下属转发规则将同时下发至全部入口）。
+                  </p>
+                ) : (
+                  <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                    <span>
+                      {entryPortCheck.intersection.invalidIndex !== undefined
+                        ? `入口节点 ${entryPortCheck.invalidClientName || `#${entryPortCheck.intersection.invalidIndex + 1}`} 的端口范围格式非法，请检查客户端端口池配置。`
+                        : '当前多入口节点的自动端口范围无交集（仅影响自动分配端口，仍可手工指定各入口均允许的端口，或调整节点端口池）。'}
+                    </span>
+                  </div>
+                )
+              ) : null}
             </section>
 
             {/* 可选中转跳插入区 */}
@@ -1472,6 +1677,7 @@ export default function DirectTunnelsPage({
         open={forwardSheetOpen}
         onOpenChange={setForwardSheetOpen}
         tunnels={tunnels}
+        clients={clients}
         editing={editingForward}
         defaultTunnelId={forwardDefaultTunnelId}
       />
@@ -1490,27 +1696,7 @@ export default function DirectTunnelsPage({
               ? tunnels.find((t) => t.id === diagForward.tunnel_id)
               : undefined;
             const nodeById = new Map((diagTunnel?.nodes ?? []).map((nd) => [nd.id, nd]));
-            // 估算端到端总单程往返（每跳取最小成功 RTT 求和）
-            let totalRttMs: number | null = null;
-            if (diagResult && diagResult.nodes.length > 0) {
-              const hopMin = new Map<number, number>();
-              let allOk = true;
-              for (const n of diagResult.nodes) {
-                const okRtts = (n.results ?? [])
-                  .filter((r) => r.ok && typeof r.rtt_ms === 'number')
-                  .map((r) => r.rtt_ms as number);
-                if (okRtts.length === 0) {
-                  allOk = false;
-                  break;
-                }
-                const best = Math.min(...okRtts);
-                const prev = hopMin.get(n.hop_index);
-                hopMin.set(n.hop_index, prev === undefined ? best : Math.min(prev, best));
-              }
-              if (allOk && hopMin.size > 0) {
-                totalRttMs = Array.from(hopMin.values()).reduce((a, b) => a + b, 0);
-              }
-            }
+            const entrySummaries = diagResult ? summarizeDiagnoseByEntry(diagResult) : [];
             const roleLabel = (role: string) =>
               role === 'entry' ? '入口' : role === 'middle' ? '中转' : '出口';
 
@@ -1520,7 +1706,7 @@ export default function DirectTunnelsPage({
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/30 px-3 py-2 text-xs">
                     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       <Mono className="font-semibold text-foreground">
-                        {diagForward.listen_ip || '默认'}:{diagForward.listen_port}
+                        {formatBindEndpoint(diagForward.listen_ip || '默认', diagForward.listen_port)}
                       </Mono>
                       <ArrowRight className="size-3 text-muted-foreground" />
                       <Badge variant="outline" className="text-[11px]">
@@ -1551,10 +1737,28 @@ export default function DirectTunnelsPage({
 
                 {diagResult ? (
                   <div className="space-y-2 rounded-lg border border-border/80 bg-muted/20 p-3 text-xs">
-                    {totalRttMs !== null ? (
-                      <div className="flex items-center justify-between rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1.5 text-emerald-700 dark:text-emerald-300">
-                        <span className="font-medium">预计端到端业务往返延迟（常驻池）</span>
-                        <Mono className="font-semibold">≈ {totalRttMs}ms</Mono>
+                    {entrySummaries.length > 0 ? (
+                      <div className="space-y-1.5">
+                        {entrySummaries.map((es) => (
+                          <div
+                            key={es.clientId}
+                            className={cn(
+                              'flex items-center justify-between rounded-md border px-2.5 py-1.5',
+                              es.ok
+                                ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                : 'border-destructive/30 bg-destructive/10 text-destructive',
+                            )}
+                          >
+                            <span className="font-medium">
+                              {entrySummaries.length > 1
+                                ? `入口 ${es.clientName} → 目标（常驻池）`
+                                : '预计端到端业务往返延迟（常驻池）'}
+                            </span>
+                            <Mono className="font-semibold">
+                              {es.ok && es.totalRttMs !== null ? `≈ ${es.totalRttMs}ms` : '链路异常'}
+                            </Mono>
+                          </div>
+                        ))}
                       </div>
                     ) : null}
 

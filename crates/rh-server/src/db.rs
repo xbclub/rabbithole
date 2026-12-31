@@ -1623,7 +1623,9 @@ impl Db {
         let mut tx = self.pool.begin().await?;
         let r = sqlx::query(
             "INSERT INTO direct_tunnel_forwards (tunnel_id, name, enabled, protocol, listen_ip, listen_port, port_auto, remote_addrs, target_strategy, proxy_proto_in, proxy_proto_out, bandwidth_limit, max_conns, bytes_in, bytes_out, runtime_status, runtime_message, remark, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, ?14, '', ?15, ?16, ?16)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, \
+             CASE WHEN ?3 = 1 AND EXISTS(SELECT 1 FROM direct_tunnels WHERE id = ?1 AND enabled = 1) THEN 'pending' ELSE 'stopped' END, \
+             '', ?14, ?15, ?15)",
         )
         .bind(f.tunnel_id)
         .bind(&f.name)
@@ -1638,7 +1640,6 @@ impl Db {
         .bind(&f.proxy_proto_out)
         .bind(&f.bandwidth_limit)
         .bind(f.max_conns as i64)
-        .bind(if f.enabled { "pending" } else { "stopped" })
         .bind(&f.remark)
         .bind(now)
         .execute(&mut *tx)
@@ -1659,7 +1660,9 @@ impl Db {
         let addrs_json = serde_json::to_string(&f.remote_addrs)?;
         let mut tx = self.pool.begin().await?;
         let r = sqlx::query(
-            "UPDATE direct_tunnel_forwards SET tunnel_id=?2, name=?3, enabled=?4, protocol=?5, listen_ip=?6, listen_port=?7, port_auto=?8, remote_addrs=?9, target_strategy=?10, proxy_proto_in=?11, proxy_proto_out=?12, bandwidth_limit=?13, max_conns=?14, runtime_status=?15, runtime_message='', remark=?16, updated_at=?17 WHERE id=?1",
+            "UPDATE direct_tunnel_forwards SET tunnel_id=?2, name=?3, enabled=?4, protocol=?5, listen_ip=?6, listen_port=?7, port_auto=?8, remote_addrs=?9, target_strategy=?10, proxy_proto_in=?11, proxy_proto_out=?12, bandwidth_limit=?13, max_conns=?14, \
+             runtime_status=CASE WHEN ?4 = 1 AND EXISTS(SELECT 1 FROM direct_tunnels WHERE id = ?2 AND enabled = 1) THEN 'pending' ELSE 'stopped' END, \
+             runtime_message='', remark=?15, updated_at=?16 WHERE id=?1",
         )
         .bind(id)
         .bind(f.tunnel_id)
@@ -1675,7 +1678,6 @@ impl Db {
         .bind(&f.proxy_proto_out)
         .bind(&f.bandwidth_limit)
         .bind(f.max_conns as i64)
-        .bind(if f.enabled { "pending" } else { "stopped" })
         .bind(&f.remark)
         .bind(now)
         .execute(&mut *tx)
@@ -1732,11 +1734,12 @@ impl Db {
         let now = now_ms();
         let mut tx = self.pool.begin().await?;
         let r = sqlx::query(
-            "UPDATE direct_tunnel_forwards SET enabled=?2, runtime_status=?3, runtime_message='', updated_at=?4 WHERE id=?1",
+            "UPDATE direct_tunnel_forwards SET enabled=?2, \
+             runtime_status=CASE WHEN ?2 = 1 AND EXISTS(SELECT 1 FROM direct_tunnels WHERE id = direct_tunnel_forwards.tunnel_id AND enabled = 1) THEN 'pending' ELSE 'stopped' END, \
+             runtime_message='', updated_at=?3 WHERE id=?1",
         )
         .bind(id)
         .bind(enabled as i64)
-        .bind(if enabled { "pending" } else { "stopped" })
         .bind(now)
         .execute(&mut *tx)
         .await?;
@@ -1759,7 +1762,9 @@ impl Db {
         let now = now_ms();
         let mut tx = self.pool.begin().await?;
         let r = sqlx::query(
-            "UPDATE direct_tunnel_forwards SET listen_port=?2, port_auto=?3, runtime_status=CASE WHEN enabled=1 THEN 'pending' ELSE 'stopped' END, runtime_message='', updated_at=?4 WHERE id=?1",
+            "UPDATE direct_tunnel_forwards SET listen_port=?2, port_auto=?3, \
+             runtime_status=CASE WHEN enabled = 1 AND EXISTS(SELECT 1 FROM direct_tunnels WHERE id = direct_tunnel_forwards.tunnel_id AND enabled = 1) THEN 'pending' ELSE 'stopped' END, \
+             runtime_message='', updated_at=?4 WHERE id=?1",
         )
         .bind(id)
         .bind(listen_port as i64)

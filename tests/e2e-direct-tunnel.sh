@@ -214,15 +214,17 @@ create_and_start_client mid   '{"name":"mid","public_ipv4":"127.0.0.1","listen_i
 create_and_start_client exit1 '{"name":"exit1","public_ipv4":"127.0.0.1","listen_ip":"127.0.0.1","port_range":"31011-31020","port_alloc_mode":"sequential","allow_private_egress":true}' CID_EXIT1 EXIT1_PID
 create_and_start_client exit2 '{"name":"exit2","public_ipv4":"127.0.0.1","listen_ip":"127.0.0.1","port_range":"31021-31030","port_alloc_mode":"sequential","allow_private_egress":true}' CID_EXIT2
 
-# 等待 4 个客户端全部在线且声明 direct_tunnel capability
+# 等待客户端全部在线且声明 direct_tunnel capability（支持传入目标数量，默认 4）
 wait_clients_online() {
+  local want="${1:-4}"
   for _ in $(seq 1 40); do
     local list
     list=$(api_call GET /api/clients)
     if python3 -c 'import json,sys
 rows = json.loads(sys.argv[1])["data"]
+want = int(sys.argv[2])
 ok = [r for r in rows if r["online"] and r.get("supports_direct_tunnel")]
-sys.exit(0 if len(ok) >= 4 else 1)' "$list"; then
+sys.exit(0 if len(ok) >= want else 1)' "$list" "$want"; then
       return 0
     fi
     sleep 0.25
@@ -277,11 +279,11 @@ fi
 sleep 0.8
 
 tcp_echo_check() {
-  local port="$1" msg="$2"
-  python3 - "$port" "$msg" <<'PYEOF'
+  local port="$1" msg="$2" host="${3:-127.0.0.1}"
+  python3 - "$host" "$port" "$msg" <<'PYEOF'
 import socket, sys
-port, msg = int(sys.argv[1]), sys.argv[2].encode()
-s = socket.create_connection(("127.0.0.1", port), timeout=5)
+host, port, msg = sys.argv[1], int(sys.argv[2]), sys.argv[3].encode()
+s = socket.create_connection((host, port), timeout=5)
 s.settimeout(5)
 s.sendall(msg)
 buf = b""
@@ -699,6 +701,191 @@ PYEOF
   fi
 else
   bad "T9: 异端口映射代理流量或多载体建连校验失败 (stats: $(cat "$MAP_STATS_FILE" 2>/dev/null || echo missing))"
+fi
+
+# ---------- T10: 多入口服务器（双入口交集自动分配端口 + 双入口并发转发 + 诊断 + 热摘除零中断防假绿） ----------
+ENTRY2_BIND_IP=""
+if python3 -c "import socket; s=socket.socket(socket.AF_INET6, socket.SOCK_STREAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('::1', 0)); s.close()" 2>/dev/null; then
+  ENTRY2_BIND_IP="::1"
+elif python3 -c "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.2', 0)); s.close()" 2>/dev/null; then
+  ENTRY2_BIND_IP="127.0.0.2"
+else
+  bad "T10: 本机既不支持绑定 ::1 也不支持绑定 127.0.0.2，无法隔离双入口同端口监听"
+fi
+
+if [ -n "$ENTRY2_BIND_IP" ]; then
+  create_and_start_client entry2 "{\"name\":\"entry2\",\"listen_ip\":\"${ENTRY2_BIND_IP}\",\"port_range\":\"29010-29030\",\"port_alloc_mode\":\"sequential\"}" CID_ENTRY2
+  # 注意：T7 杀掉了 exit1，当前应在线 4 个旧存活客户端中的 3 个(entry/mid/exit2) + 新 entry2 = 4，显式按 client_id 轮询等待 CID_ENTRY2 上线
+  ENTRY2_UP=0
+  for _ in $(seq 1 40); do
+    CLI_LIST=$(api_call GET /api/clients)
+    if python3 -c 'import json,sys
+cid = sys.argv[2]
+rows = json.loads(sys.argv[1])["data"]
+ok = any(r["id"] == cid and r["online"] and r.get("supports_direct_tunnel") for r in rows)
+sys.exit(0 if ok else 1)' "$CLI_LIST" "$CID_ENTRY2"; then
+      ENTRY2_UP=1
+      break
+    fi
+    sleep 0.25
+  done
+  if [ "$ENTRY2_UP" != "1" ]; then
+    bad "T10: 第 5 客户端 entry2 未上线"
+  else
+    T10_RESP=$(api_call POST /api/direct-tunnels "{
+      \"name\": \"dt-multi-entry\",
+      \"enabled\": true,
+      \"protocol\": \"tls\",
+      \"allow_private_targets\": true,
+      \"nodes\": [
+        {\"client_id\": \"${CID_ENTRY}\",  \"role\": \"entry\", \"hop_index\": 0, \"strategy\": \"fifo\"},
+        {\"client_id\": \"${CID_ENTRY2}\", \"role\": \"entry\", \"hop_index\": 0, \"strategy\": \"fifo\"},
+        {\"client_id\": \"${CID_EXIT2}\",  \"role\": \"exit\",  \"hop_index\": 1, \"listen_port\": 0}
+      ]
+    }")
+    T10_ID=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["code"]==0, d; entries=[n for n in d["data"]["nodes"] if n["role"]=="entry"]; assert len(entries)==2, entries; print(d["data"]["id"])' "$T10_RESP") || T10_ID=""
+    if [ -z "$T10_ID" ]; then
+      bad "T10: 创建双入口隧道失败: $T10_RESP"
+    else
+      F10_RESP=$(api_call POST /api/direct-forwards "{
+        \"tunnel_id\": ${T10_ID},
+        \"name\": \"fwd-multi-entry\",
+        \"enabled\": true,
+        \"protocol\": \"tcp\",
+        \"listen_ip\": \"\",
+        \"listen_port\": 0,
+        \"remote_addrs\": [\"127.0.0.1:${ECHO_TCP_PORT}\"]
+      }")
+      F10_ID=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["code"]==0, d; p=d["data"]["listen_port"]; assert 29010<=p<=29020 and d["data"]["port_auto"], d; print(d["data"]["id"])' "$F10_RESP") || F10_ID=""
+      if [ -z "$F10_ID" ]; then
+        bad "T10: 双入口自动分配交集端口失败: $F10_RESP"
+      else
+        F10_PORT=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["data"]["listen_port"])' "$F10_RESP")
+        sleep 0.9
+
+        # 双入口真正并发发起 TCP echo 校验
+        if python3 - "$F10_PORT" "$ENTRY2_BIND_IP" <<'PYEOF'
+import concurrent.futures, socket, sys
+port, host_b = int(sys.argv[1]), sys.argv[2]
+def check(host, payload):
+    s = socket.create_connection((host, port), timeout=5)
+    s.settimeout(5)
+    s.sendall(payload)
+    buf = b""
+    while len(buf) < len(payload):
+        chunk = s.recv(len(payload) - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    assert buf == payload, f"{host}:{port} got {buf!r} != {payload!r}"
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+    f1 = ex.submit(check, "127.0.0.1", b"multi-entry-concurrent-A")
+    f2 = ex.submit(check, host_b, b"multi-entry-concurrent-B")
+    f1.result()
+    f2.result()
+PYEOF
+        then
+          F10_VIEW=$(api_call GET "/api/direct-forwards/${F10_ID}")
+          T10_DIAG=$(api_call POST "/api/direct-forwards/${F10_ID}/diagnose" '{}')
+          if python3 - "$F10_VIEW" "$T10_DIAG" "$CID_ENTRY" "$CID_ENTRY2" <<'PYEOF'
+import json, sys
+fv = json.loads(sys.argv[1])["data"]
+dg = json.loads(sys.argv[2])["data"]
+cid1, cid2 = sys.argv[3], sys.argv[4]
+es = fv.get("entry_statuses", [])
+assert len(es) == 2, f"expected 2 entry_statuses, got {es}"
+assert {e["client_id"] for e in es} == {cid1, cid2}, es
+assert all(e["status"] == "running" for e in es), es
+en_diag = [n for n in dg.get("nodes", []) if n.get("role") == "entry"]
+assert len(en_diag) == 2 and all(n.get("status") == "ok" for n in en_diag), dg
+PYEOF
+          then
+            # 热摘除入口 B：先在入口 A 建立持久连接，再 PUT 更新隧道只保留入口 A，断言入口 A 存量+新建不断流且入口 B 端口拒连
+            if python3 - "$F10_PORT" "$ENTRY2_BIND_IP" "$API" "$TOKEN" "$T10_ID" "$F10_ID" "$CID_ENTRY" "$CID_EXIT2" <<'PYEOF'
+import json, socket, sys, time, urllib.request
+port, host_b, api, tok, tid, fid, cid_a, cid_ex = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8]
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+s_keep = socket.create_connection(("127.0.0.1", port), timeout=5)
+s_keep.settimeout(5)
+s_keep.sendall(b"keep-before-rm")
+assert recv_exact(s_keep, 14) == b"keep-before-rm"
+
+payload = json.dumps({
+    "name": "dt-multi-entry",
+    "enabled": True,
+    "protocol": "tls",
+    "allow_private_targets": True,
+    "nodes": [
+        {"client_id": cid_a, "role": "entry", "hop_index": 0, "strategy": "fifo"},
+        {"client_id": cid_ex, "role": "exit", "hop_index": 1, "listen_port": 0},
+    ],
+}).encode()
+req = urllib.request.Request(
+    f"{api}/api/direct-tunnels/{tid}",
+    data=payload,
+    method="PUT",
+    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req, timeout=10) as resp:
+    d = json.loads(resp.read())
+    assert d["code"] == 0, d
+
+time.sleep(0.8)
+# 1. 入口 A 存量连接不中断
+s_keep.sendall(b"keep-after-rm!")
+assert recv_exact(s_keep, 14) == b"keep-after-rm!"
+s_keep.close()
+
+# 2. 入口 A 全新连接通
+s_new = socket.create_connection(("127.0.0.1", port), timeout=5)
+s_new.settimeout(5)
+s_new.sendall(b"fresh-after-rm")
+assert recv_exact(s_new, 14) == b"fresh-after-rm"
+s_new.close()
+
+# 3. 入口 B 端口必然连接被拒（防假绿：确认 ServiceRemove 真正关停监听）
+refused = False
+try:
+    sb = socket.create_connection((host_b, port), timeout=2)
+    sb.close()
+except ConnectionRefusedError:
+    refused = True
+assert refused, f"entry2 ({host_b}:{port}) should refuse connections with ConnectionRefusedError after removal"
+
+# 4. entry_statuses 收敛为 1 条且仅余入口 A
+req_get = urllib.request.Request(
+    f"{api}/api/direct-forwards/{fid}",
+    headers={"Authorization": f"Bearer {tok}"},
+)
+with urllib.request.urlopen(req_get, timeout=10) as resp:
+    fv2 = json.loads(resp.read())["data"]
+    es2 = fv2.get("entry_statuses", [])
+    assert len(es2) == 1 and es2[0]["client_id"] == cid_a and es2[0]["status"] == "running", fv2
+PYEOF
+            then
+              ok "T10: 多入口交集自动分配(port:${F10_PORT}) + 双入口并发转发(127.0.0.1 & ${ENTRY2_BIND_IP}) + 诊断 + 热摘除零中断与拒连防假绿通过"
+            else
+              bad "T10: 热摘除入口 B 后零中断/拒连/entry_statuses 收敛断言失败"
+            fi
+          else
+            bad "T10: entry_statuses 或双入口诊断校验失败: view=${F10_VIEW} diag=${T10_DIAG}"
+          fi
+        else
+          bad "T10: 双入口并发 TCP echo 失败 (127.0.0.1:${F10_PORT} / ${ENTRY2_BIND_IP}:${F10_PORT})"
+        fi
+      fi
+    fi
+  fi
 fi
 
 echo "========================================"

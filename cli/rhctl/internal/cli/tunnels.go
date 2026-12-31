@@ -170,12 +170,13 @@ func readAllStdin() ([]byte, error) {
 func newTunnelsCreateCmd() *cobra.Command {
 	var file string
 	var name, proto, ipPref, bw, remark string
-	var entryID, exitID, exitConnectIP string
+	var entryIDs []string
+	var exitID, exitConnectIP string
 	var exitPort uint16
 	var compress, allowPriv, disabled bool
 	cmd := &cobra.Command{
 		Use:   "create",
-		Short: "创建直连隧道(支持 --file JSON 或快捷 --entry/--exit 参数)",
+		Short: "创建直连隧道(支持 --file JSON 或快捷 --entry/--exit 参数，--entry 支持多入口)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var body any
@@ -186,9 +187,37 @@ func newTunnelsCreateCmd() *cobra.Command {
 				}
 				body = raw
 			} else {
-				if strings.TrimSpace(name) == "" || strings.TrimSpace(entryID) == "" || strings.TrimSpace(exitID) == "" {
+				cleanEntries := make([]string, 0, len(entryIDs))
+				seenEntries := make(map[string]struct{}, len(entryIDs))
+				for _, rawID := range entryIDs {
+					id := strings.TrimSpace(rawID)
+					if id == "" {
+						continue
+					}
+					if _, dup := seenEntries[id]; dup {
+						continue
+					}
+					seenEntries[id] = struct{}{}
+					cleanEntries = append(cleanEntries, id)
+				}
+				if strings.TrimSpace(name) == "" || len(cleanEntries) == 0 || strings.TrimSpace(exitID) == "" {
 					return fmt.Errorf("未指定 --file 时必须提供 --name、--entry 与 --exit")
 				}
+				nodes := make([]api.TunnelNodeInput, 0, len(cleanEntries)+1)
+				for _, eid := range cleanEntries {
+					nodes = append(nodes, api.TunnelNodeInput{
+						ClientID: eid,
+						Role:     "entry",
+						HopIndex: 0,
+					})
+				}
+				nodes = append(nodes, api.TunnelNodeInput{
+					ClientID:   strings.TrimSpace(exitID),
+					Role:       "exit",
+					HopIndex:   1,
+					ListenPort: exitPort,
+					ConnectIP:  strings.TrimSpace(exitConnectIP),
+				})
 				body = api.UpsertDirectTunnelReq{
 					Name:                name,
 					Enabled:             !disabled,
@@ -198,16 +227,7 @@ func newTunnelsCreateCmd() *cobra.Command {
 					AllowPrivateTargets: allowPriv,
 					BandwidthLimit:      bw,
 					Remark:              remark,
-					Nodes: []api.TunnelNodeInput{
-						{ClientID: entryID, Role: "entry", HopIndex: 0},
-						{
-							ClientID:   exitID,
-							Role:       "exit",
-							HopIndex:   1,
-							ListenPort: exitPort,
-							ConnectIP:  strings.TrimSpace(exitConnectIP),
-						},
-					},
+					Nodes:               nodes,
 				}
 			}
 			return withClient(func(c *api.Client) error {
@@ -237,7 +257,7 @@ func newTunnelsCreateCmd() *cobra.Command {
 	f.StringVar(&name, "name", "", "隧道名称")
 	f.StringVar(&proto, "protocol", "tls", "载体协议 tls|quic|kcp|ws|wss|tcp")
 	f.StringVar(&ipPref, "ip-preference", "auto", "拨号地址偏好 auto|v4|v6")
-	f.StringVar(&entryID, "entry", "", "快捷单跳入口客户端 ID")
+	f.StringSliceVar(&entryIDs, "entry", nil, "快捷入口客户端 ID(可重复传参或逗号分隔，支持多入口)")
 	f.StringVar(&exitID, "exit", "", "快捷单跳出口客户端 ID")
 	f.Uint16Var(&exitPort, "exit-port", 0, "快捷单跳出口本机监听端口(0=自动分配)")
 	f.StringVar(&exitConnectIP, "exit-connect-ip", "", "快捷单跳出口外部接入地址(可选，支持 IP / 域名 / IP:port / [IPv6]:port)")

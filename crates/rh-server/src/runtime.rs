@@ -82,6 +82,9 @@ pub async fn on_session_down(state: &Arc<AppState>, sess: &Arc<Session>) {
     if replaced {
         return;
     }
+    // 直连隧道多入口实时活跃连接数清理：仅操作无锁 DashMap 与 Prometheus gauge（绝不拿 tunnel_locks 或读 DB，严守锁序）；
+    // 不改写 node_statuses，保持客户端数据面断控不断流语义。
+    crate::direct_tunnel::on_client_disconnected(state, &sess.client_id);
     // M3:会话死亡,该客户端全部 SUDP 常驻中继槽位一并清理。
     // 挪到 replaced 判定之后:修前在判定之前,新会话重注册的同 id
     // visitor 槽位会被旧会话的清理误删,与上方"不得波及新会话"相悖。

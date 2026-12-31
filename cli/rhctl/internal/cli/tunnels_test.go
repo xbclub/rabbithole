@@ -44,6 +44,20 @@ func TestContract_tunnels_list_create_rotate_diagnose(t *testing.T) {
 		}
 	})
 
+	t.Run("create_multi_entry_flags_and_dedup", func(t *testing.T) {
+		got := captureServer(t, func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(envelopeOK(`{"id":5,"name":"t-multi","protocol":"tls","runtime_status":"pending"}`)))
+		})
+		_, err := runCLI(t, cliArgs(got, "tunnels", "create", "--name", "t-multi", "--entry", "c1, c2", "--entry", "c2", "--entry", "c3", "--exit", "c9")...)
+		if err != nil {
+			t.Fatalf("err=%v", err)
+		}
+		wantPrefix := `"nodes":[{"client_id":"c1","role":"entry","hop_index":0},{"client_id":"c2","role":"entry","hop_index":0},{"client_id":"c3","role":"entry","hop_index":0},{"client_id":"c9","role":"exit","hop_index":1`
+		if !strings.Contains(got.Body, wantPrefix) {
+			t.Errorf("expected deduplicated multi-entry nodes in order, got: %s", got.Body)
+		}
+	})
+
 	t.Run("get_shows_connect_ip_column", func(t *testing.T) {
 		got := captureServer(t, func(w http.ResponseWriter) {
 			_, _ = w.Write([]byte(envelopeOK(`{"id":2,"name":"t-quick","protocol":"tls","enabled":true,"runtime_status":"running","nodes":[{"id":11,"client_name":"node-a","role":"entry","hop_index":0,"listen_port":0,"connect_ip":"","client_online":true},{"id":12,"client_name":"node-b","role":"exit","hop_index":1,"listen_port":31000,"connect_ip":"203.0.113.10:28888","client_online":true}]}`)))

@@ -1,4 +1,8 @@
-import type { DirectTunnelNodeInput, DirectTunnelNodeView } from '@/api/rabbithole';
+import type {
+  DirectTunnelNodeInput,
+  DirectTunnelNodeView,
+  TunnelDiagnoseResult,
+} from '@/api/rabbithole';
 import type { RhSignal } from '@/components/status-badge';
 
 /** 后端 DEFAULT_HOP_TTL - 1，最大允许的串行中转层数。 */
@@ -194,4 +198,196 @@ export function formatNodeEndpointLabel(node: Pick<DirectTunnelNodeView, 'connec
     dialText: `${hostDisp}${dialPort}`,
     localPortText,
   };
+}
+
+export interface PortInterval {
+  start: number;
+  end: number;
+}
+
+export interface ParsedPortRangeSet {
+  unrestricted: boolean;
+  ranges: PortInterval[];
+}
+
+const DEFAULT_AUTO_INTERVAL: PortInterval = { start: 10000, end: 60000 };
+
+/**
+ * 与后端 `rh_core::net::PortRangeSet::parse` 语义对齐：
+ * - 空串 / 纯空白表示无限制（自动分配回落 `10000-60000`）；
+ * - 支持逗号分隔的单端口或区间（1..=65535），自动排序并合并重叠/相邻段；
+ * - 含非法字符、端口 0、越界、逆序或空段（含尾逗号）返回 `null`。
+ */
+export function parsePortRangeSet(raw?: string): ParsedPortRangeSet | null {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) {
+    return { unrestricted: true, ranges: [] };
+  }
+  const parts = trimmed.split(',');
+  const parsed: PortInterval[] = [];
+  for (const partRaw of parts) {
+    const part = partRaw.trim();
+    if (!part) return null;
+    const dashIdx = part.indexOf('-');
+    let start: number;
+    let end: number;
+    if (dashIdx !== -1) {
+      const a = part.slice(0, dashIdx).trim();
+      const b = part.slice(dashIdx + 1).trim();
+      if (!/^\d+$/.test(a) || !/^\d+$/.test(b)) return null;
+      start = Number(a);
+      end = Number(b);
+      if (start < 1 || end > 65535 || start > end) return null;
+    } else {
+      if (!/^\d+$/.test(part)) return null;
+      start = Number(part);
+      end = start;
+      if (start < 1 || start > 65535) return null;
+    }
+    parsed.push({ start, end });
+  }
+  parsed.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: PortInterval[] = [];
+  for (const r of parsed) {
+    const last = merged[merged.length - 1];
+    if (last && r.start <= last.end + 1) {
+      if (r.end > last.end) last.end = r.end;
+    } else {
+      merged.push({ ...r });
+    }
+  }
+  return { unrestricted: false, ranges: merged };
+}
+
+function intersectIntervals(a: PortInterval[], b: PortInterval[]): PortInterval[] {
+  const out: PortInterval[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const start = Math.max(a[i].start, b[j].start);
+    const end = Math.min(a[i].end, b[j].end);
+    if (start <= end) out.push({ start, end });
+    if (a[i].end < b[j].end) i++;
+    else j++;
+  }
+  return out;
+}
+
+export function formatPortIntervals(ranges: PortInterval[]): string {
+  return ranges.map((r) => (r.start === r.end ? String(r.start) : `${r.start}-${r.end}`)).join(', ');
+}
+
+export interface EntryPortIntersection {
+  hasIntersection: boolean;
+  formatted: string;
+  invalidIndex?: number;
+}
+
+/**
+ * 与后端 `PortRangeSet::intersect_for_auto` 严格对齐：
+ * - 空数组或全空串回落 `10000-60000`；
+ * - 任一入口 `port_range` 非法返回 `{ hasIntersection: false, formatted: '', invalidIndex }`；
+ * - 有效区间无交集返回 `{ hasIntersection: false, formatted: '' }`。
+ */
+export function intersectEntryPortRanges(
+  ranges: Array<string | undefined>,
+): EntryPortIntersection {
+  if (ranges.length === 0) {
+    return { hasIntersection: true, formatted: formatPortIntervals([DEFAULT_AUTO_INTERVAL]) };
+  }
+  // 先完整校验全部入口格式（防止前两项无交集提前 return 掩盖后续非法 port_range）
+  const effectiveList: PortInterval[][] = [];
+  for (let idx = 0; idx < ranges.length; idx++) {
+    const parsed = parsePortRangeSet(ranges[idx]);
+    if (parsed === null) {
+      return { hasIntersection: false, formatted: '', invalidIndex: idx };
+    }
+    effectiveList.push(parsed.unrestricted ? [DEFAULT_AUTO_INTERVAL] : parsed.ranges);
+  }
+  let acc = effectiveList[0];
+  for (let idx = 1; idx < effectiveList.length; idx++) {
+    acc = intersectIntervals(acc, effectiveList[idx]);
+    if (acc.length === 0) {
+      return { hasIntersection: false, formatted: '' };
+    }
+  }
+  return {
+    hasIntersection: acc.length > 0,
+    formatted: formatPortIntervals(acc),
+  };
+}
+
+/** 格式化入口监听地址与端口（IPv6 自动加方括号，如 `::1` + `29010` → `[::1]:29010`）。 */
+export function formatBindEndpoint(bindAddr: string | undefined, port: number): string {
+  const raw = (bindAddr ?? '').trim();
+  const host = raw || '默认';
+  const clean = host.replace(/^\[+|\]+$/g, '');
+  const hostFmt = clean.includes(':') ? `[${clean}]` : host;
+  return `${hostFmt}:${port}`;
+}
+
+export interface EntryDiagnoseSummary {
+  clientId: string;
+  clientName: string;
+  ok: boolean;
+  totalRttMs: number | null;
+}
+
+/**
+ * 按每个入口节点（`role === 'entry'`）独立估算端到端业务往返延迟（常驻池）：
+ * - 下游跳层（`hop_index >= 1`）按层分组，每层取全部成功探测（`ok && typeof rtt_ms === 'number'`）的最小 RTT，
+ *   不依赖 `node.status === 'ok'`，避免主备双出口单边宕机误判整条路径不可达；
+ * - 每个入口节点独立取自身成功探测最小 RTT，与全部下游层最小 RTT 求和。
+ */
+export function summarizeDiagnoseByEntry(diag: TunnelDiagnoseResult): EntryDiagnoseSummary[] {
+  const nodes = diag.nodes ?? [];
+  const entries = nodes.filter((n) => n.role === 'entry');
+  if (entries.length === 0) return [];
+
+  // 收集全部下游跳层（hop_index >= 1）的最小成功 RTT
+  const downstreamHops = new Map<number, number | null>();
+  for (const n of nodes) {
+    if (n.role === 'entry') continue;
+    if (!downstreamHops.has(n.hop_index)) {
+      downstreamHops.set(n.hop_index, null);
+    }
+    const okRtts = (n.results ?? [])
+      .filter((r) => r.ok && typeof r.rtt_ms === 'number')
+      .map((r) => r.rtt_ms as number);
+    if (okRtts.length > 0) {
+      const best = Math.min(...okRtts);
+      const prev = downstreamHops.get(n.hop_index);
+      downstreamHops.set(n.hop_index, prev === null || prev === undefined ? best : Math.min(prev, best));
+    }
+  }
+
+  let downstreamOk = true;
+  let downstreamSum = 0;
+  for (const best of downstreamHops.values()) {
+    if (best === null) {
+      downstreamOk = false;
+      break;
+    }
+    downstreamSum += best;
+  }
+
+  return entries.map((en) => {
+    const okRtts = (en.results ?? [])
+      .filter((r) => r.ok && typeof r.rtt_ms === 'number')
+      .map((r) => r.rtt_ms as number);
+    if (!downstreamOk || okRtts.length === 0) {
+      return {
+        clientId: en.client_id,
+        clientName: en.client_name,
+        ok: false,
+        totalRttMs: null,
+      };
+    }
+    return {
+      clientId: en.client_id,
+      clientName: en.client_name,
+      ok: true,
+      totalRttMs: Math.min(...okRtts) + downstreamSum,
+    };
+  });
 }

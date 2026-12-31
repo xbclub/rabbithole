@@ -1,9 +1,10 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, ChevronDown, Loader2, Waypoints } from 'lucide-react';
-import { useState } from 'react';
+import { AlertTriangle, ArrowRight, ChevronDown, Loader2, Waypoints } from 'lucide-react';
+import { useMemo, useState } from 'react';
 
 import { createDirectForward, updateDirectForward } from '@/api/rabbithole';
 import type {
+  ClientRow,
   DirectForwardRow,
   DirectTunnelRow,
   UpsertDirectForwardPayload,
@@ -30,7 +31,11 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { Textarea } from '@/components/ui/textarea';
-import { parseRemoteAddrs } from '@/features/direct-tunnel/helpers';
+import {
+  formatBindEndpoint,
+  intersectEntryPortRanges,
+  parseRemoteAddrs,
+} from '@/features/direct-tunnel/helpers';
 import { feedbackError, feedbackSuccess } from '@/lib/feedback';
 import { qk } from '@/lib/query-keys';
 import { cn } from '@/lib/utils';
@@ -39,6 +44,7 @@ export interface DirectForwardSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   tunnels: DirectTunnelRow[];
+  clients: ClientRow[];
   editing: DirectForwardRow | null;
   defaultTunnelId?: number;
 }
@@ -48,6 +54,7 @@ export function DirectForwardSheet({
   open,
   onOpenChange,
   tunnels,
+  clients,
   editing,
   defaultTunnelId,
 }: DirectForwardSheetProps) {
@@ -63,6 +70,7 @@ export function DirectForwardSheet({
           <DirectForwardSheetBody
             key={formKey}
             tunnels={tunnels}
+            clients={clients}
             editing={editing}
             defaultTunnelId={defaultTunnelId}
             onClose={() => onOpenChange(false)}
@@ -76,12 +84,14 @@ export function DirectForwardSheet({
 
 function DirectForwardSheetBody({
   tunnels,
+  clients,
   editing,
   defaultTunnelId,
   onClose,
   onSavingChange,
 }: {
   tunnels: DirectTunnelRow[];
+  clients: ClientRow[];
   editing: DirectForwardRow | null;
   defaultTunnelId?: number;
   onClose: () => void;
@@ -167,8 +177,42 @@ function DirectForwardSheetBody({
   }
 
   const selectedTunnel = tunnels.find((t) => t.id === tunnelId);
+  const clientById = useMemo(() => new Map(clients.map((c) => [c.id, c])), [clients]);
+  const tunnelEntries = useMemo(
+    () => (selectedTunnel?.nodes ?? []).filter((n) => n.role === 'entry'),
+    [selectedTunnel],
+  );
+  const isMultiEntry = tunnelEntries.length > 1;
+  const entryPortIntersection = useMemo(() => {
+    if (!isMultiEntry) return null;
+    return intersectEntryPortRanges(
+      tunnelEntries.map((en) => clientById.get(en.client_id)?.port_range),
+    );
+  }, [isMultiEntry, tunnelEntries, clientById]);
+  const listenIpTrim = listenIp.trim();
+  const listenIpClean = listenIpTrim.replace(/^\[+|\]+$/g, '');
+  const specificListenIpOnMulti =
+    isMultiEntry &&
+    listenIpTrim.length > 0 &&
+    listenIpClean !== '0.0.0.0' &&
+    listenIpClean !== '::';
+
   const previewTargets = parseRemoteAddrs(remoteText);
-  const previewIngress = `${listenIp.trim() || '节点默认'}:${listenPort > 0 ? listenPort : '自动分配'}`;
+  const previewHostFmt = listenIpTrim
+    ? listenIpClean.includes(':')
+      ? `[${listenIpClean}]`
+      : listenIpTrim
+    : '节点默认';
+  const previewIngress =
+    listenPort > 0
+      ? formatBindEndpoint(listenIpTrim || '节点默认', listenPort)
+      : `${previewHostFmt}:自动分配`;
+  const previewEntryLabel =
+    tunnelEntries.length === 0
+      ? '入口监听'
+      : tunnelEntries.length === 1
+        ? `入口 · ${tunnelEntries[0].client_name}`
+        : `入口 · ${tunnelEntries[0].client_name} +${tunnelEntries.length - 1}`;
 
   return (
     <>
@@ -181,13 +225,15 @@ function DirectForwardSheetBody({
           {editing ? `编辑转发端口: ${editing.name}` : '添加转发端口'}
         </SheetTitle>
         <SheetDescription className="text-xs sm:text-sm">
-          入口端口留空自动从入口节点端口池分配；多个出口目标按行填写。
+          {isMultiEntry
+            ? `该隧道含 ${tunnelEntries.length} 个入口节点，本规则将同步下发至全部入口；端口留空将从各入口端口范围交集中自动分配。`
+            : '入口端口留空自动从入口节点端口池分配；多个出口目标按行填写。'}
         </SheetDescription>
 
         {/* 实时转发流向预览条 */}
         <div className="mt-2 grid grid-cols-[1fr_auto_1fr_auto_1fr] items-center gap-2 rounded-xl border border-primary/20 bg-background/90 px-3.5 py-2.5 text-xs shadow-2xs">
           <div className="min-w-0">
-            <div className="text-[10px] text-muted-foreground">入口监听</div>
+            <div className="truncate text-[10px] text-muted-foreground">{previewEntryLabel}</div>
             <Mono className="mt-0.5 block truncate font-semibold text-foreground">
               {previewIngress}
             </Mono>
@@ -282,6 +328,24 @@ function DirectForwardSheetBody({
             </div>
           </div>
 
+          {isMultiEntry && entryPortIntersection ? (
+            entryPortIntersection.hasIntersection ? (
+              <p className="text-xs text-muted-foreground">
+                多入口自动分配交集端口范围：<Mono>{entryPortIntersection.formatted}</Mono>
+                （所有入口将同时监听同一端口）。
+              </p>
+            ) : (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                <span>
+                  {entryPortIntersection.invalidIndex !== undefined
+                    ? `入口节点 ${tunnelEntries[entryPortIntersection.invalidIndex]?.client_name ?? ''} 的端口范围格式无效，请检查节点配置。`
+                    : '各入口节点的自动端口范围无交集（仅影响自动分配，请手工指定各入口均允许的端口，或调整节点端口范围）。'}
+                </span>
+              </div>
+            )
+          ) : null}
+
           <div className="space-y-1.5">
             <Label htmlFor="df-targets">出口目标地址（每行一个 host:port）</Label>
             <Textarea
@@ -326,6 +390,11 @@ function DirectForwardSheetBody({
                 onChange={(e) => setListenIp(e.target.value)}
                 placeholder="留空继承节点默认"
               />
+              {specificListenIpOnMulti ? (
+                <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                  多入口下指定单个网卡 IP 可能导致其他入口绑定失败，建议留空继承各节点默认监听 IP。
+                </p>
+              ) : null}
             </div>
             <div className="space-y-1.5">
               <Label>多目标选路</Label>
@@ -341,7 +410,9 @@ function DirectForwardSheetBody({
               </Select>
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="df-bw">规则带宽限速</Label>
+              <Label htmlFor="df-bw">
+                规则带宽限速{isMultiEntry ? '（单入口独立生效）' : ''}
+              </Label>
               <Input
                 id="df-bw"
                 value={bandwidthLimit}
@@ -350,7 +421,9 @@ function DirectForwardSheetBody({
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="df-mc">最大并发连接数</Label>
+              <Label htmlFor="df-mc">
+                最大并发连接数{isMultiEntry ? '（单入口独立生效）' : ''}
+              </Label>
               <Input
                 id="df-mc"
                 type="number"
