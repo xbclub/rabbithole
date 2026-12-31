@@ -76,6 +76,10 @@ impl Db {
                 "0006_direct_tunnels",
                 include_str!("../../../migrations/0006_direct_tunnels.sql"),
             ),
+            (
+                "0007_direct_tunnel_reverse_shared_relay",
+                include_str!("../../../migrations/0007_direct_tunnel_reverse_shared_relay.sql"),
+            ),
         ];
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)",
@@ -286,7 +290,7 @@ impl Db {
 
     pub async fn get_client(&self, id: &str) -> Result<Option<ClientRow>> {
         let row = sqlx::query(
-            "SELECT id, name, secret, enabled, remark, config_revision, created_at, last_online_at, client_version, hostname, os, rate_limit, max_conns, max_services, flow_limit, public_ipv4, public_ipv6, intranet_ip, listen_ip, port_range, port_alloc_mode, allow_private_egress FROM clients WHERE id = ?1",
+            "SELECT id, name, secret, enabled, remark, config_revision, created_at, last_online_at, client_version, hostname, os, rate_limit, max_conns, max_services, flow_limit, public_ipv4, public_ipv6, intranet_ip, listen_ip, port_range, port_alloc_mode, allow_private_egress, relay_enabled, relay_listen_ip, relay_port, relay_port_auto, relay_protocol, relay_external_addr FROM clients WHERE id = ?1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -296,14 +300,14 @@ impl Db {
 
     pub async fn list_clients(&self) -> Result<Vec<ClientRow>> {
         let rows = sqlx::query(
-            "SELECT id, name, secret, enabled, remark, config_revision, created_at, last_online_at, client_version, hostname, os, rate_limit, max_conns, max_services, flow_limit, public_ipv4, public_ipv6, intranet_ip, listen_ip, port_range, port_alloc_mode, allow_private_egress FROM clients ORDER BY created_at",
+            "SELECT id, name, secret, enabled, remark, config_revision, created_at, last_online_at, client_version, hostname, os, rate_limit, max_conns, max_services, flow_limit, public_ipv4, public_ipv6, intranet_ip, listen_ip, port_range, port_alloc_mode, allow_private_egress, relay_enabled, relay_listen_ip, relay_port, relay_port_auto, relay_protocol, relay_external_addr FROM clients ORDER BY created_at",
         )
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.iter().map(ClientRow::from_row).collect())
     }
 
-    /// Direct Tunnel 节点网络元数据更新（逐字段可空 = 不改）。
+    /// Direct Tunnel 节点网络元数据与共享中继口配置更新（逐字段可空 = 不改）。
     pub async fn update_client_network(&self, id: &str, u: &ClientNetworkUpdate) -> Result<()> {
         sqlx::query(
             "UPDATE clients SET \
@@ -313,7 +317,13 @@ impl Db {
              listen_ip = COALESCE(?5, listen_ip), \
              port_range = COALESCE(?6, port_range), \
              port_alloc_mode = COALESCE(?7, port_alloc_mode), \
-             allow_private_egress = COALESCE(?8, allow_private_egress) \
+             allow_private_egress = COALESCE(?8, allow_private_egress), \
+             relay_enabled = COALESCE(?9, relay_enabled), \
+             relay_listen_ip = COALESCE(?10, relay_listen_ip), \
+             relay_port = COALESCE(?11, relay_port), \
+             relay_port_auto = COALESCE(?12, relay_port_auto), \
+             relay_protocol = COALESCE(?13, relay_protocol), \
+             relay_external_addr = COALESCE(?14, relay_external_addr) \
              WHERE id = ?1",
         )
         .bind(id)
@@ -324,6 +334,12 @@ impl Db {
         .bind(u.port_range.as_deref())
         .bind(u.port_alloc_mode.as_deref())
         .bind(u.allow_private_egress.map(|b| b as i64))
+        .bind(u.relay_enabled.map(|b| b as i64))
+        .bind(u.relay_listen_ip.as_deref())
+        .bind(u.relay_port.map(|p| p as i64))
+        .bind(u.relay_port_auto.map(|b| b as i64))
+        .bind(u.relay_protocol.as_deref())
+        .bind(u.relay_external_addr.as_deref())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1060,6 +1076,13 @@ pub struct ClientRow {
     pub port_range: String,
     pub port_alloc_mode: String,
     pub allow_private_egress: bool,
+    /// 节点级共享中继口配置（2B）。
+    pub relay_enabled: bool,
+    pub relay_listen_ip: String,
+    pub relay_port: u16,
+    pub relay_port_auto: bool,
+    pub relay_protocol: String,
+    pub relay_external_addr: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1071,6 +1094,12 @@ pub struct ClientNetworkUpdate {
     pub port_range: Option<String>,
     pub port_alloc_mode: Option<String>,
     pub allow_private_egress: Option<bool>,
+    pub relay_enabled: Option<bool>,
+    pub relay_listen_ip: Option<String>,
+    pub relay_port: Option<u16>,
+    pub relay_port_auto: Option<bool>,
+    pub relay_protocol: Option<String>,
+    pub relay_external_addr: Option<String>,
 }
 
 impl ClientRow {
@@ -1098,6 +1127,12 @@ impl ClientRow {
             port_range: r.get(19),
             port_alloc_mode: r.get(20),
             allow_private_egress: r.get::<i64, _>(21) != 0,
+            relay_enabled: r.get::<i64, _>(22) != 0,
+            relay_listen_ip: r.get(23),
+            relay_port: r.get::<i64, _>(24) as u16,
+            relay_port_auto: r.get::<i64, _>(25) != 0,
+            relay_protocol: r.get(26),
+            relay_external_addr: r.get(27),
         }
     }
 }
@@ -1283,8 +1318,8 @@ impl Db {
         let tid = r.last_insert_rowid();
         for n in nodes {
             sqlx::query(
-                "INSERT INTO direct_tunnel_nodes (tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+                "INSERT INTO direct_tunnel_nodes (tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, connect_mode, resolved_connect_mode, use_shared_relay, reverse_use_shared_relay, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
             )
             .bind(tid)
             .bind(&n.client_id)
@@ -1299,6 +1334,10 @@ impl Db {
             .bind(&n.auth_secret_old)
             .bind(n.auth_version.max(1))
             .bind(n.priority)
+            .bind(&n.connect_mode)
+            .bind(&n.resolved_connect_mode)
+            .bind(n.use_shared_relay as i64)
+            .bind(n.reverse_use_shared_relay as i64)
             .bind(now)
             .execute(&mut *tx)
             .await?;
@@ -1383,7 +1422,7 @@ impl Db {
                 };
                 sqlx::query(
                     "UPDATE direct_tunnel_nodes \
-                     SET listen_port=?2, port_auto=?3, connect_ip=?4, protocol=?5, strategy=?6, auth_secret=?7, priority=?8, updated_at=?9 \
+                     SET listen_port=?2, port_auto=?3, connect_ip=?4, protocol=?5, strategy=?6, auth_secret=?7, priority=?8, connect_mode=?9, resolved_connect_mode=?10, use_shared_relay=?11, reverse_use_shared_relay=?12, updated_at=?13 \
                      WHERE id=?1",
                 )
                 .bind(old_id)
@@ -1394,13 +1433,17 @@ impl Db {
                 .bind(&n.strategy)
                 .bind(secret_to_keep)
                 .bind(n.priority)
+                .bind(&n.connect_mode)
+                .bind(&n.resolved_connect_mode)
+                .bind(n.use_shared_relay as i64)
+                .bind(n.reverse_use_shared_relay as i64)
                 .bind(now)
                 .execute(&mut *tx)
                 .await?;
             } else {
                 sqlx::query(
-                    "INSERT INTO direct_tunnel_nodes (tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+                    "INSERT INTO direct_tunnel_nodes (tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, connect_mode, resolved_connect_mode, use_shared_relay, reverse_use_shared_relay, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
                 )
                 .bind(tunnel_id)
                 .bind(&n.client_id)
@@ -1415,6 +1458,10 @@ impl Db {
                 .bind(&n.auth_secret_old)
                 .bind(n.auth_version.max(1))
                 .bind(n.priority)
+                .bind(&n.connect_mode)
+                .bind(&n.resolved_connect_mode)
+                .bind(n.use_shared_relay as i64)
+                .bind(n.reverse_use_shared_relay as i64)
                 .bind(now)
                 .execute(&mut *tx)
                 .await?;
@@ -1451,7 +1498,7 @@ impl Db {
         tunnel_id: i64,
     ) -> Result<Vec<DirectTunnelNodeRow>> {
         let rows = sqlx::query(
-            "SELECT id, tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, created_at, updated_at \
+            "SELECT id, tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, created_at, updated_at, connect_mode, resolved_connect_mode, use_shared_relay, reverse_use_shared_relay \
              FROM direct_tunnel_nodes WHERE tunnel_id = ?1 ORDER BY hop_index, priority, id",
         )
         .bind(tunnel_id)
@@ -1462,7 +1509,7 @@ impl Db {
 
     pub async fn list_all_direct_tunnel_nodes(&self) -> Result<Vec<DirectTunnelNodeRow>> {
         let rows = sqlx::query(
-            "SELECT id, tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, created_at, updated_at \
+            "SELECT id, tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, created_at, updated_at, connect_mode, resolved_connect_mode, use_shared_relay, reverse_use_shared_relay \
              FROM direct_tunnel_nodes ORDER BY tunnel_id, hop_index, priority, id",
         )
         .fetch_all(&self.pool)
@@ -1475,7 +1522,7 @@ impl Db {
         client_id: &str,
     ) -> Result<Vec<DirectTunnelNodeRow>> {
         let rows = sqlx::query(
-            "SELECT id, tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, created_at, updated_at \
+            "SELECT id, tunnel_id, client_id, role, hop_index, listen_port, port_auto, connect_ip, protocol, strategy, auth_secret, auth_secret_old, auth_version, priority, created_at, updated_at, connect_mode, resolved_connect_mode, use_shared_relay, reverse_use_shared_relay \
              FROM direct_tunnel_nodes WHERE client_id = ?1 ORDER BY tunnel_id, hop_index, priority, id",
         )
         .bind(client_id)
@@ -1857,9 +1904,10 @@ impl Db {
     }
 
     /// 跨表查询某客户端节点当前已被占用的全部监听端口（在单事务快照内执行，保证 4 表读取一致）：
-    /// 1. 该节点作为 `entry` 参与的隧道下的 `direct_tunnel_forwards`（`exclude_tunnel_nodes_of` 同时排除该隧道角色迁移时的旧 `entry` 占用）；
-    /// 2. 该节点作为 `middle` / `exit` 的 `direct_tunnel_nodes.listen_port`；
-    /// 3. 该节点上的 `visitors.bind_port`。
+    /// 1. 该节点作为 `entry` 参与的隧道下的 `direct_tunnel_forwards`（由 `exclude_tunnel_forwards_of` 独立控制，编辑隧道分配 `entry` 反向口时不排除本隧道既有转发）；
+    /// 2. 该节点作为正向/反向独享监听方的 `direct_tunnel_nodes.listen_port`（按实际监听协议计算 L4）；
+    /// 3. 该节点开启的节点级共享中继口（`clients.relay_enabled = 1 AND relay_port > 0`）；
+    /// 4. 该节点上的 `visitors.bind_port`。
     pub async fn list_client_occupied_ports(
         &self,
         client_id: &str,
@@ -1867,13 +1915,36 @@ impl Db {
         exclude_forward_id: Option<i64>,
         exclude_visitor_id: Option<i64>,
     ) -> Result<Vec<OccupiedPort>> {
+        self.list_client_occupied_ports_ex(
+            client_id,
+            exclude_tunnel_nodes_of,
+            exclude_tunnel_nodes_of,
+            exclude_forward_id,
+            exclude_visitor_id,
+            false,
+        )
+        .await
+    }
+
+    /// 细粒度跨表端口占用查询（支持独立控制排除隧道节点口、排除隧道转发口、排除本节点共享中继口）。
+    pub async fn list_client_occupied_ports_ex(
+        &self,
+        client_id: &str,
+        exclude_tunnel_nodes_of: Option<i64>,
+        exclude_tunnel_forwards_of: Option<i64>,
+        exclude_forward_id: Option<i64>,
+        exclude_visitor_id: Option<i64>,
+        exclude_client_relay: bool,
+    ) -> Result<Vec<OccupiedPort>> {
         let mut tx = self.pool.begin().await?;
         let out = Self::list_client_occupied_ports_conn(
             &mut tx,
             client_id,
             exclude_tunnel_nodes_of,
+            exclude_tunnel_forwards_of,
             exclude_forward_id,
             exclude_visitor_id,
+            exclude_client_relay,
         )
         .await?;
         tx.commit().await?;
@@ -1885,18 +1956,62 @@ impl Db {
         conn: &mut sqlx::SqliteConnection,
         client_id: &str,
         exclude_tunnel_nodes_of: Option<i64>,
+        exclude_tunnel_forwards_of: Option<i64>,
         exclude_forward_id: Option<i64>,
         exclude_visitor_id: Option<i64>,
+        exclude_client_relay: bool,
     ) -> Result<Vec<OccupiedPort>> {
         let mut out = Vec::new();
-        let default_listen_ip: String =
-            sqlx::query_scalar("SELECT listen_ip FROM clients WHERE id = ?1")
-                .bind(client_id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .unwrap_or_else(|| "0.0.0.0".into());
+        let cli_row = sqlx::query(
+            "SELECT listen_ip, relay_enabled, relay_listen_ip, relay_port, relay_protocol FROM clients WHERE id = ?1",
+        )
+        .bind(client_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let (default_listen_ip, relay_enabled, relay_listen_ip, relay_port, relay_protocol) =
+            if let Some(r) = cli_row {
+                let lip: String = r.get(0);
+                let eff_lip = if lip.trim().is_empty() {
+                    "0.0.0.0".to_string()
+                } else {
+                    lip.trim().to_string()
+                };
+                (
+                    eff_lip,
+                    r.get::<i64, _>(1) != 0,
+                    r.get::<String, _>(2),
+                    r.get::<i64, _>(3) as u16,
+                    r.get::<String, _>(4),
+                )
+            } else {
+                (
+                    "0.0.0.0".to_string(),
+                    false,
+                    String::new(),
+                    0u16,
+                    "tls".to_string(),
+                )
+            };
 
-        // 1. 入口转发规则占用（DISTINCT 避免重复；编辑隧道变更节点角色时跳过该隧道旧 entry 绑定）
+        // 0. 节点级共享中继口占用（bind_ip 优先 relay_listen_ip，为空回落 clients.listen_ip -> 0.0.0.0）
+        if !exclude_client_relay && relay_enabled && relay_port > 0 {
+            let bind_ip = if relay_listen_ip.trim().is_empty() {
+                default_listen_ip.clone()
+            } else {
+                relay_listen_ip.trim().to_string()
+            };
+            let l4 = rh_protocol::TunnelTransport::parse(&relay_protocol)
+                .map(|p| p.l4_proto())
+                .unwrap_or("tcp");
+            out.push(OccupiedPort {
+                proto: l4.into(),
+                bind_ip,
+                port: relay_port,
+                source: format!("node_relay:{client_id}"),
+            });
+        }
+
+        // 1. 入口转发规则占用（DISTINCT 避免重复；由 exclude_tunnel_forwards_of 独立控制）
         let fwd_rows = sqlx::query(
             "SELECT DISTINCT f.id, f.tunnel_id, f.name, f.protocol, f.listen_ip, f.listen_port \
              FROM direct_tunnel_forwards f \
@@ -1909,7 +2024,7 @@ impl Db {
         for r in fwd_rows {
             let fid: i64 = r.get(0);
             let tid: i64 = r.get(1);
-            if exclude_forward_id == Some(fid) || exclude_tunnel_nodes_of == Some(tid) {
+            if exclude_forward_id == Some(fid) || exclude_tunnel_forwards_of == Some(tid) {
                 continue;
             }
             let name: String = r.get(2);
@@ -1939,12 +2054,18 @@ impl Db {
             }
         }
 
-        // 2. 中继监听端口占用（middle / exit）
+        // 2. 隧道节点独享中继监听端口占用（正向按本行协议推导 L4；反向按 hop_index+1 反向节点协议推导 L4）
         let node_rows = sqlx::query(
-            "SELECT n.id, n.tunnel_id, n.role, n.listen_port, CASE WHEN n.protocol != '' THEN n.protocol ELSE t.protocol END \
+            "SELECT n.id, n.tunnel_id, n.role, n.listen_port, \
+                    CASE WHEN n.protocol != '' THEN n.protocol ELSE t.protocol END AS fwd_proto, \
+                    n.resolved_connect_mode, n.use_shared_relay, n.reverse_use_shared_relay, \
+                    (SELECT CASE WHEN d.protocol != '' THEN d.protocol ELSE t.protocol END \
+                     FROM direct_tunnel_nodes d \
+                     WHERE d.tunnel_id = n.tunnel_id AND d.hop_index = n.hop_index + 1 AND d.resolved_connect_mode = 'reverse' \
+                     LIMIT 1) AS rev_proto \
              FROM direct_tunnel_nodes n \
              INNER JOIN direct_tunnels t ON t.id = n.tunnel_id \
-             WHERE n.client_id = ?1 AND n.role IN ('middle','exit') AND n.listen_port > 0",
+             WHERE n.client_id = ?1 AND n.listen_port > 0",
         )
         .bind(client_id)
         .fetch_all(&mut *conn)
@@ -1957,16 +2078,40 @@ impl Db {
             }
             let role: String = r.get(2);
             let port = r.get::<i64, _>(3) as u16;
-            let tproto: String = r.get(4);
-            let l4 = rh_protocol::TunnelTransport::parse(&tproto)
-                .map(|p| p.l4_proto())
-                .unwrap_or("tcp");
-            out.push(OccupiedPort {
-                proto: l4.into(),
-                bind_ip: default_listen_ip.clone(),
-                port,
-                source: format!("relay:{nid}(tunnel={tid},{role})"),
-            });
+            let fwd_proto: String = r.get(4);
+            let resolved_mode: String = r.get(5);
+            let use_shared: bool = r.get::<i64, _>(6) != 0;
+            let rev_use_shared: bool = r.get::<i64, _>(7) != 0;
+            let rev_proto: Option<String> = r.get(8);
+
+            let mut pushed_l4: Option<&'static str> = None;
+            if (role == "middle" || role == "exit") && resolved_mode == "forward" && !use_shared {
+                let l4 = rh_protocol::TunnelTransport::parse(&fwd_proto)
+                    .map(|p| p.l4_proto())
+                    .unwrap_or("tcp");
+                pushed_l4 = Some(l4);
+                out.push(OccupiedPort {
+                    proto: l4.into(),
+                    bind_ip: default_listen_ip.clone(),
+                    port,
+                    source: format!("relay:{nid}(tunnel={tid},{role})"),
+                });
+            }
+            if let Some(rp) = rev_proto {
+                if !rev_use_shared {
+                    let l4 = rh_protocol::TunnelTransport::parse(&rp)
+                        .map(|p| p.l4_proto())
+                        .unwrap_or("tcp");
+                    if pushed_l4 != Some(l4) {
+                        out.push(OccupiedPort {
+                            proto: l4.into(),
+                            bind_ip: default_listen_ip.clone(),
+                            port,
+                            source: format!("reverse_relay:{nid}(tunnel={tid},{role})"),
+                        });
+                    }
+                }
+            }
         }
 
         // 3. Visitor 本地端口占用
@@ -2059,6 +2204,10 @@ pub struct DirectTunnelNodeRow {
     pub auth_secret_old: String,
     pub auth_version: i64,
     pub priority: i64,
+    pub connect_mode: String,
+    pub resolved_connect_mode: String,
+    pub use_shared_relay: bool,
+    pub reverse_use_shared_relay: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -2094,6 +2243,10 @@ impl std::fmt::Debug for DirectTunnelNodeRow {
             )
             .field("auth_version", &self.auth_version)
             .field("priority", &self.priority)
+            .field("connect_mode", &self.connect_mode)
+            .field("resolved_connect_mode", &self.resolved_connect_mode)
+            .field("use_shared_relay", &self.use_shared_relay)
+            .field("reverse_use_shared_relay", &self.reverse_use_shared_relay)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish()
@@ -2119,6 +2272,10 @@ impl DirectTunnelNodeRow {
             priority: r.get(13),
             created_at: r.get(14),
             updated_at: r.get(15),
+            connect_mode: r.get(16),
+            resolved_connect_mode: r.get(17),
+            use_shared_relay: r.get::<i64, _>(18) != 0,
+            reverse_use_shared_relay: r.get::<i64, _>(19) != 0,
         }
     }
 }
@@ -2204,6 +2361,10 @@ pub struct NewDirectTunnelNode {
     pub auth_secret_old: String,
     pub auth_version: i64,
     pub priority: i64,
+    pub connect_mode: String,
+    pub resolved_connect_mode: String,
+    pub use_shared_relay: bool,
+    pub reverse_use_shared_relay: bool,
 }
 
 impl std::fmt::Debug for NewDirectTunnelNode {
@@ -2235,6 +2396,10 @@ impl std::fmt::Debug for NewDirectTunnelNode {
             )
             .field("auth_version", &self.auth_version)
             .field("priority", &self.priority)
+            .field("connect_mode", &self.connect_mode)
+            .field("resolved_connect_mode", &self.resolved_connect_mode)
+            .field("use_shared_relay", &self.use_shared_relay)
+            .field("reverse_use_shared_relay", &self.reverse_use_shared_relay)
             .finish()
     }
 }
@@ -2410,6 +2575,10 @@ mod tests {
                         auth_secret_old: String::new(),
                         auth_version: 1,
                         priority: 0,
+                        connect_mode: "forward".into(),
+                        resolved_connect_mode: "forward".into(),
+                        use_shared_relay: false,
+                        reverse_use_shared_relay: false,
                     },
                     NewDirectTunnelNode {
                         client_id: "c-exit".into(),
@@ -2424,6 +2593,10 @@ mod tests {
                         auth_secret_old: String::new(),
                         auth_version: 1,
                         priority: 0,
+                        connect_mode: "forward".into(),
+                        resolved_connect_mode: "forward".into(),
+                        use_shared_relay: false,
+                        reverse_use_shared_relay: false,
                     },
                 ],
                 &["c-entry".into(), "c-exit".into()],
@@ -2474,6 +2647,10 @@ mod tests {
                         auth_secret_old: String::new(),
                         auth_version: 1,
                         priority: 0,
+                        connect_mode: "forward".into(),
+                        resolved_connect_mode: "forward".into(),
+                        use_shared_relay: false,
+                        reverse_use_shared_relay: false,
                     },
                     NewDirectTunnelNode {
                         client_id: "c-exit".into(),
@@ -2488,6 +2665,10 @@ mod tests {
                         auth_secret_old: String::new(),
                         auth_version: 1,
                         priority: 0,
+                        connect_mode: "forward".into(),
+                        resolved_connect_mode: "forward".into(),
+                        use_shared_relay: false,
+                        reverse_use_shared_relay: false,
                     },
                 ],
                 &["c-entry".into(), "c-exit".into()],
@@ -2616,5 +2797,214 @@ mod tests {
         assert!(deleted);
         assert!(db.get_direct_forward(fid).await.unwrap().is_none());
         db.delete_client("c-exit").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_0007_reverse_shared_relay_and_occupied_ports() {
+        let db = Db::open("sqlite::memory:").await.unwrap();
+        db.create_client("c-entry", "entry", &"a".repeat(64), "")
+            .await
+            .unwrap();
+        db.create_client("c-exit", "exit", &"b".repeat(64), "")
+            .await
+            .unwrap();
+
+        // 1. 节点共享中继口配置 + relay_listen_ip 空串回落 clients.listen_ip
+        db.update_client_network(
+            "c-entry",
+            &ClientNetworkUpdate {
+                listen_ip: Some("10.0.0.2".into()),
+                relay_enabled: Some(true),
+                relay_listen_ip: Some(String::new()),
+                relay_port: Some(17200),
+                relay_port_auto: Some(false),
+                relay_protocol: Some("tls".into()),
+                relay_external_addr: Some("203.0.113.2:27200".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let ce = db.get_client("c-entry").await.unwrap().unwrap();
+        assert!(ce.relay_enabled);
+        assert_eq!(ce.relay_port, 17200);
+        assert_eq!(ce.relay_protocol, "tls");
+        assert_eq!(ce.relay_external_addr, "203.0.113.2:27200");
+
+        let occ_entry = db
+            .list_client_occupied_ports_ex("c-entry", None, None, None, None, false)
+            .await
+            .unwrap();
+        assert!(occ_entry
+            .iter()
+            .any(|o| o.proto == "tcp" && o.bind_ip == "10.0.0.2" && o.port == 17200));
+        // exclude_client_relay = true 排除自身共享口
+        let occ_excl = db
+            .list_client_occupied_ports_ex("c-entry", None, None, None, None, true)
+            .await
+            .unwrap();
+        assert!(!occ_excl.iter().any(|o| o.port == 17200));
+
+        // 2. 反向独享口按 hop+1 协议（quic -> udp）计算 L4，且 exclude_tunnel_forwards_of=None 保留本隧道转发防自冲突
+        let (tid, _) = db
+            .create_direct_tunnel_with_nodes(
+                &NewDirectTunnel {
+                    name: "rev-quic".into(),
+                    enabled: true,
+                    protocol: "tls".into(),
+                    ip_preference: "auto".into(),
+                    use_compression: false,
+                    allow_private_targets: false,
+                    bandwidth_limit: String::new(),
+                    remark: String::new(),
+                },
+                &[
+                    NewDirectTunnelNode {
+                        client_id: "c-entry".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 25500,
+                        port_auto: false,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        auth_secret: String::new(),
+                        auth_secret_old: String::new(),
+                        auth_version: 1,
+                        priority: 0,
+                        connect_mode: "forward".into(),
+                        resolved_connect_mode: "forward".into(),
+                        use_shared_relay: false,
+                        reverse_use_shared_relay: false,
+                    },
+                    NewDirectTunnelNode {
+                        client_id: "c-exit".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 0,
+                        port_auto: false,
+                        connect_ip: String::new(),
+                        protocol: "quic".into(),
+                        strategy: "fifo".into(),
+                        auth_secret: "c".repeat(64),
+                        auth_secret_old: String::new(),
+                        auth_version: 1,
+                        priority: 0,
+                        connect_mode: "reverse".into(),
+                        resolved_connect_mode: "reverse".into(),
+                        use_shared_relay: false,
+                        reverse_use_shared_relay: false,
+                    },
+                ],
+                &["c-entry".into(), "c-exit".into()],
+            )
+            .await
+            .unwrap();
+        let (_fid, _) = db
+            .create_direct_forward(
+                &NewDirectTunnelForward {
+                    tunnel_id: tid,
+                    name: "f-udp".into(),
+                    enabled: true,
+                    protocol: "udp".into(),
+                    listen_ip: String::new(),
+                    listen_port: 25501,
+                    port_auto: false,
+                    remote_addrs: vec!["1.1.1.1:53".into()],
+                    target_strategy: "fifo".into(),
+                    proxy_proto_in: "none".into(),
+                    proxy_proto_out: "none".into(),
+                    bandwidth_limit: String::new(),
+                    max_conns: 0,
+                    remark: String::new(),
+                },
+                &["c-entry".into()],
+            )
+            .await
+            .unwrap();
+
+        let occ_rev = db
+            .list_client_occupied_ports_ex("c-entry", None, None, None, None, false)
+            .await
+            .unwrap();
+        assert!(
+            occ_rev.iter().any(|o| o.proto == "udp" && o.port == 25500),
+            "entry 独享反向口应按 hop+1 的 quic 协议记录为 UDP: {occ_rev:?}"
+        );
+        assert!(
+            !occ_rev.iter().any(|o| o.proto == "tcp" && o.port == 25500),
+            "entry 独享反向口不得按自身 tls 误记为 TCP"
+        );
+        // 编辑隧道仅排除 nodes、不排除本隧道 forwards：25501 必须仍在占用集内防止反向口与转发口自冲突
+        let occ_edit = db
+            .list_client_occupied_ports_ex("c-entry", Some(tid), None, None, None, false)
+            .await
+            .unwrap();
+        assert!(!occ_edit.iter().any(|o| o.port == 25500));
+        assert!(occ_edit.iter().any(|o| o.proto == "udp" && o.port == 25501));
+
+        // 3. 原地 update_direct_tunnel_with_nodes 同步更新 4 个新列
+        let (ok, _) = db
+            .update_direct_tunnel_with_nodes(
+                tid,
+                &NewDirectTunnel {
+                    name: "rev-quic".into(),
+                    enabled: true,
+                    protocol: "tls".into(),
+                    ip_preference: "auto".into(),
+                    use_compression: false,
+                    allow_private_targets: false,
+                    bandwidth_limit: String::new(),
+                    remark: String::new(),
+                },
+                &[
+                    NewDirectTunnelNode {
+                        client_id: "c-entry".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        port_auto: false,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        auth_secret: String::new(),
+                        auth_secret_old: String::new(),
+                        auth_version: 1,
+                        priority: 0,
+                        connect_mode: "forward".into(),
+                        resolved_connect_mode: "forward".into(),
+                        use_shared_relay: false,
+                        reverse_use_shared_relay: true,
+                    },
+                    NewDirectTunnelNode {
+                        client_id: "c-exit".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 0,
+                        port_auto: false,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        auth_secret: "c".repeat(64),
+                        auth_secret_old: String::new(),
+                        auth_version: 1,
+                        priority: 0,
+                        connect_mode: "auto".into(),
+                        resolved_connect_mode: "reverse".into(),
+                        use_shared_relay: false,
+                        reverse_use_shared_relay: false,
+                    },
+                ],
+                &["c-entry".into(), "c-exit".into()],
+            )
+            .await
+            .unwrap();
+        assert!(ok);
+        let updated_nodes = db.list_direct_tunnel_nodes(tid).await.unwrap();
+        let entry_u = updated_nodes.iter().find(|n| n.role == "entry").unwrap();
+        let exit_u = updated_nodes.iter().find(|n| n.role == "exit").unwrap();
+        assert!(entry_u.reverse_use_shared_relay);
+        assert_eq!(exit_u.connect_mode, "auto");
+        assert_eq!(exit_u.resolved_connect_mode, "reverse");
     }
 }

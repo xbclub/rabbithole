@@ -11,8 +11,11 @@
 //! - `Middle` 模式校验 `open.tunnel_id == cfg.tunnel_id`，将入站 `hop_ttl` 钳制 `min(8)` 且
 //!   递减转发下一跳 `PeerPool`，双端 `RhMuxStream` 直接走 `mux_relay_mux` 零拷贝直通。
 
+#[cfg(test)]
+use crate::tunnel::auth::server_handshake;
 use crate::tunnel::auth::{
-    run_server_keepalive, server_handshake, to_transport_protocol, MuxShutdownGuard,
+    run_server_keepalive, server_handshake_dispatch, to_transport_protocol, MuxShutdownGuard,
+    PeerAuthLookup,
 };
 use crate::tunnel::pool::RouteHandle;
 use crate::tunnel::ssrf;
@@ -22,28 +25,29 @@ use futures::FutureExt as _;
 use rh_core::proxyproto::{self, ProxyProtoInfo};
 use rh_protocol::message::{forward_flags, udp_packet, ProxyProto};
 use rh_protocol::{
-    frame, FrameType, PeerOpenStream, RelayListenerSpec, StreamProto, TunnelNodeRole,
+    frame, FrameType, NodeRelaySpec, PeerLinkMode, PeerOpenStream, RelayListenerSpec,
+    ReverseListenConfig, StreamProto, TunnelNodeRole, TunnelRouteSpec, TunnelTransport,
     DEFAULT_HOP_TTL,
 };
 use rh_transport::{
     BoxedIo, PrependedIo, ServerTransportConfig, TlsServerOptions, TransportListener,
     MUX_STREAMS_UNLIMITED,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::AtomicUsize;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{watch, RwLock, Semaphore};
+use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 /// 每 IP 未认证并发握手上限（防公网端口扫描/慢速握手洪泛）。
 const MAX_UNAUTH_PER_IP: usize = 64;
 /// 出口单监听器活跃 UDP socket 硬上限（防伪造源端口 UDP 洪泛耗尽 fd）。
-const MAX_EXIT_UDP_SOCKETS: usize = 4096;
+pub(crate) const MAX_EXIT_UDP_SOCKETS: usize = 4096;
 /// 业务流首帧 `PEER_OPEN_STREAM` 读取超时。
 const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// 出口拨号目标 TCP 超时。
@@ -54,17 +58,1088 @@ const EXIT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 供 `Middle` 模式查询下一跳路由的回调集合（打破 mod ↔ listener 循环依赖）。
 pub type RouteLookup = Arc<dyn Fn(u64) -> Option<Arc<RouteHandle>> + Send + Sync>;
 
-/// 运行中中继监听器的句柄（持热更新配置、取消令牌与退出闩锁）。
+/// 业务流处理器共享配置（同时服务正向监听器、共享中继口与反向拨号器）。
+#[derive(Debug, Clone)]
+pub(crate) struct StreamHandlerConfig {
+    pub id: u64,
+    pub tunnel_id: u64,
+    pub role: TunnelNodeRole,
+    pub allow_private_targets: bool,
+    pub next_route_id: Option<u64>,
+}
+
+impl From<&RelayListenerSpec> for StreamHandlerConfig {
+    fn from(s: &RelayListenerSpec) -> Self {
+        Self {
+            id: s.id,
+            tunnel_id: s.tunnel_id,
+            role: s.role,
+            allow_private_targets: s.allow_private_targets,
+            next_route_id: s.next_route_id,
+        }
+    }
+}
+
+/// 归一化监听端口键：经 `parse_bind_ip` 归一化，消除 `""` vs `"0.0.0.0"`、`"::0"` vs `"::"` 碰撞。
+pub type BindKey = (IpAddr, u16, TunnelTransport);
+
+pub fn normalize_bind_key(
+    listen_addr: &str,
+    listen_port: u16,
+    transport: TunnelTransport,
+) -> Result<BindKey> {
+    let eff = if listen_addr.trim().is_empty() {
+        "0.0.0.0"
+    } else {
+        listen_addr.trim()
+    };
+    let ip = rh_core::net::parse_bind_ip(eff)
+        .ok_or_else(|| anyhow!("invalid relay listen_addr: {listen_addr}"))?;
+    Ok((ip, listen_port, transport))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DedicatedOwner {
+    Listener(u64),
+    Route(u64),
+}
+
+#[derive(Clone)]
+struct ForwardBinding {
+    listener_id: u64,
+    shared_cfg: Arc<RwLock<StreamHandlerConfig>>,
+    secrets: Arc<StdRwLock<(String, String)>>,
+    binding_cancel: CancellationToken,
+}
+
+#[derive(Clone)]
+struct ReverseBinding {
+    route_id: u64,
+    route: Arc<RouteHandle>,
+}
+
+#[derive(Default)]
+struct PortBindingTable {
+    /// 正向入站按 `tunnel_id` 索引（同节点同隧道至多 1 个正向监听器，兼容 `v0.10.x` 缺省 `node_id=0`）。
+    forward: HashMap<u64, ForwardBinding>,
+    /// 反向入站按 `(tunnel_id, peer_node_id)` 索引。
+    reverse: HashMap<(u64, u64), ReverseBinding>,
+}
+
+struct HubPortSlot {
+    shared_owner: AtomicBool,
+    dedicated_owners: Mutex<HashSet<DedicatedOwner>>,
+    dedicated_bindings: Arc<StdRwLock<PortBindingTable>>,
+    cancel: CancellationToken,
+    exit: watch::Receiver<()>,
+    #[allow(dead_code)]
+    local_addr: SocketAddr,
+}
+
+impl HubPortSlot {
+    async fn stop_and_wait(&self) {
+        self.cancel.cancel();
+        let mut rx = self.exit.clone();
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while rx.changed().await.is_ok() {}
+        })
+        .await;
+    }
+}
+
+enum ListenerTrack {
+    Shared {
+        tunnel_id: u64,
+        binding_cancel: CancellationToken,
+    },
+    Dedicated {
+        bind_key: BindKey,
+        tunnel_id: u64,
+        binding_cancel: CancellationToken,
+    },
+}
+
+struct RouteReverseTrack {
+    use_shared: bool,
+    bind_key: Option<BindKey>,
+    tunnel_id: u64,
+    peer_node_ids: Vec<u64>,
+}
+
+/// 进程级统一中继入站分发器（2B 节点级共享中继口 + 独享口按归一化 `BindKey` 引用计数复用）。
+pub struct RelayIngressHub {
+    shared_bindings: Arc<StdRwLock<PortBindingTable>>,
+    shared_port_key: Mutex<Option<BindKey>>,
+    shared_ready: StdRwLock<Result<(), String>>,
+    ports: Mutex<HashMap<BindKey, Arc<HubPortSlot>>>,
+    listener_tracks: Mutex<HashMap<u64, ListenerTrack>>,
+    route_tracks: Mutex<HashMap<u64, RouteReverseTrack>>,
+}
+
+impl Default for RelayIngressHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RelayIngressHub {
+    pub fn new() -> Self {
+        Self {
+            shared_bindings: Arc::new(StdRwLock::new(PortBindingTable::default())),
+            shared_port_key: Mutex::new(None),
+            shared_ready: StdRwLock::new(Err("node shared relay not enabled".into())),
+            ports: Mutex::new(HashMap::new()),
+            listener_tracks: Mutex::new(HashMap::new()),
+            route_tracks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn shared_relay_status(&self) -> Result<(), String> {
+        self.shared_ready.read().unwrap().clone()
+    }
+
+    /// 返回当前在 Hub 中登记的全部正向监听器 ID（供 `exec_apply_sync` 精确清理废弃实体）。
+    pub async fn forward_listener_ids(&self) -> Vec<u64> {
+        self.listener_tracks.lock().await.keys().copied().collect()
+    }
+
+    /// 供 `stats.rs::handle_diagnose` 查询共享/独享正向出口监听器配置。
+    pub async fn lookup_exit_by_tunnel(&self, tunnel_id: u64) -> Option<(u64, bool)> {
+        let shared_cand = {
+            let g = self.shared_bindings.read().unwrap();
+            g.forward
+                .get(&tunnel_id)
+                .map(|b| (b.listener_id, b.shared_cfg.clone()))
+        };
+        if let Some((lid, cfg_lock)) = shared_cand {
+            let cfg = cfg_lock.read().await;
+            if cfg.role == TunnelNodeRole::Exit {
+                return Some((lid, cfg.allow_private_targets));
+            }
+        }
+        let port_list: Vec<Arc<HubPortSlot>> = self.ports.lock().await.values().cloned().collect();
+        for p in port_list {
+            let cand = {
+                let g = p.dedicated_bindings.read().unwrap();
+                g.forward
+                    .get(&tunnel_id)
+                    .map(|b| (b.listener_id, b.shared_cfg.clone()))
+            };
+            if let Some((lid, cfg_lock)) = cand {
+                let cfg = cfg_lock.read().await;
+                if cfg.role == TunnelNodeRole::Exit {
+                    return Some((lid, cfg.allow_private_targets));
+                }
+            }
+        }
+        None
+    }
+
+    /// 应用/停用节点级共享中继口（`NodeRelaySpec`）。`bind_key` 未变时零重启、零抖动；
+    /// `enabled == true && listen_port == 0` 显式报错拒绑（防止静默绑定随机临时口黑洞）。
+    pub async fn apply_node_relay(
+        &self,
+        spec: Option<NodeRelaySpec>,
+        route_lookup: RouteLookup,
+        parent_shutdown: CancellationToken,
+    ) -> Result<()> {
+        let Some(spec) = spec.filter(|s| s.enabled) else {
+            self.stop_node_relay().await;
+            return Ok(());
+        };
+        if spec.listen_port == 0 {
+            self.stop_node_relay().await;
+            let msg = "node shared relay listen_port must be > 0";
+            *self.shared_ready.write().unwrap() = Err(msg.into());
+            bail!("{msg}");
+        }
+        let new_key = normalize_bind_key(&spec.listen_addr, spec.listen_port, spec.transport)?;
+        {
+            let cur = *self.shared_port_key.lock().await;
+            if cur == Some(new_key) && self.shared_ready.read().unwrap().is_ok() {
+                return Ok(());
+            }
+        }
+        // 端口/协议变更：先释放旧共享口所有权，再绑定新口
+        self.stop_node_relay().await;
+
+        let slot = match self
+            .ensure_port_slot(new_key, true, route_lookup, parent_shutdown)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                *self.shared_ready.write().unwrap() = Err(format!("bind_error: {e}"));
+                return Err(e);
+            }
+        };
+        slot.shared_owner.store(true, Ordering::Release);
+        *self.shared_port_key.lock().await = Some(new_key);
+        *self.shared_ready.write().unwrap() = Ok(());
+        Ok(())
+    }
+
+    pub async fn stop_node_relay(&self) {
+        let old_key = self.shared_port_key.lock().await.take();
+        *self.shared_ready.write().unwrap() = Err("node shared relay not enabled".into());
+        if let Some(key) = old_key {
+            let slot_to_stop = {
+                let mut ports = self.ports.lock().await;
+                if let Some(slot) = ports.get(&key) {
+                    slot.shared_owner.store(false, Ordering::Release);
+                    let empty = slot.dedicated_owners.lock().await.is_empty();
+                    if empty {
+                        ports.remove(&key)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(slot) = slot_to_stop {
+                slot.stop_and_wait().await;
+            }
+        }
+    }
+
+    /// 预释放：在 `exec_apply_sync` 绑定新口前，提前解绑停用或 `bind_key` 变更的旧共享口/独享口（防 `EADDRINUSE`）。
+    pub async fn pre_release_for_sync(
+        &self,
+        desired_node_relay: Option<&NodeRelaySpec>,
+        desired_listeners: &[RelayListenerSpec],
+        desired_routes: &[TunnelRouteSpec],
+    ) {
+        // 1. 预解绑停用或 bind_key 变更的 node_relay
+        let desired_nr_key = desired_node_relay
+            .filter(|s| s.enabled && s.listen_port > 0)
+            .and_then(|s| normalize_bind_key(&s.listen_addr, s.listen_port, s.transport).ok());
+        if *self.shared_port_key.lock().await != desired_nr_key {
+            self.stop_node_relay().await;
+        }
+
+        // 2. 预解绑停用、切去共享口或 bind_key 变更的独享 listener
+        let mut desired_ln_map: HashMap<u64, &RelayListenerSpec> = HashMap::new();
+        for l in desired_listeners {
+            desired_ln_map.insert(l.id, l);
+        }
+        let stale_lns: Vec<u64> = {
+            let tracks = self.listener_tracks.lock().await;
+            tracks
+                .iter()
+                .filter_map(|(&id, tr)| match tr {
+                    ListenerTrack::Dedicated { bind_key, .. } => {
+                        let keep_same = desired_ln_map.get(&id).is_some_and(|spec| {
+                            spec.enabled
+                                && !spec.use_shared_relay
+                                && normalize_bind_key(
+                                    &spec.listen_addr,
+                                    spec.listen_port,
+                                    spec.transport,
+                                )
+                                .ok()
+                                    == Some(*bind_key)
+                        });
+                        (!keep_same).then_some(id)
+                    }
+                    ListenerTrack::Shared { .. } => {
+                        let keep_shared = desired_ln_map
+                            .get(&id)
+                            .is_some_and(|spec| spec.enabled && spec.use_shared_relay);
+                        (!keep_shared).then_some(id)
+                    }
+                })
+                .collect()
+        };
+        for id in stale_lns {
+            self.remove_forward_listener(id).await;
+        }
+
+        // 3. 预解绑停用、取消 reverse_listen、切去共享口或 bind_key 变更的独享 route
+        let mut desired_rt_map: HashMap<u64, &TunnelRouteSpec> = HashMap::new();
+        for r in desired_routes {
+            desired_rt_map.insert(r.id, r);
+        }
+        let stale_rts: Vec<u64> = {
+            let tracks = self.route_tracks.lock().await;
+            tracks
+                .iter()
+                .filter_map(|(&rid, tr)| {
+                    let keep_same = desired_rt_map.get(&rid).is_some_and(|spec| {
+                        if !spec.enabled {
+                            return false;
+                        }
+                        let Some(rl) = spec.reverse_listen.as_ref() else {
+                            return false;
+                        };
+                        if tr.use_shared != rl.use_shared_relay {
+                            return false;
+                        }
+                        if rl.use_shared_relay {
+                            true
+                        } else {
+                            normalize_bind_key(&rl.listen_addr, rl.listen_port, rl.transport).ok()
+                                == tr.bind_key
+                        }
+                    });
+                    (!keep_same).then_some(rid)
+                })
+                .collect()
+        };
+        for rid in stale_rts {
+            self.remove_route_reverse(rid).await;
+        }
+    }
+
+    /// 注册/热更新正向监听器（支持 `use_shared_relay=true` 与独享 `BindKey` 幂等复用）。
+    pub async fn upsert_forward_listener(
+        &self,
+        spec: RelayListenerSpec,
+        route_lookup: RouteLookup,
+        parent_shutdown: CancellationToken,
+    ) -> Result<()> {
+        if !spec.enabled {
+            self.remove_forward_listener(spec.id).await;
+            return Ok(());
+        }
+        if spec.use_shared_relay {
+            // 若此前为独享监听或同 ID 变更了 tunnel_id，先移除释放旧绑定
+            let need_switch = {
+                let tracks = self.listener_tracks.lock().await;
+                match tracks.get(&spec.id) {
+                    Some(ListenerTrack::Dedicated { .. }) => true,
+                    Some(ListenerTrack::Shared { tunnel_id, .. }) => *tunnel_id != spec.tunnel_id,
+                    None => false,
+                }
+            };
+            if need_switch {
+                self.remove_forward_listener(spec.id).await;
+            }
+            // 原地热更新或插入共享路由表（不重启共享口）
+            let cfg_new = StreamHandlerConfig::from(&spec);
+            let existing_binding = {
+                let g = self.shared_bindings.read().unwrap();
+                g.forward
+                    .get(&spec.tunnel_id)
+                    .filter(|b| b.listener_id == spec.id)
+                    .cloned()
+            };
+            if let Some(b) = existing_binding {
+                *b.shared_cfg.write().await = cfg_new;
+                *b.secrets.write().unwrap() =
+                    (spec.auth_secret.clone(), spec.auth_secret_old.clone());
+            } else {
+                let bc = parent_shutdown.child_token();
+                let binding = ForwardBinding {
+                    listener_id: spec.id,
+                    shared_cfg: Arc::new(RwLock::new(cfg_new)),
+                    secrets: Arc::new(StdRwLock::new((
+                        spec.auth_secret.clone(),
+                        spec.auth_secret_old.clone(),
+                    ))),
+                    binding_cancel: bc.clone(),
+                };
+                self.shared_bindings
+                    .write()
+                    .unwrap()
+                    .forward
+                    .insert(spec.tunnel_id, binding);
+                self.listener_tracks.lock().await.insert(
+                    spec.id,
+                    ListenerTrack::Shared {
+                        tunnel_id: spec.tunnel_id,
+                        binding_cancel: bc,
+                    },
+                );
+            }
+            // 校验共享口自身是否已就绪；未就绪或 bind_error 时向上汇报准确原因
+            self.shared_relay_status().map_err(|e| anyhow!("{e}"))?;
+            return Ok(());
+        }
+
+        // 独享监听口：显式拦截 listen_port == 0 防静默绑定随机口黑洞，再按归一化 BindKey 幂等 upsert
+        if spec.listen_port == 0 {
+            bail!("dedicated relay listen_port must be > 0");
+        }
+        let new_key = normalize_bind_key(&spec.listen_addr, spec.listen_port, spec.transport)?;
+        let need_replace = {
+            let tracks = self.listener_tracks.lock().await;
+            match tracks.get(&spec.id) {
+                Some(ListenerTrack::Dedicated {
+                    bind_key,
+                    tunnel_id,
+                    ..
+                }) if *bind_key == new_key && *tunnel_id == spec.tunnel_id => false,
+                Some(_) => true,
+                None => false,
+            }
+        };
+        if need_replace {
+            self.remove_forward_listener(spec.id).await;
+        }
+
+        let slot = self
+            .ensure_port_slot(new_key, false, route_lookup, parent_shutdown.clone())
+            .await?;
+        let cfg_new = StreamHandlerConfig::from(&spec);
+        let existing_binding = {
+            let g = slot.dedicated_bindings.read().unwrap();
+            g.forward
+                .get(&spec.tunnel_id)
+                .filter(|b| b.listener_id == spec.id)
+                .cloned()
+        };
+        if let Some(b) = existing_binding {
+            *b.shared_cfg.write().await = cfg_new;
+            *b.secrets.write().unwrap() = (spec.auth_secret.clone(), spec.auth_secret_old.clone());
+        } else {
+            let bc = slot.cancel.child_token();
+            let binding = ForwardBinding {
+                listener_id: spec.id,
+                shared_cfg: Arc::new(RwLock::new(cfg_new)),
+                secrets: Arc::new(StdRwLock::new((
+                    spec.auth_secret.clone(),
+                    spec.auth_secret_old.clone(),
+                ))),
+                binding_cancel: bc.clone(),
+            };
+            slot.dedicated_bindings
+                .write()
+                .unwrap()
+                .forward
+                .insert(spec.tunnel_id, binding);
+            slot.dedicated_owners
+                .lock()
+                .await
+                .insert(DedicatedOwner::Listener(spec.id));
+            self.listener_tracks.lock().await.insert(
+                spec.id,
+                ListenerTrack::Dedicated {
+                    bind_key: new_key,
+                    tunnel_id: spec.tunnel_id,
+                    binding_cancel: bc,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// 移除正向监听器：立即取消单绑定令牌终止存量载体，并按引用计数释放独享口（不影响同共享口其他隧道）。
+    pub async fn remove_forward_listener(&self, listener_id: u64) {
+        let track = self.listener_tracks.lock().await.remove(&listener_id);
+        let Some(track) = track else {
+            return;
+        };
+        match track {
+            ListenerTrack::Shared {
+                tunnel_id,
+                binding_cancel,
+            } => {
+                binding_cancel.cancel();
+                let mut g = self.shared_bindings.write().unwrap();
+                if g.forward
+                    .get(&tunnel_id)
+                    .is_some_and(|b| b.listener_id == listener_id)
+                {
+                    g.forward.remove(&tunnel_id);
+                }
+            }
+            ListenerTrack::Dedicated {
+                bind_key,
+                tunnel_id,
+                binding_cancel,
+            } => {
+                binding_cancel.cancel();
+                let slot_to_stop = {
+                    let mut ports = self.ports.lock().await;
+                    if let Some(slot) = ports.get(&bind_key) {
+                        {
+                            let mut bg = slot.dedicated_bindings.write().unwrap();
+                            if bg
+                                .forward
+                                .get(&tunnel_id)
+                                .is_some_and(|b| b.listener_id == listener_id)
+                            {
+                                bg.forward.remove(&tunnel_id);
+                            }
+                        }
+                        let mut owners = slot.dedicated_owners.lock().await;
+                        owners.remove(&DedicatedOwner::Listener(listener_id));
+                        let should_stop =
+                            owners.is_empty() && !slot.shared_owner.load(Ordering::Acquire);
+                        drop(owners);
+                        if should_stop {
+                            ports.remove(&bind_key)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(slot) = slot_to_stop {
+                    slot.stop_and_wait().await;
+                }
+            }
+        }
+    }
+
+    /// 对账注册/热更新上游路由的反向接收监听（共享口或独享口幂等复用，未变更不重绑不断流）。
+    pub async fn sync_route_reverse(
+        &self,
+        route_id: u64,
+        tunnel_id: u64,
+        reverse_listen: Option<&ReverseListenConfig>,
+        route: Arc<RouteHandle>,
+        route_lookup: RouteLookup,
+        parent_shutdown: CancellationToken,
+    ) -> Result<()> {
+        let peer_node_ids = route.reverse_peer_node_ids_sync();
+        let Some(rl) = reverse_listen.filter(|_| !peer_node_ids.is_empty()) else {
+            self.remove_route_reverse(route_id).await;
+            return Ok(());
+        };
+
+        if rl.use_shared_relay {
+            let need_switch = {
+                let tracks = self.route_tracks.lock().await;
+                tracks
+                    .get(&route_id)
+                    .is_some_and(|t| !t.use_shared || t.tunnel_id != tunnel_id)
+            };
+            if need_switch {
+                self.remove_route_reverse(route_id).await;
+            }
+            let (old_tid, old_peers) = {
+                let tracks = self.route_tracks.lock().await;
+                tracks
+                    .get(&route_id)
+                    .map(|t| (t.tunnel_id, t.peer_node_ids.clone()))
+                    .unwrap_or((tunnel_id, Vec::new()))
+            };
+            {
+                let mut g = self.shared_bindings.write().unwrap();
+                for old_nid in &old_peers {
+                    if !peer_node_ids.contains(old_nid)
+                        && g.reverse
+                            .get(&(old_tid, *old_nid))
+                            .is_some_and(|b| b.route_id == route_id)
+                    {
+                        g.reverse.remove(&(old_tid, *old_nid));
+                    }
+                }
+                for &nid in &peer_node_ids {
+                    g.reverse.insert(
+                        (tunnel_id, nid),
+                        ReverseBinding {
+                            route_id,
+                            route: route.clone(),
+                        },
+                    );
+                }
+            }
+            self.route_tracks.lock().await.insert(
+                route_id,
+                RouteReverseTrack {
+                    use_shared: true,
+                    bind_key: None,
+                    tunnel_id,
+                    peer_node_ids,
+                },
+            );
+            self.shared_relay_status().map_err(|e| anyhow!("{e}"))?;
+            return Ok(());
+        }
+
+        // 独享反向监听口：显式拦截 listen_port == 0，再按归一化 BindKey 幂等 upsert
+        if rl.listen_port == 0 {
+            bail!("dedicated reverse listen_port must be > 0");
+        }
+        let new_key = normalize_bind_key(&rl.listen_addr, rl.listen_port, rl.transport)?;
+        let need_replace = {
+            let tracks = self.route_tracks.lock().await;
+            tracks.get(&route_id).is_some_and(|t| {
+                t.use_shared || t.bind_key != Some(new_key) || t.tunnel_id != tunnel_id
+            })
+        };
+        if need_replace {
+            self.remove_route_reverse(route_id).await;
+        }
+        let (old_tid, old_peers) = {
+            let tracks = self.route_tracks.lock().await;
+            tracks
+                .get(&route_id)
+                .map(|t| (t.tunnel_id, t.peer_node_ids.clone()))
+                .unwrap_or((tunnel_id, Vec::new()))
+        };
+        let slot = self
+            .ensure_port_slot(new_key, false, route_lookup, parent_shutdown)
+            .await?;
+        {
+            let mut g = slot.dedicated_bindings.write().unwrap();
+            for old_nid in &old_peers {
+                if !peer_node_ids.contains(old_nid)
+                    && g.reverse
+                        .get(&(old_tid, *old_nid))
+                        .is_some_and(|b| b.route_id == route_id)
+                {
+                    g.reverse.remove(&(old_tid, *old_nid));
+                }
+            }
+            for &nid in &peer_node_ids {
+                g.reverse.insert(
+                    (tunnel_id, nid),
+                    ReverseBinding {
+                        route_id,
+                        route: route.clone(),
+                    },
+                );
+            }
+        }
+        slot.dedicated_owners
+            .lock()
+            .await
+            .insert(DedicatedOwner::Route(route_id));
+        self.route_tracks.lock().await.insert(
+            route_id,
+            RouteReverseTrack {
+                use_shared: false,
+                bind_key: Some(new_key),
+                tunnel_id,
+                peer_node_ids,
+            },
+        );
+        Ok(())
+    }
+
+    pub async fn remove_route_reverse(&self, route_id: u64) {
+        let track = self.route_tracks.lock().await.remove(&route_id);
+        let Some(track) = track else {
+            return;
+        };
+        if track.use_shared {
+            let mut g = self.shared_bindings.write().unwrap();
+            for nid in track.peer_node_ids {
+                if g.reverse
+                    .get(&(track.tunnel_id, nid))
+                    .is_some_and(|b| b.route_id == route_id)
+                {
+                    g.reverse.remove(&(track.tunnel_id, nid));
+                }
+            }
+            return;
+        }
+        if let Some(key) = track.bind_key {
+            let slot_to_stop = {
+                let mut ports = self.ports.lock().await;
+                if let Some(slot) = ports.get(&key) {
+                    {
+                        let mut g = slot.dedicated_bindings.write().unwrap();
+                        for nid in track.peer_node_ids {
+                            if g.reverse
+                                .get(&(track.tunnel_id, nid))
+                                .is_some_and(|b| b.route_id == route_id)
+                            {
+                                g.reverse.remove(&(track.tunnel_id, nid));
+                            }
+                        }
+                    }
+                    let mut owners = slot.dedicated_owners.lock().await;
+                    owners.remove(&DedicatedOwner::Route(route_id));
+                    let should_stop =
+                        owners.is_empty() && !slot.shared_owner.load(Ordering::Acquire);
+                    drop(owners);
+                    if should_stop {
+                        ports.remove(&key)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(slot) = slot_to_stop {
+                slot.stop_and_wait().await;
+            }
+        }
+    }
+
+    /// 彻底关闭全部共享口与独享口并清空绑定表（致命拒绝 / 进程退出调用）。
+    pub async fn shutdown_all(&self) {
+        *self.shared_port_key.lock().await = None;
+        *self.shared_ready.write().unwrap() = Err("node shared relay stopped".into());
+        {
+            let mut sb = self.shared_bindings.write().unwrap();
+            for b in sb.forward.values() {
+                b.binding_cancel.cancel();
+            }
+            sb.forward.clear();
+            sb.reverse.clear();
+        }
+        self.listener_tracks.lock().await.clear();
+        self.route_tracks.lock().await.clear();
+        let all_slots: Vec<Arc<HubPortSlot>> = {
+            let mut ports = self.ports.lock().await;
+            ports.drain().map(|(_, s)| s).collect()
+        };
+        for slot in all_slots {
+            slot.stop_and_wait().await;
+        }
+    }
+
+    async fn ensure_port_slot(
+        &self,
+        key: BindKey,
+        as_shared: bool,
+        route_lookup: RouteLookup,
+        parent_shutdown: CancellationToken,
+    ) -> Result<Arc<HubPortSlot>> {
+        {
+            let ports = self.ports.lock().await;
+            if let Some(existing) = ports.get(&key) {
+                if as_shared {
+                    existing.shared_owner.store(true, Ordering::Release);
+                }
+                return Ok(existing.clone());
+            }
+        }
+
+        let (bind_ip, listen_port, transport) = key;
+        let bind_addr = SocketAddr::new(bind_ip, listen_port);
+        let proto = to_transport_protocol(transport);
+        let (tls_opts, leaf_der) = if transport.is_encrypted() {
+            let (cert_pem, key_pem) = rh_transport::tls::generate_self_signed()?;
+            let der = rh_transport::tls::leaf_der_pem(&cert_pem)?;
+            (
+                TlsServerOptions {
+                    cert_pem: Some(cert_pem),
+                    key_pem: Some(key_pem),
+                    persist_prefix: None,
+                },
+                Some(Arc::new(der)),
+            )
+        } else {
+            (TlsServerOptions::default(), None)
+        };
+        let srv_cfg = ServerTransportConfig {
+            protocol: proto,
+            bind_addr,
+            multiplex: true,
+            tls: tls_opts,
+            alpn: vec![rh_transport::DEFAULT_ALPN.to_string()],
+        };
+        let listener: TransportListener =
+            rh_transport::listen(&srv_cfg, Arc::new(AtomicUsize::new(MUX_STREAMS_UNLIMITED)))
+                .await?;
+        let local_addr = listener.local_addr;
+
+        let cancel = parent_shutdown.child_token();
+        let (exit_tx, exit_rx) = watch::channel(());
+        let dedicated_bindings = Arc::new(StdRwLock::new(PortBindingTable::default()));
+        let slot = Arc::new(HubPortSlot {
+            shared_owner: AtomicBool::new(as_shared),
+            dedicated_owners: Mutex::new(HashSet::new()),
+            dedicated_bindings: dedicated_bindings.clone(),
+            cancel: cancel.clone(),
+            exit: exit_rx,
+            local_addr,
+        });
+
+        let slot_bg = slot.clone();
+        let shared_bindings_bg = self.shared_bindings.clone();
+        let cancel_bg = cancel.clone();
+        let unauth = Arc::new(UnauthTracker::new());
+        let udp_sem = Arc::new(Semaphore::new(MAX_EXIT_UDP_SOCKETS));
+
+        info!(
+            addr = %local_addr,
+            transport = transport.as_str(),
+            shared = as_shared,
+            "direct tunnel ingress hub listener started"
+        );
+
+        tokio::spawn(async move {
+            let _exit_latch = exit_tx;
+            let mut listener = listener;
+            loop {
+                tokio::select! {
+                    _ = cancel_bg.cancelled() => break,
+                    res = listener.accept() => {
+                        let inc = match res {
+                            Ok(i) => i,
+                            Err(e) => {
+                                if !cancel_bg.is_cancelled() {
+                                    warn!(error = %e, "ingress hub accept error");
+                                }
+                                continue;
+                            }
+                        };
+                        let Some(permit) = unauth.try_enter(inc.remote.ip()) else {
+                            warn!(remote = %inc.remote, "ingress hub unauth per-IP cap reached; dropping");
+                            inc.mux.shutdown_all();
+                            continue;
+                        };
+                        let slot_ref = slot_bg.clone();
+                        let shared_ref = shared_bindings_bg.clone();
+                        let der_ref = leaf_der.clone();
+                        let lookup_ref = route_lookup.clone();
+                        let udp_sem_ref = udp_sem.clone();
+                        let port_cancel = cancel_bg.child_token();
+                        tokio::spawn(async move {
+                            handle_hub_carrier(
+                                inc.mux,
+                                inc.remote,
+                                transport,
+                                permit,
+                                slot_ref,
+                                shared_ref,
+                                der_ref,
+                                lookup_ref,
+                                udp_sem_ref,
+                                port_cancel,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let existing_after = {
+            let mut ports = self.ports.lock().await;
+            if let Some(existing) = ports.get(&key) {
+                if as_shared {
+                    existing.shared_owner.store(true, Ordering::Release);
+                }
+                Some(existing.clone())
+            } else {
+                ports.insert(key, slot.clone());
+                None
+            }
+        };
+        if let Some(existing) = existing_after {
+            slot.stop_and_wait().await;
+            return Ok(existing);
+        }
+        Ok(slot)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_hub_carrier(
+    mux: Arc<rh_transport::Multiplexer>,
+    remote: SocketAddr,
+    transport: TunnelTransport,
+    unauth_permit: UnauthPermit,
+    slot: Arc<HubPortSlot>,
+    shared_bindings: Arc<StdRwLock<PortBindingTable>>,
+    leaf_der: Option<Arc<Vec<u8>>>,
+    route_lookup: RouteLookup,
+    udp_sem: Arc<Semaphore>,
+    port_cancel: CancellationToken,
+) {
+    let mut mux_guard = MuxShutdownGuard::new(mux.clone());
+
+    enum ResolvedTarget {
+        Forward(ForwardBinding),
+        Reverse(ReverseBinding),
+    }
+
+    let resolved_holder: std::sync::Mutex<Option<ResolvedTarget>> = std::sync::Mutex::new(None);
+    let handshake_fut = async {
+        let ctrl = mux
+            .accept()
+            .await
+            .map_err(|e| anyhow!("accept stream 0 failed: {e}"))?;
+        let is_shared = slot.shared_owner.load(Ordering::Acquire);
+        let (hello, ctrl, used_current) = server_handshake_dispatch(
+            ctrl,
+            transport,
+            leaf_der.as_deref().map(|v| v.as_slice()),
+            |hello| match hello.mode {
+                PeerLinkMode::Forward => {
+                    let find_in = |tbl: &PortBindingTable| -> Option<ForwardBinding> {
+                        let b = tbl.forward.get(&hello.tunnel_id)?;
+                        if hello.node_id != 0 && hello.node_id != b.listener_id {
+                            return None;
+                        }
+                        Some(b.clone())
+                    };
+                    let b = {
+                        let g = slot.dedicated_bindings.read().unwrap();
+                        find_in(&g)
+                    }
+                    .or_else(|| {
+                        if is_shared {
+                            let g = shared_bindings.read().unwrap();
+                            find_in(&g)
+                        } else {
+                            None
+                        }
+                    })?;
+                    let (sec, sec_old) = b.secrets.read().unwrap().clone();
+                    *resolved_holder.lock().unwrap() = Some(ResolvedTarget::Forward(b));
+                    Some(PeerAuthLookup {
+                        auth_secret: sec,
+                        auth_secret_old: sec_old,
+                        expected_client_id: None,
+                    })
+                }
+                PeerLinkMode::Reverse => {
+                    let find_in = |tbl: &PortBindingTable| -> Option<ReverseBinding> {
+                        tbl.reverse.get(&(hello.tunnel_id, hello.node_id)).cloned()
+                    };
+                    let rb = {
+                        let g = slot.dedicated_bindings.read().unwrap();
+                        find_in(&g)
+                    }
+                    .or_else(|| {
+                        if is_shared {
+                            let g = shared_bindings.read().unwrap();
+                            find_in(&g)
+                        } else {
+                            None
+                        }
+                    })?;
+                    let auth = rb.route.lookup_reverse_peer_auth_sync(hello.node_id)?;
+                    *resolved_holder.lock().unwrap() = Some(ResolvedTarget::Reverse(rb));
+                    Some(auth)
+                }
+            },
+        )
+        .await?;
+        Ok::<_, anyhow::Error>((hello, ctrl, used_current))
+    };
+
+    let (hello, ctrl, used_current) = tokio::select! {
+        biased;
+        _ = port_cancel.cancelled() => return,
+        res = tokio::time::timeout(crate::tunnel::auth::PEER_HANDSHAKE_TIMEOUT, handshake_fut) => {
+            match res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => {
+                    warn!(remote = %remote, error = %e, "ingress hub peer handshake failed");
+                    return;
+                }
+                Err(_) => {
+                    warn!(remote = %remote, "ingress hub peer handshake timeout");
+                    return;
+                }
+            }
+        }
+    };
+    drop(unauth_permit);
+
+    let target = resolved_holder.lock().unwrap().take();
+    match target {
+        Some(ResolvedTarget::Forward(fb)) => {
+            debug!(
+                remote = %remote,
+                peer_client = %hello.client_id,
+                tunnel_id = hello.tunnel_id,
+                listener_id = fb.listener_id,
+                "ingress hub forward peer authenticated"
+            );
+            // 同时监听端口级 cancel 与单绑定级 binding_cancel：删除单条隧道立即中止其存量载体，不影响其他隧道
+            let carrier_cancel = CancellationToken::new();
+            let c1 = carrier_cancel.clone();
+            let pc = port_cancel.clone();
+            let bc = fb.binding_cancel.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = pc.cancelled() => c1.cancel(),
+                    _ = bc.cancelled() => c1.cancel(),
+                    _ = c1.cancelled() => {}
+                }
+            });
+            let ka_cancel = carrier_cancel.clone();
+            let mux_for_ka = mux.clone();
+            tokio::spawn(async move {
+                run_server_keepalive(ctrl, ka_cancel).await;
+                mux_for_ka.shutdown_all();
+            });
+            let _ = &mut mux_guard;
+            serve_authenticated_mux_streams(
+                mux,
+                fb.shared_cfg,
+                route_lookup,
+                udp_sem,
+                carrier_cancel,
+            )
+            .await;
+        }
+        Some(ResolvedTarget::Reverse(rb)) => {
+            debug!(
+                remote = %remote,
+                peer_client = %hello.client_id,
+                tunnel_id = hello.tunnel_id,
+                node_id = hello.node_id,
+                route_id = rb.route_id,
+                carrier_index = hello.carrier_index,
+                "ingress hub reverse peer authenticated"
+            );
+            // 反向模式切换点：PEER_CERT/PEER_AUTH_ACK 已完成，立刻将 mux + ctrl 移交 PeerSlot
+            // 启动上游 run_client_keepalive_with_probe 并开放上游 mux.open_stream()
+            if rb.route.accept_reverse_carrier_sync(
+                hello.node_id,
+                hello.carrier_index,
+                mux,
+                ctrl,
+                15,
+                used_current,
+            ) {
+                mux_guard.disarm();
+            }
+        }
+        None => {}
+    }
+}
+
+/// 已完成认证的 `mux` 业务流处理循环（正向监听、共享中继口与反向拨号器三方 100% 共用）。
+pub(crate) async fn serve_authenticated_mux_streams(
+    mux: Arc<rh_transport::Multiplexer>,
+    shared_cfg: Arc<RwLock<StreamHandlerConfig>>,
+    route_lookup: RouteLookup,
+    udp_sem: Arc<Semaphore>,
+    cancel: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            res = mux.accept() => {
+                let stream = match res {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let cfg_ref = shared_cfg.clone();
+                let lookup_ref = route_lookup.clone();
+                let udp_sem_ref = udp_sem.clone();
+                let st_cancel = cancel.child_token();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_business_stream(stream, cfg_ref, lookup_ref, udp_sem_ref, st_cancel).await {
+                        debug!(error = %e, "relay business stream ended with error");
+                    }
+                });
+            }
+        }
+    }
+    cancel.cancel();
+}
+
+/// 运行中单端口中继监听器的句柄（供既有单测使用；生产路径统一由 `RelayIngressHub` 承载）。
+#[cfg(test)]
 pub struct RelayListenerHandle {
-    pub spec_bind_key: (String, u16, rh_protocol::TunnelTransport),
     pub shared_cfg: Arc<RwLock<RelayListenerSpec>>,
+    pub shared_stream_cfg: Arc<RwLock<StreamHandlerConfig>>,
     pub cancel: CancellationToken,
     pub exit: watch::Receiver<()>,
 }
 
+#[cfg(test)]
 impl RelayListenerHandle {
     /// 仅非绑定属性变化时热更新配置（零重启、不断存量载体）。
     pub async fn hot_update(&self, new_spec: RelayListenerSpec) {
+        *self.shared_stream_cfg.write().await = StreamHandlerConfig::from(&new_spec);
         *self.shared_cfg.write().await = new_spec;
     }
 
@@ -123,7 +1198,8 @@ impl Drop for UnauthPermit {
     }
 }
 
-/// 启动一个 `RelayListenerSpec`：完成真实端口 `bind` 后返回句柄（bind 失败直接返回 Err 供上报 `bind_error`）。
+/// 启动单个独立 `RelayListenerSpec`（供既有单测复用；生产路径统一由 `RelayIngressHub` 承载）。
+#[cfg(test)]
 pub async fn start_relay_listener(
     spec: RelayListenerSpec,
     route_lookup: RouteLookup,
@@ -159,12 +1235,13 @@ pub async fn start_relay_listener(
     let listener: TransportListener =
         rh_transport::listen(&srv_cfg, Arc::new(AtomicUsize::new(MUX_STREAMS_UNLIMITED))).await?;
 
-    let bind_key = (spec.listen_addr.clone(), spec.listen_port, spec.transport);
     let shared_cfg = Arc::new(RwLock::new(spec.clone()));
+    let shared_stream_cfg = Arc::new(RwLock::new(StreamHandlerConfig::from(&spec)));
     let cancel = parent_shutdown.child_token();
     let (exit_tx, exit_rx) = watch::channel(());
 
     let shared_cfg_bg = shared_cfg.clone();
+    let shared_stream_cfg_bg = shared_stream_cfg.clone();
     let cancel_bg = cancel.clone();
     let unauth = Arc::new(UnauthTracker::new());
     let udp_sem = Arc::new(Semaphore::new(MAX_EXIT_UDP_SOCKETS));
@@ -200,6 +1277,7 @@ pub async fn start_relay_listener(
                         continue;
                     };
                     let cfg_ref = shared_cfg_bg.clone();
+                    let stream_cfg_ref = shared_stream_cfg_bg.clone();
                     let der_ref = leaf_der.clone();
                     let lookup_ref = route_lookup.clone();
                     let udp_sem_ref = udp_sem.clone();
@@ -210,6 +1288,7 @@ pub async fn start_relay_listener(
                             inc.remote,
                             permit,
                             cfg_ref,
+                            stream_cfg_ref,
                             der_ref,
                             lookup_ref,
                             udp_sem_ref,
@@ -224,19 +1303,21 @@ pub async fn start_relay_listener(
     });
 
     Ok(RelayListenerHandle {
-        spec_bind_key: bind_key,
         shared_cfg,
+        shared_stream_cfg,
         cancel,
         exit: exit_rx,
     })
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_carrier(
     mux: Arc<rh_transport::Multiplexer>,
     remote: SocketAddr,
     unauth_permit: UnauthPermit,
     shared_cfg: Arc<RwLock<RelayListenerSpec>>,
+    shared_stream_cfg: Arc<RwLock<StreamHandlerConfig>>,
     leaf_der: Option<Arc<Vec<u8>>>,
     route_lookup: RouteLookup,
     udp_sem: Arc<Semaphore>,
@@ -298,32 +1379,19 @@ async fn handle_carrier(
 
     // 认证通过后交由本循环管理，退出时依然确保 mux.shutdown_all()（不 disarm）
     let _ = &mut mux_guard;
-    loop {
-        tokio::select! {
-            _ = carrier_cancel.cancelled() => break,
-            res = mux.accept() => {
-                let stream = match res {
-                    Ok(s) => s,
-                    Err(_) => break,
-                };
-                let cfg_ref = shared_cfg.clone();
-                let lookup_ref = route_lookup.clone();
-                let udp_sem_ref = udp_sem.clone();
-                let st_cancel = carrier_cancel.child_token();
-                tokio::spawn(async move {
-                    if let Err(e) = handle_business_stream(stream, cfg_ref, lookup_ref, udp_sem_ref, st_cancel).await {
-                        debug!(error = %e, "relay business stream ended with error");
-                    }
-                });
-            }
-        }
-    }
-    carrier_cancel.cancel();
+    serve_authenticated_mux_streams(
+        mux,
+        shared_stream_cfg,
+        route_lookup,
+        udp_sem,
+        carrier_cancel,
+    )
+    .await;
 }
 
 async fn handle_business_stream(
     mut stream: BoxedIo,
-    shared_cfg: Arc<RwLock<RelayListenerSpec>>,
+    shared_cfg: Arc<RwLock<StreamHandlerConfig>>,
     route_lookup: RouteLookup,
     udp_sem: Arc<Semaphore>,
     cancel: CancellationToken,
@@ -369,7 +1437,7 @@ async fn handle_middle_hop(
     upstream: BoxedIo,
     prefix: Vec<u8>,
     open: PeerOpenStream,
-    cfg: &RelayListenerSpec,
+    cfg: &StreamHandlerConfig,
     route_lookup: &RouteLookup,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -407,7 +1475,7 @@ async fn handle_exit_hop(
     stream: BoxedIo,
     prefix: Vec<u8>,
     open: PeerOpenStream,
-    cfg: &RelayListenerSpec,
+    cfg: &StreamHandlerConfig,
     udp_sem: Arc<Semaphore>,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -768,6 +1836,7 @@ mod tests {
             auth_secret_old: String::new(),
             allow_private_targets: false,
             next_route_id: None,
+            use_shared_relay: false,
         };
         let handle = start_relay_listener(spec.clone(), lookup, shutdown.clone())
             .await
@@ -791,7 +1860,11 @@ mod tests {
                     transport: TunnelTransport::Tls,
                     auth_secret: sec,
                     pool_carriers: 1,
+                    connect_mode: PeerLinkMode::Forward,
+                    auth_secret_old: String::new(),
+                    peer_client_id: String::new(),
                 }],
+                reverse_listen: None,
             },
             shutdown.clone(),
         );
@@ -874,6 +1947,7 @@ mod tests {
                 auth_secret_old: String::new(),
                 allow_private_targets: true,
                 next_route_id: None,
+                use_shared_relay: false,
             },
             Arc::new(|_| None),
             shutdown.clone(),
@@ -899,7 +1973,11 @@ mod tests {
                     transport: TunnelTransport::Tls,
                     auth_secret: sec_exit,
                     pool_carriers: 1,
+                    connect_mode: PeerLinkMode::Forward,
+                    auth_secret_old: String::new(),
+                    peer_client_id: String::new(),
                 }],
+                reverse_listen: None,
             },
             shutdown.clone(),
         ));
@@ -917,6 +1995,7 @@ mod tests {
                 auth_secret_old: String::new(),
                 allow_private_targets: false,
                 next_route_id: Some(20),
+                use_shared_relay: false,
             },
             Arc::new(move |rid| (rid == 20).then(|| mid_route_ref.clone())),
             shutdown.clone(),
@@ -942,7 +2021,11 @@ mod tests {
                     transport: TunnelTransport::Tls,
                     auth_secret: sec_mid,
                     pool_carriers: 1,
+                    connect_mode: PeerLinkMode::Forward,
+                    auth_secret_old: String::new(),
+                    peer_client_id: String::new(),
                 }],
+                reverse_listen: None,
             },
             shutdown.clone(),
         );
@@ -1036,16 +2119,10 @@ mod tests {
         });
 
         let shutdown = CancellationToken::new();
-        let exit_cfg = Arc::new(RwLock::new(RelayListenerSpec {
+        let exit_cfg = Arc::new(RwLock::new(StreamHandlerConfig {
             id: 10,
             tunnel_id: 77,
             role: TunnelNodeRole::Exit,
-            enabled: true,
-            listen_addr: "127.0.0.1".into(),
-            listen_port: 0,
-            transport: TunnelTransport::Tcp,
-            auth_secret: "a".repeat(64),
-            auth_secret_old: String::new(),
             allow_private_targets: true,
             next_route_id: None,
         }));
@@ -1200,6 +2277,7 @@ mod tests {
                     auth_secret_old: String::new(),
                     allow_private_targets: true,
                     next_route_id: None,
+                    use_shared_relay: false,
                 },
                 Arc::new(|_| None),
                 shutdown.clone(),
@@ -1224,20 +2302,18 @@ mod tests {
                         transport: TunnelTransport::Tcp,
                         auth_secret: sec_exit,
                         pool_carriers: 1,
+                        connect_mode: PeerLinkMode::Forward,
+                        auth_secret_old: String::new(),
+                        peer_client_id: String::new(),
                     }],
+                    reverse_listen: None,
                 },
                 shutdown.clone(),
             ));
-            let mid_cfg = Arc::new(RwLock::new(RelayListenerSpec {
+            let mid_cfg = Arc::new(RwLock::new(StreamHandlerConfig {
                 id: 21,
                 tunnel_id: 77,
                 role: TunnelNodeRole::Middle,
-                enabled: true,
-                listen_addr: "127.0.0.1".into(),
-                listen_port: 0,
-                transport: TunnelTransport::Tcp,
-                auth_secret: "c".repeat(64),
-                auth_secret_old: String::new(),
                 allow_private_targets: false,
                 next_route_id: Some(770),
             }));

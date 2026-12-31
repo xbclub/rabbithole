@@ -1338,6 +1338,7 @@ async fn connect_and_run_inner(
             "xtcp",
             "tcpmux",
             rh_protocol::CAPABILITY_DIRECT_TUNNEL,
+            rh_protocol::CAPABILITY_REVERSE_SHARED_RELAY,
         ]
         .into_iter()
         .map(String::from)
@@ -2025,8 +2026,10 @@ pub async fn dispatch_frame_with_tunnel(
             ServerMessage::ServiceSync(s) => {
                 let mut new_proxies: HashMap<u64, ProxySpec> = HashMap::new();
                 let mut new_visitors: HashMap<u64, VisitorSpec> = HashMap::new();
+                let mut new_node_relay = None;
                 let mut new_listeners = Vec::new();
                 let mut new_routes = Vec::new();
+                let mut new_reverse_dialers = Vec::new();
                 let mut new_forwards = Vec::new();
                 for e in s.entities {
                     match e {
@@ -2036,11 +2039,17 @@ pub async fn dispatch_frame_with_tunnel(
                         rh_protocol::message::SyncEntity::Visitor(v) => {
                             new_visitors.insert(v.id, v);
                         }
+                        rh_protocol::message::SyncEntity::NodeRelay(nr) => {
+                            new_node_relay = Some(*nr);
+                        }
                         rh_protocol::message::SyncEntity::RelayListener(l) => {
                             new_listeners.push(*l);
                         }
                         rh_protocol::message::SyncEntity::TunnelRoute(r) => {
                             new_routes.push(*r);
+                        }
+                        rh_protocol::message::SyncEntity::ReverseDial(d) => {
+                            new_reverse_dialers.push(*d);
                         }
                         rh_protocol::message::SyncEntity::TunnelForward(f) => {
                             new_forwards.push(*f);
@@ -2061,8 +2070,10 @@ pub async fn dispatch_frame_with_tunnel(
                     rt.enqueue_sync(
                         tunnel_epoch,
                         revision,
+                        new_node_relay,
                         new_listeners,
                         new_routes,
+                        new_reverse_dialers,
                         new_forwards,
                     );
                 }
@@ -2079,6 +2090,11 @@ pub async fn dispatch_frame_with_tunnel(
                         upsert(sess, rh_protocol::message::SyncEntity::Visitor(v)).await;
                         ack(sess, revision, None).await;
                     }
+                    rh_protocol::message::SyncEntity::NodeRelay(nr) => {
+                        if let Some(rt) = tunnel {
+                            rt.enqueue_upsert_node_relay(tunnel_epoch, revision, *nr);
+                        }
+                    }
                     rh_protocol::message::SyncEntity::RelayListener(l) => {
                         if let Some(rt) = tunnel {
                             rt.enqueue_upsert_listener(tunnel_epoch, revision, *l);
@@ -2087,6 +2103,11 @@ pub async fn dispatch_frame_with_tunnel(
                     rh_protocol::message::SyncEntity::TunnelRoute(r) => {
                         if let Some(rt) = tunnel {
                             rt.enqueue_upsert_route(tunnel_epoch, revision, *r);
+                        }
+                    }
+                    rh_protocol::message::SyncEntity::ReverseDial(d) => {
+                        if let Some(rt) = tunnel {
+                            rt.enqueue_upsert_reverse_dial(tunnel_epoch, revision, *d);
                         }
                     }
                     rh_protocol::message::SyncEntity::TunnelForward(f) => {
@@ -2099,8 +2120,10 @@ pub async fn dispatch_frame_with_tunnel(
             ServerMessage::ServiceRemove(r) => {
                 if matches!(
                     r.entity_type.as_str(),
-                    rh_protocol::ENTITY_RELAY_LISTENER
+                    rh_protocol::ENTITY_NODE_RELAY
+                        | rh_protocol::ENTITY_RELAY_LISTENER
                         | rh_protocol::ENTITY_TUNNEL_ROUTE
+                        | rh_protocol::ENTITY_REVERSE_DIAL
                         | rh_protocol::ENTITY_TUNNEL_FORWARD
                 ) {
                     if let Some(rt) = tunnel {
@@ -2266,8 +2289,10 @@ async fn apply_sync(
             rh_protocol::message::SyncEntity::Visitor(v) => {
                 new_visitors.insert(v.id, v);
             }
-            rh_protocol::message::SyncEntity::RelayListener(_)
+            rh_protocol::message::SyncEntity::NodeRelay(_)
+            | rh_protocol::message::SyncEntity::RelayListener(_)
             | rh_protocol::message::SyncEntity::TunnelRoute(_)
+            | rh_protocol::message::SyncEntity::ReverseDial(_)
             | rh_protocol::message::SyncEntity::TunnelForward(_) => {}
         }
     }
@@ -2474,8 +2499,10 @@ async fn upsert(sess: &Arc<ClientSession>, e: rh_protocol::message::SyncEntity) 
                 });
             }
         }
-        rh_protocol::message::SyncEntity::RelayListener(_)
+        rh_protocol::message::SyncEntity::NodeRelay(_)
+        | rh_protocol::message::SyncEntity::RelayListener(_)
         | rh_protocol::message::SyncEntity::TunnelRoute(_)
+        | rh_protocol::message::SyncEntity::ReverseDial(_)
         | rh_protocol::message::SyncEntity::TunnelForward(_) => {}
     }
 }

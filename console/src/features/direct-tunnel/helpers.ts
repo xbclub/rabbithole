@@ -1,4 +1,5 @@
 import type {
+  ClientRow,
   DirectTunnelNodeInput,
   DirectTunnelNodeView,
   TunnelDiagnoseResult,
@@ -12,8 +13,26 @@ export const MAX_MIDDLE_HOPS = 7;
 export function tunnelStatusSignal(status: string): RhSignal {
   if (status === 'running') return 'ok';
   if (status === 'pending') return 'warn';
-  if (status === 'bind_error' || status === 'error') return 'error';
+  if (status === 'bind_error' || status === 'error' || status === 'unsupported') return 'error';
   return 'off';
+}
+
+/** 将客户端共享中继口状态映射为可读中文短标签。 */
+export function relayStatusLabel(status?: string): string {
+  switch (status) {
+    case 'running':
+      return '运行中';
+    case 'pending':
+      return '待同步';
+    case 'bind_error':
+      return '端口冲突';
+    case 'unsupported':
+      return '需升级客户端';
+    case 'error':
+      return '异常';
+    default:
+      return '已停用';
+  }
 }
 
 /** 拆分逗号或换行分隔的远端目标地址列表。 */
@@ -105,7 +124,9 @@ export interface TunnelFormNode extends DirectTunnelNodeInput {
 
 /**
  * 将表单节点数组整理为后端要求的 `DirectTunnelNodeInput[]`：
- * - entry 统一 `hop_index = 0, listen_port = 0, connect_ip = ""`；
+ * - entry 统一 `hop_index = 0`；只要 `hop 1`（首个中转层或无中转时的出口层）包含 `reverse` 或 `auto`，
+ *   即保留用户在 entry 上填写的 `listen_port` 与外部映射 `connect_ip`（绝不静默清空）；
+ *   仅明确全部 `hop 1` 为 `forward` 时才将 entry 的 `listen_port` / `connect_ip` 归零；
  * - middle 按唯一 `hopGroup` 出现顺序紧凑重编 `1..=L`（同层多中继保持相同 `hop_index`，不拍扁、不轮换密钥），
  *   且层数不超过 `MAX_MIDDLE_HOPS`（7 层）；
  * - exit 统一落 `L + 1`；
@@ -133,28 +154,69 @@ export function normalizeChain(raw: TunnelFormNode[]): {
   groupOrder.forEach((g, idx) => groupToHop.set(g, idx + 1));
   const exitHop = groupOrder.length + 1;
 
+  const hop1Nodes =
+    groupOrder.length > 0 ? middles.filter((m) => m.hopGroup === groupOrder[0]) : exits;
+  const hop1MayReverse = hop1Nodes.some(
+    (n) => n.connect_mode === 'reverse' || n.connect_mode === 'auto',
+  );
+
   const out: DirectTunnelNodeInput[] = [];
   for (const n of entries) {
+    let entryListenPort = 0;
+    let entryConnectIp = '';
+    if (hop1MayReverse) {
+      entryListenPort = n.listen_port ?? 0;
+      if (n.accessMode === 'mapped') {
+        const joined = joinConnectEndpoint(n.extHost, n.extPort);
+        if (joined.error) return { nodes: [], error: joined.error };
+        entryConnectIp = joined.value;
+      }
+    }
     out.push({
       client_id: n.client_id,
       role: 'entry',
       hop_index: 0,
-      listen_port: 0,
-      connect_ip: '',
+      listen_port: entryListenPort,
+      connect_ip: entryConnectIp,
       protocol: n.protocol ?? '',
       strategy: n.strategy ?? 'fifo',
       priority: n.priority ?? 100,
     });
   }
 
+  const tierMayReverse = (targetHop: number): boolean => {
+    const tierNodes =
+      targetHop === exitHop
+        ? exits
+        : middles.filter((m) => (groupToHop.get(m.hopGroup) ?? 1) === targetHop);
+    return tierNodes.some((x) => x.connect_mode === 'reverse' || x.connect_mode === 'auto');
+  };
+
   const resolveRelay = (n: TunnelFormNode, hopIndex: number): DirectTunnelNodeInput | string => {
+    // 非监听纯反向节点（反向出口，或下一跳无 reverse/auto 的反向跳板机 middle）不监听入站端口且不作为拨号目标，
+    // 忽略并清空残留/隐藏的监听端口与映射地址，避免隐藏字段阻断保存或污染落库。
+    const isNonListeningReverse =
+      n.connect_mode === 'reverse' && (n.role === 'exit' || !tierMayReverse(hopIndex + 1));
+    if (isNonListeningReverse) {
+      return {
+        client_id: n.client_id,
+        role: n.role,
+        hop_index: hopIndex,
+        listen_port: 0,
+        connect_ip: '',
+        protocol: n.protocol ?? '',
+        strategy: n.strategy ?? 'fifo',
+        priority: n.priority ?? 100,
+        connect_mode: 'reverse',
+      };
+    }
     let connectIp = '';
     if (n.accessMode === 'mapped') {
       const joined = joinConnectEndpoint(n.extHost, n.extPort);
       if (joined.error) return joined.error;
       connectIp = joined.value;
     }
-    return {
+    const base: DirectTunnelNodeInput = {
       client_id: n.client_id,
       role: n.role,
       hop_index: hopIndex,
@@ -164,6 +226,10 @@ export function normalizeChain(raw: TunnelFormNode[]): {
       strategy: n.strategy ?? 'fifo',
       priority: n.priority ?? 100,
     };
+    if (n.connect_mode) {
+      base.connect_mode = n.connect_mode;
+    }
+    return base;
   };
 
   for (const m of middles) {
@@ -177,6 +243,208 @@ export function normalizeChain(raw: TunnelFormNode[]): {
     out.push(built);
   }
   return { nodes: out };
+}
+
+function parseIpv4Octets(raw: string): [number, number, number, number] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(raw);
+  if (!m) return null;
+  const o: [number, number, number, number] = [
+    Number(m[1]),
+    Number(m[2]),
+    Number(m[3]),
+    Number(m[4]),
+  ];
+  return o.every((n) => n >= 0 && n <= 255) ? o : null;
+}
+
+function isPublicIpv4Octets(o: [number, number, number, number]): boolean {
+  return !(
+    o[0] === 0 ||
+    o[0] === 10 ||
+    (o[0] === 100 && (o[1] & 0xc0) === 64) ||
+    o[0] === 127 ||
+    (o[0] === 169 && o[1] === 254) ||
+    (o[0] === 172 && (o[1] & 0xf0) === 16) ||
+    (o[0] === 192 && o[1] === 0 && o[2] === 0) ||
+    (o[0] === 192 && o[1] === 168) ||
+    (o[0] === 198 && (o[1] === 18 || o[1] === 19)) ||
+    o[0] >= 224
+  );
+}
+
+function parseIpv6Hextets(raw: string): number[] | null {
+  if (!raw.includes(':')) return null;
+  const halves = raw.split('::');
+  if (halves.length > 2) return null;
+
+  const parseSide = (side: string, allowTrailingV4: boolean): number[] | null => {
+    if (!side) return [];
+    const parts = side.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (allowTrailingV4 && i === parts.length - 1 && p.includes('.')) {
+        const v4 = parseIpv4Octets(p);
+        if (!v4) return null;
+        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(p)) return null;
+        out.push(Number.parseInt(p, 16));
+      }
+    }
+    return out;
+  };
+
+  if (halves.length === 1) {
+    const segs = parseSide(halves[0], true);
+    return segs && segs.length === 8 ? segs : null;
+  }
+  const left = parseSide(halves[0], false);
+  const right = parseSide(halves[1], true);
+  if (!left || !right) return null;
+  const fill = 8 - left.length - right.length;
+  if (fill < 1) return null;
+  return [...left, ...Array.from({ length: fill }, () => 0), ...right];
+}
+
+/**
+ * 与后端 `is_public_unicast_ip` 对齐的公网单播 IP 判定（供前端 `auto` 建链方向实时预览）。
+ * 完整展开 IPv6（含十六进制/点分十进制 IPv4-mapped IPv6 与非规范写法），与 Rust `IpAddr::to_canonical()` 对齐。
+ */
+export function isPublicUnicastIp(raw: string): boolean {
+  const ip = raw.trim().toLowerCase().replace(/^\[+|\]+$/g, '');
+  if (!ip) return false;
+  const v4 = parseIpv4Octets(ip);
+  if (v4) return isPublicIpv4Octets(v4);
+
+  const s = parseIpv6Hextets(ip);
+  if (!s) return false;
+  // IPv4-mapped IPv6 (::ffff:0:0/96) 归一化为 IPv4
+  if (
+    s[0] === 0 &&
+    s[1] === 0 &&
+    s[2] === 0 &&
+    s[3] === 0 &&
+    s[4] === 0 &&
+    s[5] === 0xffff
+  ) {
+    return isPublicIpv4Octets([(s[6] >> 8) & 0xff, s[6] & 0xff, (s[7] >> 8) & 0xff, s[7] & 0xff]);
+  }
+  const allZero7 = s.slice(0, 7).every((x) => x === 0);
+  if (allZero7 && (s[7] === 0 || s[7] === 1)) return false; // :: / ::1
+  if ((s[0] & 0xff00) === 0xff00) return false; // ff00::/8 multicast
+  if ((s[0] & 0xfe00) === 0xfc00) return false; // fc00::/7 ULA
+  if ((s[0] & 0xffc0) === 0xfe80) return false; // fe80::/10 link-local
+  if (s[0] === 0x0100 && s[1] === 0 && s[2] === 0 && s[3] === 0) return false; // 100::/64 discard
+  if (s[0] === 0x2001 && s[1] === 0x0db8) return false; // 2001:db8::/32 doc
+  return true;
+}
+
+function clientMatchesSharedRelay(client: ClientRow | undefined, effectiveProtocol: string): boolean {
+  if (!client || !client.relay_enabled || !client.relay_port || client.relay_port <= 0) {
+    return false;
+  }
+  return (client.relay_protocol || 'tls').toLowerCase() === effectiveProtocol.toLowerCase();
+}
+
+function hasAutoReachableEndpoint(
+  client: ClientRow | undefined,
+  connectIp: string | undefined,
+  canUseShared: boolean,
+  ipPreference: string,
+): boolean {
+  if ((connectIp ?? '').trim()) return true;
+  if (!client) return false;
+  if (canUseShared && (client.relay_external_addr ?? '').trim()) return true;
+  const pref = (ipPreference || 'auto').toLowerCase();
+  const hasV4 =
+    Boolean((client.public_ipv4 ?? '').trim()) ||
+    (client.reported_ips ?? []).some(
+      (ip) => parseIpv4Octets(ip.trim()) !== null && isPublicUnicastIp(ip),
+    );
+  const hasV6 =
+    Boolean((client.public_ipv6 ?? '').trim()) ||
+    (client.reported_ips ?? []).some(
+      (ip) => parseIpv4Octets(ip.trim()) === null && isPublicUnicastIp(ip),
+    );
+  const hasIntra = Boolean((client.intranet_ip ?? '').trim());
+  if (pref === 'v4') return hasV4 || hasIntra;
+  if (pref === 'v6') return hasV6 || hasIntra;
+  return hasV4 || hasV6 || hasIntra;
+}
+
+export interface HopDirectionPreviewResult {
+  direction: 'forward' | 'reverse' | 'unresolved';
+  listenerUsesSharedRelay: boolean;
+  listenerSharedPort: number;
+}
+
+/**
+ * 推导单跳（下游 `middle`/`exit` 节点相对上一跳）建链方向与共享中继口命中状态的纯函数预览，
+ * 与服务端 `validate_and_prepare_tunnel` 及 `ip_preference` 地址族语义保持一致。
+ */
+export function deriveHopDirectionPreview(params: {
+  connectMode?: string;
+  downstreamClient?: ClientRow;
+  downstreamConnectIp?: string;
+  upstreamNodes: Array<{ client?: ClientRow; connectIp?: string }>;
+  effectiveProtocol: string;
+  ipPreference?: string;
+}): HopDirectionPreviewResult {
+  const mode = (params.connectMode || 'forward').toLowerCase();
+  const ipPref = params.ipPreference || 'auto';
+  const downShared = clientMatchesSharedRelay(params.downstreamClient, params.effectiveProtocol);
+  const allUpShared =
+    params.upstreamNodes.length > 0 &&
+    params.upstreamNodes.every((u) => clientMatchesSharedRelay(u.client, params.effectiveProtocol));
+
+  if (mode === 'forward') {
+    return {
+      direction: 'forward',
+      listenerUsesSharedRelay: downShared,
+      listenerSharedPort: downShared ? (params.downstreamClient?.relay_port ?? 0) : 0,
+    };
+  }
+  if (mode === 'reverse') {
+    return {
+      direction: 'reverse',
+      listenerUsesSharedRelay: allUpShared,
+      listenerSharedPort: allUpShared ? (params.upstreamNodes[0]?.client?.relay_port ?? 0) : 0,
+    };
+  }
+
+  // auto：优先检查下游正向可达，否则检查全部上一跳反向可达
+  if (
+    hasAutoReachableEndpoint(params.downstreamClient, params.downstreamConnectIp, downShared, ipPref)
+  ) {
+    return {
+      direction: 'forward',
+      listenerUsesSharedRelay: downShared,
+      listenerSharedPort: downShared ? (params.downstreamClient?.relay_port ?? 0) : 0,
+    };
+  }
+  const allUpReachable =
+    params.upstreamNodes.length > 0 &&
+    params.upstreamNodes.every((u) =>
+      hasAutoReachableEndpoint(
+        u.client,
+        u.connectIp,
+        clientMatchesSharedRelay(u.client, params.effectiveProtocol),
+        ipPref,
+      ),
+    );
+  if (allUpReachable) {
+    return {
+      direction: 'reverse',
+      listenerUsesSharedRelay: allUpShared,
+      listenerSharedPort: allUpShared ? (params.upstreamNodes[0]?.client?.relay_port ?? 0) : 0,
+    };
+  }
+  return {
+    direction: 'unresolved',
+    listenerUsesSharedRelay: false,
+    listenerSharedPort: 0,
+  };
 }
 
 /** 格式化节点在列表流向条中的外部接入描述（有 `connect_ip` 时显式提示映射路径）。 */

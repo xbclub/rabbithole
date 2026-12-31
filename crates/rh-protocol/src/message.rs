@@ -5,8 +5,8 @@
 
 use crate::proxy::ProxySpec;
 use crate::tunnel::{
-    RelayListenerSpec, TunnelDiagnose, TunnelForwardSpec, TunnelProbeReport, TunnelRouteSpec,
-    TunnelTrafficReport,
+    NodeRelaySpec, RelayListenerSpec, ReverseDialSpec, TunnelDiagnose, TunnelForwardSpec,
+    TunnelProbeReport, TunnelRouteSpec, TunnelTrafficReport,
 };
 use crate::visitor::VisitorSpec;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,10 @@ pub enum SyncEntity {
     TunnelRoute(Box<TunnelRouteSpec>),
     #[serde(rename = "tunnel_forward")]
     TunnelForward(Box<TunnelForwardSpec>),
+    #[serde(rename = "node_relay")]
+    NodeRelay(Box<NodeRelaySpec>),
+    #[serde(rename = "reverse_dial")]
+    ReverseDial(Box<ReverseDialSpec>),
 }
 
 /// 数据通道实体定位:代理或 visitor 侧。
@@ -543,6 +547,13 @@ mod tests {
         let sync = ServerMessage::ServiceSync(ServiceSync {
             revision: 9,
             entities: vec![
+                SyncEntity::NodeRelay(Box::new(crate::NodeRelaySpec {
+                    id: crate::NODE_RELAY_ENTITY_ID,
+                    enabled: true,
+                    listen_addr: "0.0.0.0".into(),
+                    listen_port: 17200,
+                    transport: TunnelTransport::Tls,
+                })),
                 SyncEntity::RelayListener(Box::new(RelayListenerSpec {
                     id: 1,
                     tunnel_id: 10,
@@ -555,6 +566,7 @@ mod tests {
                     auth_secret_old: String::new(),
                     allow_private_targets: false,
                     next_route_id: None,
+                    use_shared_relay: false,
                 })),
                 SyncEntity::TunnelRoute(Box::new(TunnelRouteSpec {
                     id: 10,
@@ -572,7 +584,11 @@ mod tests {
                         transport: TunnelTransport::Tls,
                         auth_secret: "a".repeat(64),
                         pool_carriers: 1,
+                        connect_mode: crate::PeerLinkMode::Forward,
+                        auth_secret_old: String::new(),
+                        peer_client_id: String::new(),
                     }],
+                    reverse_listen: None,
                 })),
                 SyncEntity::TunnelForward(Box::new(TunnelForwardSpec {
                     id: 2,
@@ -590,12 +606,32 @@ mod tests {
                     bandwidth_limit: Some("20MB".into()),
                     max_conns: 128,
                 })),
+                SyncEntity::ReverseDial(Box::new(crate::ReverseDialSpec {
+                    id: 3,
+                    tunnel_id: 10,
+                    role: TunnelNodeRole::Exit,
+                    enabled: true,
+                    allow_private_targets: true,
+                    next_route_id: None,
+                    upstreams: vec![PeerTarget {
+                        node_id: 10,
+                        addr: "1.2.3.4:17200".into(),
+                        transport: TunnelTransport::Tls,
+                        auth_secret: "b".repeat(64),
+                        pool_carriers: 2,
+                        connect_mode: crate::PeerLinkMode::Reverse,
+                        auth_secret_old: String::new(),
+                        peer_client_id: "entry-1".into(),
+                    }],
+                })),
             ],
         });
         let json = serde_json::to_string(&sync).unwrap();
+        assert!(json.contains(&format!(r#""type":"{}""#, crate::ENTITY_NODE_RELAY)));
         assert!(json.contains(&format!(r#""type":"{ENTITY_RELAY_LISTENER}""#)));
         assert!(json.contains(&format!(r#""type":"{ENTITY_TUNNEL_ROUTE}""#)));
         assert!(json.contains(&format!(r#""type":"{ENTITY_TUNNEL_FORWARD}""#)));
+        assert!(json.contains(&format!(r#""type":"{}""#, crate::ENTITY_REVERSE_DIAL)));
         let back: ServerMessage = serde_json::from_str(&json).unwrap();
         assert_eq!(sync, back);
 

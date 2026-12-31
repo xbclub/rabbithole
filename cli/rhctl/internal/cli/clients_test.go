@@ -16,7 +16,7 @@ func cliArgs(got *capturedReq, args ...string) []string {
 // §3.1 #1:GET /api/clients → clients list。
 func TestContract_clients_list(t *testing.T) {
 	got := captureServer(t, func(w http.ResponseWriter) {
-		_, _ = w.Write([]byte(envelopeOK(`[{"id":"u-1","name":"gw-a","online":true,"enabled":false,"remark":"边缘"}]`)))
+		_, _ = w.Write([]byte(envelopeOK(`[{"id":"u-1","name":"gw-a","online":true,"enabled":false,"relay_enabled":true,"relay_port":17200,"relay_protocol":"tls","relay_status":"running","remark":"边缘"}]`)))
 	})
 	out, err := runCLI(t, cliArgs(got, "clients", "list")...)
 	if err != nil {
@@ -28,7 +28,7 @@ func TestContract_clients_list(t *testing.T) {
 	if got.Auth != "Bearer rhk_contract" || got.CT != "" {
 		t.Errorf("Auth=%q CT=%q", got.Auth, got.CT)
 	}
-	for _, want := range []string{"id", "u-1", "gw-a", "true", "false", "边缘"} {
+	for _, want := range []string{"id", "relay", "u-1", "gw-a", "true", "false", "tls:17200(running)", "边缘"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("table 缺 %q:\n%s", want, out)
 		}
@@ -126,6 +126,35 @@ func TestContract_clients_update(t *testing.T) {
 		}
 		if want := `{"enabled":true}`; got.Body != want {
 			t.Errorf("body=%s, want %s", got.Body, want)
+		}
+	})
+
+	t.Run("共享中继口创建与更新", func(t *testing.T) {
+		got := captureServer(t, func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(envelopeOK(`{"id":"u-r","name":"relay-1","remark":"","secret":"ss"}`)))
+		})
+		_, err := runCLI(t, cliArgs(got, "clients", "create", "--name", "relay-1",
+			"--relay-enabled", "--relay-port", "17200", "--relay-protocol", "quic",
+			"--relay-listen-ip", "0.0.0.0", "--relay-external-addr", "203.0.113.10:27200")...)
+		if err != nil {
+			t.Fatalf("create err=%v", err)
+		}
+		want := `{"name":"relay-1","relay_enabled":true,"relay_listen_ip":"0.0.0.0","relay_port":17200,"relay_protocol":"quic","relay_external_addr":"203.0.113.10:27200"}`
+		if got.Body != want {
+			t.Errorf("create body:\n got %s\nwant %s", got.Body, want)
+		}
+
+		gotUpd := captureServer(t, func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(envelopeOK(`{"updated":true}`)))
+		})
+		_, err = runCLI(t, cliArgs(gotUpd, "clients", "update", "u-r",
+			"--relay-enabled=false", "--relay-port", "0")...)
+		if err != nil {
+			t.Fatalf("update err=%v", err)
+		}
+		wantUpd := `{"relay_enabled":false,"relay_port":0}`
+		if gotUpd.Body != wantUpd {
+			t.Errorf("update body:\n got %s\nwant %s", gotUpd.Body, wantUpd)
 		}
 	})
 

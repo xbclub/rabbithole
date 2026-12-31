@@ -23,10 +23,11 @@ use rh_protocol::message::{
     ApplyResult, ProxyProto, ServerMessage, ServiceRemove, ServiceUpdate, SyncEntity,
 };
 use rh_protocol::{
-    ForwardProto, PeerTarget, ProbeHopResult, RelayListenerSpec, RouteStrategy, TunnelDiagnose,
-    TunnelForwardSpec, TunnelNodeRole, TunnelProbeReport, TunnelRouteSpec, TunnelTrafficReport,
-    TunnelTransport, DEFAULT_HOP_TTL, ENTITY_RELAY_LISTENER, ENTITY_TUNNEL_FORWARD,
-    ENTITY_TUNNEL_ROUTE,
+    ForwardProto, NodeRelaySpec, PeerLinkMode, PeerTarget, ProbeHopResult, RelayListenerSpec,
+    ReverseDialSpec, ReverseListenConfig, RouteStrategy, TunnelDiagnose, TunnelForwardSpec,
+    TunnelNodeRole, TunnelProbeReport, TunnelRouteSpec, TunnelTrafficReport, TunnelTransport,
+    CAPABILITY_REVERSE_SHARED_RELAY, DEFAULT_HOP_TTL, ENTITY_NODE_RELAY, ENTITY_RELAY_LISTENER,
+    ENTITY_REVERSE_DIAL, ENTITY_TUNNEL_FORWARD, ENTITY_TUNNEL_ROUTE, NODE_RELAY_ENTITY_ID,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -258,6 +259,8 @@ pub struct TunnelNodeInput {
     pub strategy: String,
     #[serde(default = "default_priority")]
     pub priority: i64,
+    #[serde(default)]
+    pub connect_mode: String,
 }
 
 fn default_strategy() -> String {
@@ -343,6 +346,7 @@ pub struct DirectTunnelNodeView {
     pub client_name: String,
     pub client_online: bool,
     pub supports_direct_tunnel: bool,
+    pub supports_reverse_shared_relay: bool,
     pub role: String,
     pub hop_index: i64,
     pub listen_port: u16,
@@ -352,6 +356,13 @@ pub struct DirectTunnelNodeView {
     pub strategy: String,
     pub auth_version: i64,
     pub priority: i64,
+    pub connect_mode: String,
+    pub resolved_connect_mode: String,
+    pub use_shared_relay: bool,
+    pub reverse_use_shared_relay: bool,
+    pub shared_relay_port: u16,
+    pub effective_relay_port: u16,
+    pub effective_dial_addr: String,
     pub runtime_status: String,
     pub runtime_message: String,
     pub created_at: i64,
@@ -464,18 +475,38 @@ pub async fn list_tunnel_views(state: &Arc<AppState>) -> Result<Vec<DirectTunnel
     let clients = state.db.list_clients().await.map_err(|e| format!("{e}"))?;
     let client_map: HashMap<&str, &ClientRow> =
         clients.iter().map(|c| (c.id.as_str(), c)).collect();
-    let tunnel_enabled: HashMap<i64, bool> = tunnels.iter().map(|t| (t.id, t.enabled)).collect();
+    let tunnel_meta: HashMap<i64, (bool, &str)> = tunnels
+        .iter()
+        .map(|t| (t.id, (t.enabled, t.ip_preference.as_str())))
+        .collect();
+    let mut reverse_hops_by_tid: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for n in &all_nodes {
+        if n.resolved_connect_mode == "reverse" && n.hop_index > 0 {
+            reverse_hops_by_tid
+                .entry(n.tunnel_id)
+                .or_default()
+                .insert(n.hop_index - 1);
+        }
+    }
     let node_status_snap = state.direct_tunnels.node_statuses.read().await;
 
     let mut nodes_by_tid: HashMap<i64, Vec<DirectTunnelNodeView>> = HashMap::new();
     for n in all_nodes {
-        let t_enabled = tunnel_enabled.get(&n.tunnel_id).copied().unwrap_or(false);
+        let (t_enabled, ip_pref) = tunnel_meta
+            .get(&n.tunnel_id)
+            .copied()
+            .unwrap_or((false, "auto"));
+        let has_rev_down = reverse_hops_by_tid
+            .get(&n.tunnel_id)
+            .is_some_and(|s| s.contains(&n.hop_index));
         nodes_by_tid
             .entry(n.tunnel_id)
             .or_default()
             .push(build_node_view(
                 state,
                 t_enabled,
+                ip_pref,
+                has_rev_down,
                 &n,
                 &client_map,
                 &node_status_snap,
@@ -538,10 +569,25 @@ pub async fn get_tunnel_view(
     let clients = state.db.list_clients().await.map_err(|e| format!("{e}"))?;
     let client_map: HashMap<&str, &ClientRow> =
         clients.iter().map(|c| (c.id.as_str(), c)).collect();
+    let reverse_hops: HashSet<i64> = nodes
+        .iter()
+        .filter(|n| n.resolved_connect_mode == "reverse" && n.hop_index > 0)
+        .map(|n| n.hop_index - 1)
+        .collect();
     let node_status_snap = state.direct_tunnels.node_statuses.read().await;
     let node_views = nodes
         .iter()
-        .map(|n| build_node_view(state, t.enabled, n, &client_map, &node_status_snap))
+        .map(|n| {
+            build_node_view(
+                state,
+                t.enabled,
+                &t.ip_preference,
+                reverse_hops.contains(&n.hop_index),
+                n,
+                &client_map,
+                &node_status_snap,
+            )
+        })
         .collect();
     drop(node_status_snap);
     Ok(Some(DirectTunnelView {
@@ -563,8 +609,44 @@ pub async fn get_tunnel_view(
     }))
 }
 
+/// 批量查询所有客户端共享中继口实时状态（单次读锁，供 `list_clients` 高效组装）。
+pub async fn snapshot_client_relay_statuses(
+    state: &AppState,
+    clients: &[ClientRow],
+) -> HashMap<String, (String, String)> {
+    let g = state.direct_tunnels.node_statuses.read().await;
+    let mut out = HashMap::with_capacity(clients.len());
+    for c in clients {
+        let val = if !c.relay_enabled || !c.enabled {
+            ("stopped".to_string(), String::new())
+        } else if state
+            .sessions
+            .get(&c.id)
+            .is_some_and(|s| !s.has_capability(CAPABILITY_REVERSE_SHARED_RELAY))
+        {
+            (
+                "unsupported".to_string(),
+                "客户端版本不支持共享中继口/反向建链，请升级 rh-client".to_string(),
+            )
+        } else {
+            match g.get(&(
+                ENTITY_NODE_RELAY.to_string(),
+                NODE_RELAY_ENTITY_ID,
+                c.id.clone(),
+            )) {
+                Some(v) => (v.status.clone(), v.message.clone()),
+                None => ("pending".to_string(), String::new()),
+            }
+        };
+        out.insert(c.id.clone(), val);
+    }
+    out
+}
+
 fn compute_node_runtime_status(
+    state: &AppState,
     tunnel_enabled: bool,
+    has_reverse_downstream: bool,
     n: &DirectTunnelNodeRow,
     cli: Option<&ClientRow>,
     node_statuses: &HashMap<(String, u64, String), NodeApplyStatus>,
@@ -575,18 +657,48 @@ fn compute_node_runtime_status(
     if cli.is_some_and(|c| !c.enabled) {
         return ("error".to_string(), "节点已禁用".to_string());
     }
+    let needs_v2 = n.resolved_connect_mode == "reverse"
+        || n.use_shared_relay
+        || n.reverse_use_shared_relay
+        || has_reverse_downstream;
+    if needs_v2
+        && state
+            .sessions
+            .get(&n.client_id)
+            .is_some_and(|s| !s.has_capability(CAPABILITY_REVERSE_SHARED_RELAY))
+    {
+        return (
+            "error".to_string(),
+            "客户端版本不支持反向建链/共享中继口，请升级 rh-client".to_string(),
+        );
+    }
     let mut keys = Vec::new();
     if n.role == "middle" || n.role == "exit" {
-        keys.push((
-            ENTITY_RELAY_LISTENER.to_string(),
-            n.id as u64,
-            n.client_id.clone(),
-        ));
+        if n.resolved_connect_mode == "reverse" {
+            keys.push((
+                ENTITY_REVERSE_DIAL.to_string(),
+                n.id as u64,
+                n.client_id.clone(),
+            ));
+        } else {
+            keys.push((
+                ENTITY_RELAY_LISTENER.to_string(),
+                n.id as u64,
+                n.client_id.clone(),
+            ));
+        }
     }
     if n.role == "entry" || n.role == "middle" {
         keys.push((
             ENTITY_TUNNEL_ROUTE.to_string(),
             route_id_for(n.tunnel_id, n.hop_index),
+            n.client_id.clone(),
+        ));
+    }
+    if n.use_shared_relay || n.reverse_use_shared_relay {
+        keys.push((
+            ENTITY_NODE_RELAY.to_string(),
+            NODE_RELAY_ENTITY_ID,
             n.client_id.clone(),
         ));
     }
@@ -611,14 +723,65 @@ fn compute_node_runtime_status(
 fn build_node_view(
     state: &AppState,
     tunnel_enabled: bool,
+    ip_preference: &str,
+    has_reverse_downstream: bool,
     n: &DirectTunnelNodeRow,
     client_map: &HashMap<&str, &ClientRow>,
     node_statuses: &HashMap<(String, u64, String), NodeApplyStatus>,
 ) -> DirectTunnelNodeView {
     let sess = state.sessions.get(&n.client_id);
     let cli = client_map.get(n.client_id.as_str()).copied();
-    let (runtime_status, runtime_message) =
-        compute_node_runtime_status(tunnel_enabled, n, cli, node_statuses);
+    let (runtime_status, runtime_message) = compute_node_runtime_status(
+        state,
+        tunnel_enabled,
+        has_reverse_downstream,
+        n,
+        cli,
+        node_statuses,
+    );
+    let is_fwd_listener =
+        (n.role == "middle" || n.role == "exit") && n.resolved_connect_mode == "forward";
+    let (effective_relay_port, effective_dial_addr) = if is_fwd_listener {
+        let p = if n.use_shared_relay {
+            cli.map(|c| c.relay_port).unwrap_or(0)
+        } else {
+            n.listen_port
+        };
+        let addr = cli
+            .and_then(|c| {
+                resolve_dial_addr_ex(
+                    c,
+                    &n.connect_ip,
+                    n.listen_port,
+                    n.use_shared_relay,
+                    ip_preference,
+                    state,
+                )
+            })
+            .unwrap_or_default();
+        (p, addr)
+    } else if has_reverse_downstream {
+        let p = if n.reverse_use_shared_relay {
+            cli.map(|c| c.relay_port).unwrap_or(0)
+        } else {
+            n.listen_port
+        };
+        let addr = cli
+            .and_then(|c| {
+                resolve_dial_addr_ex(
+                    c,
+                    &n.connect_ip,
+                    n.listen_port,
+                    n.reverse_use_shared_relay,
+                    ip_preference,
+                    state,
+                )
+            })
+            .unwrap_or_default();
+        (p, addr)
+    } else {
+        (0, String::new())
+    };
     DirectTunnelNodeView {
         id: n.id,
         tunnel_id: n.tunnel_id,
@@ -630,6 +793,9 @@ fn build_node_view(
         supports_direct_tunnel: sess
             .as_ref()
             .is_some_and(|s| s.has_capability("direct_tunnel")),
+        supports_reverse_shared_relay: sess
+            .as_ref()
+            .is_some_and(|s| s.has_capability(CAPABILITY_REVERSE_SHARED_RELAY)),
         role: n.role.clone(),
         hop_index: n.hop_index,
         listen_port: n.listen_port,
@@ -639,6 +805,17 @@ fn build_node_view(
         strategy: n.strategy.clone(),
         auth_version: n.auth_version,
         priority: n.priority,
+        connect_mode: n.connect_mode.clone(),
+        resolved_connect_mode: n.resolved_connect_mode.clone(),
+        use_shared_relay: n.use_shared_relay,
+        reverse_use_shared_relay: n.reverse_use_shared_relay,
+        shared_relay_port: if n.use_shared_relay || n.reverse_use_shared_relay {
+            cli.map(|c| c.relay_port).unwrap_or(0)
+        } else {
+            0
+        },
+        effective_relay_port,
+        effective_dial_addr,
         runtime_status,
         runtime_message,
         created_at: n.created_at,
@@ -935,6 +1112,139 @@ fn effective_listen_ip_str(override_ip: &str, client: &ClientRow) -> String {
     }
 }
 
+fn effective_relay_listen_ip_str(client: &ClientRow) -> String {
+    if !client.relay_listen_ip.trim().is_empty() {
+        client.relay_listen_ip.trim().to_string()
+    } else if !client.listen_ip.trim().is_empty() {
+        client.listen_ip.trim().to_string()
+    } else {
+        "0.0.0.0".to_string()
+    }
+}
+
+/// 构造客户端节点级共享中继口下发实体（仅在客户端与共享口均启用且端口 > 0 时返回 `Some`）。
+pub fn build_node_relay_spec(client: &ClientRow) -> Option<NodeRelaySpec> {
+    if !client.enabled || !client.relay_enabled || client.relay_port == 0 {
+        return None;
+    }
+    Some(NodeRelaySpec {
+        id: NODE_RELAY_ENTITY_ID,
+        enabled: true,
+        listen_addr: effective_relay_listen_ip_str(client),
+        listen_port: client.relay_port,
+        transport: parse_transport(&client.relay_protocol).unwrap_or(TunnelTransport::Tls),
+    })
+}
+
+/// 稳定版公网单播 IP 判定（供 `auto` 建链方向推导筛选 `reported_ips`）：
+/// 先经 `to_canonical()` 归一化 IPv4-mapped IPv6（防 `::ffff:192.168.1.1` 绕过），再排除私网/保留网段。
+pub fn is_public_unicast_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if o[0] == 0
+                || o[0] == 10
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || o[0] == 127
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && (o[1] & 0xf0) == 16)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 224
+            {
+                return false;
+            }
+            true
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() {
+                return false;
+            }
+            let s = v6.segments();
+            // fc00::/7 (ULA), fe80::/10 (link-local), 100::/64 (discard), 2001:db8::/32 (documentation)
+            if (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+            {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// 在持有 `port_alloc_lock`（及更新场景下的 `serial_lock`）内校验或自动分配客户端共享中继口端口。
+#[allow(clippy::too_many_arguments)]
+pub async fn allocate_client_relay_port(
+    state: &AppState,
+    client_id: Option<&str>,
+    listen_ip: &str,
+    relay_listen_ip: &str,
+    port_range: &str,
+    port_alloc_mode: &str,
+    relay_protocol: &str,
+    requested_port: u16,
+    existing_relay_port: u16,
+    existing_relay_port_auto: bool,
+) -> Result<(u16, bool), String> {
+    let proto = relay_protocol.trim().to_ascii_lowercase();
+    if parse_transport(&proto).is_none() {
+        return Err(format!("不支持的共享中继协议: {relay_protocol}"));
+    }
+    let eff_ip_str = if !relay_listen_ip.trim().is_empty() {
+        relay_listen_ip.trim()
+    } else if !listen_ip.trim().is_empty() {
+        listen_ip.trim()
+    } else {
+        "0.0.0.0"
+    };
+    let bind_ip =
+        parse_bind_ip(eff_ip_str).ok_or_else(|| format!("共享中继监听地址非法: {eff_ip_str}"))?;
+    let range_set =
+        PortRangeSet::parse(port_range).ok_or_else(|| format!("port_range 非法: {port_range}"))?;
+    let l4 = transport_l4(&proto);
+    let occupied = match client_id {
+        Some(cid) => state
+            .db
+            .list_client_occupied_ports_ex(cid, None, None, None, None, true)
+            .await
+            .map_err(|e| format!("查询节点占用端口失败: {e}"))?,
+        None => Vec::new(),
+    };
+    if requested_port > 0 {
+        if !range_set.allows_manual(requested_port) {
+            return Err(format!(
+                "共享中继端口 {} 不在允许端口范围({})内",
+                requested_port, port_range
+            ));
+        }
+        if let Some(msg) = has_port_conflict(&occupied, &[l4], bind_ip, requested_port) {
+            return Err(format!("共享中继{msg}"));
+        }
+        let keep_auto = existing_relay_port == requested_port && existing_relay_port_auto;
+        return Ok((requested_port, keep_auto));
+    }
+    if existing_relay_port > 0
+        && range_set.allows_manual(existing_relay_port)
+        && has_port_conflict(&occupied, &[l4], bind_ip, existing_relay_port).is_none()
+    {
+        return Ok((existing_relay_port, true));
+    }
+    let effective = range_set.effective_for_auto();
+    let is_free = |p: u16| has_port_conflict(&occupied, &[l4], bind_ip, p).is_none();
+    let alloc = if port_alloc_mode == "random" {
+        effective.allocate_random(random_alloc_seed(), is_free)
+    } else {
+        effective.allocate_sequential(is_free)
+    };
+    let Some(port) = alloc else {
+        return Err("节点可用端口耗尽，无法自动分配共享中继端口".into());
+    };
+    Ok((port, true))
+}
+
 fn format_host_port(host: &str, port: u16) -> String {
     let h = host.trim().trim_start_matches('[').trim_end_matches(']');
     if h.contains(':') {
@@ -1095,16 +1405,25 @@ pub fn generate_node_secret() -> String {
     s1[..64.min(s1.len())].to_string()
 }
 
-/// 解析从上游节点拨号到下游节点的目标主机（支持显式 `connect_ip`、客户端声明公网/内网 IP 与在线 `reported_ips`）。
-pub fn resolve_dial_host(
+fn resolve_dial_host_impl(
     to_client: &ClientRow,
     connect_ip: &str,
+    use_shared_relay: bool,
     ip_preference: &str,
     state: &AppState,
+    allow_private_reported: bool,
 ) -> Option<String> {
     let explicit = connect_ip.trim();
     if !explicit.is_empty() {
         return parse_connect_endpoint(explicit).ok().map(|(h, _)| h);
+    }
+    if use_shared_relay
+        && to_client.relay_enabled
+        && !to_client.relay_external_addr.trim().is_empty()
+    {
+        return parse_connect_endpoint(&to_client.relay_external_addr)
+            .ok()
+            .map(|(h, _)| h);
     }
     let v4 = (!to_client.public_ipv4.trim().is_empty()).then(|| to_client.public_ipv4.trim());
     let v6 = (!to_client.public_ipv6.trim().is_empty()).then(|| to_client.public_ipv6.trim());
@@ -1113,13 +1432,21 @@ pub fn resolve_dial_host(
     let rep_v4 = sess.as_ref().and_then(|s| {
         s.reported_ips
             .iter()
-            .find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
+            .find(|ip| {
+                ip.parse::<std::net::Ipv4Addr>().ok().is_some_and(|addr| {
+                    allow_private_reported || is_public_unicast_ip(IpAddr::V4(addr))
+                })
+            })
             .map(String::as_str)
     });
     let rep_v6 = sess.as_ref().and_then(|s| {
         s.reported_ips
             .iter()
-            .find(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())
+            .find(|ip| {
+                ip.parse::<std::net::Ipv6Addr>().ok().is_some_and(|addr| {
+                    allow_private_reported || is_public_unicast_ip(IpAddr::V6(addr))
+                })
+            })
             .map(String::as_str)
     });
     let pick_v4 = v4
@@ -1135,16 +1462,78 @@ pub fn resolve_dial_host(
     }
 }
 
-/// 解析上游实际拨号地址 `host:port`：若 `connect_ip` 显式携带外部映射端口（如 `203.0.113.10:28888`），
-/// 则上游按外部端口拨号而下游仍监听本机 `listen_port`；否则沿用 `listen_port`。
-pub fn resolve_dial_addr(
+/// 解析从上游节点拨号到下游节点的目标主机（支持显式 `connect_ip`、客户端声明公网/内网 IP 与在线 `reported_ips`）。
+pub fn resolve_dial_host(
+    to_client: &ClientRow,
+    connect_ip: &str,
+    ip_preference: &str,
+    state: &AppState,
+) -> Option<String> {
+    resolve_dial_host_impl(to_client, connect_ip, false, ip_preference, state, true)
+}
+
+/// `auto` 建链方向专用可达性判定（仅认显式配置或满足 `is_public_unicast_ip` 的 `reported_ips`）。
+fn has_auto_reachable_addr(
+    to_client: &ClientRow,
+    connect_ip: &str,
+    use_shared_relay: bool,
+    ip_preference: &str,
+    state: &AppState,
+) -> bool {
+    resolve_dial_host_impl(
+        to_client,
+        connect_ip,
+        use_shared_relay,
+        ip_preference,
+        state,
+        false,
+    )
+    .is_some()
+}
+
+/// 解析实际拨号地址 `host:port`（严格按 `use_shared_relay` 门控 `relay_external_addr` 与端口优先级）：
+/// - `use_shared_relay == true`：`node.connect_ip`（若无外端口则落到 `relay_external_addr` 外端口或 `relay_port`）
+///   → `client.relay_external_addr`（若无外端口则落到 `relay_port`） → 客户端 IP + `relay_port`；
+/// - `use_shared_relay == false`：绝不回退 `client.relay_external_addr`，严格 `node.connect_ip` → 客户端 IP + `listen_port`。
+pub fn resolve_dial_addr_ex(
     to_client: &ClientRow,
     connect_ip: &str,
     listen_port: u16,
+    use_shared_relay: bool,
     ip_preference: &str,
     state: &AppState,
 ) -> Option<String> {
     let explicit = connect_ip.trim();
+    if use_shared_relay {
+        let relay_ext = (!to_client.relay_external_addr.trim().is_empty())
+            .then(|| parse_connect_endpoint(&to_client.relay_external_addr).ok())
+            .flatten();
+        let fallback_port = relay_ext
+            .as_ref()
+            .and_then(|(_, p)| *p)
+            .unwrap_or(to_client.relay_port);
+        if !explicit.is_empty() {
+            let (host, ext_port) = parse_connect_endpoint(explicit).ok()?;
+            let port = ext_port.unwrap_or(fallback_port);
+            if port == 0 {
+                return None;
+            }
+            return Some(format_host_port(&host, port));
+        }
+        if let Some((host, ext_port)) = relay_ext {
+            let port = ext_port.unwrap_or(to_client.relay_port);
+            if port == 0 {
+                return None;
+            }
+            return Some(format_host_port(&host, port));
+        }
+        if to_client.relay_port == 0 {
+            return None;
+        }
+        let host = resolve_dial_host_impl(to_client, "", false, ip_preference, state, true)?;
+        return Some(format_host_port(&host, to_client.relay_port));
+    }
+
     if !explicit.is_empty() {
         let (host, ext_port) = parse_connect_endpoint(explicit).ok()?;
         let port = ext_port.unwrap_or(listen_port);
@@ -1156,7 +1545,7 @@ pub fn resolve_dial_addr(
     if listen_port == 0 {
         return None;
     }
-    let host = resolve_dial_host(to_client, "", ip_preference, state)?;
+    let host = resolve_dial_host_impl(to_client, "", false, ip_preference, state, true)?;
     Some(format_host_port(&host, listen_port))
 }
 
@@ -1269,13 +1658,30 @@ async fn validate_and_prepare_tunnel(
         if parse_strategy(&n.strategy).is_none() {
             return Err((4102, format!("节点选路策略非法: {}", n.strategy)));
         }
-        if n.role != "entry" && !n.connect_ip.trim().is_empty() {
+        let cmode = n.connect_mode.trim().to_ascii_lowercase();
+        if !cmode.is_empty() && !matches!(cmode.as_str(), "forward" | "reverse" | "auto") {
+            return Err((
+                4102,
+                format!(
+                    "节点 connect_mode 非法（须为 forward/reverse/auto）: {}",
+                    n.connect_mode
+                ),
+            ));
+        }
+        if !n.connect_ip.trim().is_empty() {
             parse_connect_endpoint(&n.connect_ip).map_err(|e| (4102, e))?;
         }
         match n.role.as_str() {
             "entry" => {
                 if n.hop_index != 0 {
                     return Err((4105, "entry 节点的 hop_index 必须为 0".into()));
+                }
+                if !cmode.is_empty() && cmode != "forward" {
+                    return Err((
+                        4102,
+                        "entry 节点不支持配置 connect_mode（请在下游 middle/exit 节点上配置）"
+                            .into(),
+                    ));
                 }
                 entry_clients.push(n);
             }
@@ -1330,151 +1736,398 @@ async fn validate_and_prepare_tunnel(
         }
     }
 
-    // 校验所有 middle / exit 节点必须能解析出拨号目标地址，并分配/校验监听端口
+    // 按跳层聚合全部节点输入（0=entry, 1..exit_hop_index-1=middle, exit_hop_index=exit）
+    let mut hop_inputs: BTreeMap<i64, Vec<&TunnelNodeInput>> = BTreeMap::new();
+    hop_inputs.insert(0, entry_clients.clone());
+    for (&hop, list) in &middle_hops {
+        hop_inputs.insert(hop, list.clone());
+    }
+    hop_inputs.insert(exit_hop_index, exit_nodes.clone());
+
+    let mut canonical_cips: HashMap<&str, String> = HashMap::with_capacity(req.nodes.len());
+    for n in &req.nodes {
+        let cip = canonicalize_connect_ip(&n.connect_ip).map_err(|e| (4102, e))?;
+        canonical_cips.insert(n.client_id.as_str(), cip);
+    }
+
+    // Step 1：为每条 middle/exit 边确定性推导 resolved_connect_mode（forward/reverse）
+    let mut resolved_modes: HashMap<&str, (String, String)> = HashMap::new();
+    for (&hop, list) in &hop_inputs {
+        if hop == 0 {
+            for n in list {
+                resolved_modes.insert(n.client_id.as_str(), ("forward".into(), "forward".into()));
+            }
+            continue;
+        }
+        let prev_list = hop_inputs.get(&(hop - 1)).map(Vec::as_slice).unwrap_or(&[]);
+        for n in list {
+            let cli = &client_map[&n.client_id];
+            let nproto = n.protocol.trim().to_ascii_lowercase();
+            let eff_proto = effective_node_proto(&proto, &nproto);
+            let raw_mode = n.connect_mode.trim().to_ascii_lowercase();
+            let cmode = if raw_mode.is_empty() {
+                "forward".to_string()
+            } else {
+                raw_mode
+            };
+            let resolved = match cmode.as_str() {
+                "forward" => "forward".to_string(),
+                "reverse" => "reverse".to_string(),
+                "auto" => {
+                    let can_fwd_shared =
+                        cli.relay_enabled && cli.relay_port > 0 && cli.relay_protocol == eff_proto;
+                    let fwd_ok = has_auto_reachable_addr(
+                        cli,
+                        &canonical_cips[n.client_id.as_str()],
+                        can_fwd_shared,
+                        &ip_pref,
+                        state,
+                    );
+                    if fwd_ok {
+                        "forward".to_string()
+                    } else {
+                        let all_up_ok = !prev_list.is_empty()
+                            && prev_list.iter().all(|u| {
+                                let ucli = &client_map[&u.client_id];
+                                let u_shared = ucli.relay_enabled
+                                    && ucli.relay_port > 0
+                                    && ucli.relay_protocol == eff_proto;
+                                has_auto_reachable_addr(
+                                    ucli,
+                                    &canonical_cips[u.client_id.as_str()],
+                                    u_shared,
+                                    &ip_pref,
+                                    state,
+                                )
+                            });
+                        if all_up_ok {
+                            "reverse".to_string()
+                        } else {
+                            return Err((
+                                4106,
+                                format!(
+                                    "节点 {} 与其上一跳节点均无可达公网/内网/映射地址，auto 无法推导建链方向（请为下游或全部上一跳配置 IP / connect_ip / 共享中继口）",
+                                    cli.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+                _ => "forward".to_string(),
+            };
+            resolved_modes.insert(n.client_id.as_str(), (cmode, resolved));
+        }
+    }
+
+    // Step 2：同跳层反向节点有效协议一致性检查，收集需要承担反向监听的上游跳层 -> 有效协议
+    let mut hop_reverse_proto: HashMap<i64, String> = HashMap::new();
+    for (&hop, list) in &hop_inputs {
+        if hop == 0 {
+            continue;
+        }
+        let mut rev_proto: Option<String> = None;
+        for n in list {
+            if resolved_modes[n.client_id.as_str()].1 == "reverse" {
+                let nproto = n.protocol.trim().to_ascii_lowercase();
+                let eff = effective_node_proto(&proto, &nproto).to_string();
+                if let Some(prev_p) = &rev_proto {
+                    if *prev_p != eff {
+                        return Err((
+                            4102,
+                            format!(
+                                "第 {hop} 跳存在多个反向节点且传输协议不一致（{prev_p} vs {eff}），同一跳层的反向节点协议必须一致"
+                            ),
+                        ));
+                    }
+                } else {
+                    rev_proto = Some(eff);
+                }
+            }
+        }
+        if let Some(rp) = rev_proto {
+            hop_reverse_proto.insert(hop - 1, rp);
+        }
+    }
+
+    // Step 3：判定每节点的共享口复用位、双监听独享协议一致性与在线客户端能力门控
+    let mut node_flags: HashMap<&str, (bool, bool, bool, bool)> = HashMap::new();
+    for (&hop, list) in &hop_inputs {
+        let rev_proto_opt = hop_reverse_proto.get(&hop);
+        for n in list {
+            let cli = &client_map[&n.client_id];
+            let nproto = n.protocol.trim().to_ascii_lowercase();
+            let eff_proto = effective_node_proto(&proto, &nproto);
+            let (_, ref rmode) = resolved_modes[n.client_id.as_str()];
+            let is_fwd_listener = hop >= 1 && rmode == "forward";
+            let use_shared_relay = is_fwd_listener
+                && cli.relay_enabled
+                && cli.relay_port > 0
+                && cli.relay_protocol == eff_proto;
+            let is_rev_listener = rev_proto_opt.is_some();
+            let reverse_use_shared_relay = rev_proto_opt.is_some_and(|rp| {
+                cli.relay_enabled && cli.relay_port > 0 && cli.relay_protocol == *rp
+            });
+
+            if is_fwd_listener && !use_shared_relay && is_rev_listener && !reverse_use_shared_relay
+            {
+                let rp = rev_proto_opt.unwrap();
+                if eff_proto != rp.as_str() {
+                    return Err((
+                        4102,
+                        format!(
+                            "中转节点 {} 同时作为正向与反向独享监听方时上下游协议必须一致（当前 {} vs {}），请统一协议或开启节点共享中继口",
+                            cli.name, eff_proto, rp
+                        ),
+                    ));
+                }
+            }
+
+            let needs_v2 = rmode == "reverse"
+                || use_shared_relay
+                || reverse_use_shared_relay
+                || is_rev_listener;
+            if needs_v2
+                && state
+                    .sessions
+                    .get(&cli.id)
+                    .is_some_and(|s| !s.has_capability(CAPABILITY_REVERSE_SHARED_RELAY))
+            {
+                return Err((
+                    4110,
+                    format!(
+                        "在线节点 {} 版本不支持反向建链或共享中继口（缺少 {} 能力），请先升级 rh-client",
+                        cli.name, CAPABILITY_REVERSE_SHARED_RELAY
+                    ),
+                ));
+            }
+            node_flags.insert(
+                n.client_id.as_str(),
+                (
+                    is_fwd_listener,
+                    use_shared_relay,
+                    is_rev_listener,
+                    reverse_use_shared_relay,
+                ),
+            );
+        }
+    }
+
+    // Step 4：按实际监听角色校验可达性、分配/校验独享端口并准备节点行
     let existing_by_key: HashMap<(&str, &str, i64), &DirectTunnelNodeRow> = existing_nodes
         .iter()
         .map(|n| ((n.client_id.as_str(), n.role.as_str(), n.hop_index), n))
         .collect();
+    let old_entries: HashSet<&str> = existing_nodes
+        .iter()
+        .filter(|n| n.role == "entry")
+        .map(|n| n.client_id.as_str())
+        .collect();
 
     let mut prepared_nodes: Vec<NewDirectTunnelNode> = Vec::with_capacity(req.nodes.len());
-    // 1. entry 节点（无中继监听端口，connect_ip 统一规范为空）
-    for n in &entry_clients {
-        prepared_nodes.push(NewDirectTunnelNode {
-            client_id: n.client_id.clone(),
-            role: "entry".to_string(),
-            hop_index: 0,
-            listen_port: 0,
-            port_auto: false,
-            connect_ip: String::new(),
-            protocol: n.protocol.trim().to_ascii_lowercase(),
-            strategy: n.strategy.trim().to_ascii_lowercase(),
-            auth_secret: String::new(),
-            auth_secret_old: String::new(),
-            auth_version: 1,
-            priority: n.priority,
-        });
-    }
+    // 记录每个 entry 节点新分配的独享反向端口（供 Step 5 复核新增入口与既有转发规则无自冲突）
+    let mut entry_dedicated_rev_ports: HashMap<String, (String, u16, String)> = HashMap::new();
 
-    // 2. middle & exit 节点（须可解析拨号地址 + 分配/校验监听端口 + 保留旧密钥或生成新密钥）
-    let mut relay_inputs: Vec<(&TunnelNodeInput, i64)> = Vec::new();
-    for (&hop, list) in &middle_hops {
+    for (&hop, list) in &hop_inputs {
+        let rev_proto_opt = hop_reverse_proto.get(&hop);
         for n in list {
-            relay_inputs.push((n, hop));
-        }
-    }
-    for n in &exit_nodes {
-        relay_inputs.push((n, exit_hop_index));
-    }
+            let cli = &client_map[&n.client_id];
+            let nproto = n.protocol.trim().to_ascii_lowercase();
+            let eff_proto = effective_node_proto(&proto, &nproto);
+            let (ref cmode, ref rmode) = resolved_modes[n.client_id.as_str()];
+            let (is_fwd_listener, use_shared_relay, is_rev_listener, reverse_use_shared_relay) =
+                node_flags[n.client_id.as_str()];
+            let raw_cip = &canonical_cips[n.client_id.as_str()];
 
-    for (n, resolved_hop) in relay_inputs {
-        let cli = client_map
-            .get(&n.client_id)
-            .ok_or_else(|| (4104, format!("客户端不存在: {}", n.client_id)))?;
-        let canonical_connect_ip = canonicalize_connect_ip(&n.connect_ip).map_err(|e| (4102, e))?;
-        if resolve_dial_host(cli, &canonical_connect_ip, &ip_pref, state).is_none() {
-            return Err((
-                4106,
-                format!(
-                    "节点 {} 未配置公网/内网 IP 或 connect_ip，且当前无已上报 IP，上游无法直连",
-                    cli.name
-                ),
-            ));
-        }
-        let nproto = n.protocol.trim().to_ascii_lowercase();
-        let eff_proto = effective_node_proto(&proto, &nproto);
-        let l4 = transport_l4(eff_proto);
-        let listen_ip = effective_listen_ip("", cli).map_err(|e| (4102, e))?;
-        let range_set = PortRangeSet::parse(&cli.port_range).ok_or_else(|| {
-            (
-                4102,
-                format!("节点 {} port_range 非法: {}", cli.name, cli.port_range),
-            )
-        })?;
-        let occupied = state
-            .db
-            .list_client_occupied_ports(&cli.id, existing_tunnel_id, None, None)
-            .await
-            .map_err(|e| (500, format!("{e}")))?;
-
-        let (final_port, port_auto) = if n.listen_port > 0 {
-            if !range_set.allows_manual(n.listen_port) {
-                return Err((
-                    4107,
-                    format!(
-                        "节点 {} 端口 {} 不在允许端口范围({})内",
-                        cli.name, n.listen_port, cli.port_range
-                    ),
-                ));
-            }
-            if let Some(msg) = has_port_conflict(&occupied, &[l4], listen_ip, n.listen_port) {
-                return Err((4108, format!("节点 {} {msg}", cli.name)));
-            }
-            // 编辑场景下若提交端口与该节点既有端口完全一致，沿用既有 port_auto 标记，避免改备注误翻为手工
-            let keep_auto = existing_by_key
-                .get(&(n.client_id.as_str(), n.role.as_str(), resolved_hop))
-                .map(|old| old.listen_port == n.listen_port && old.port_auto)
-                .unwrap_or(false);
-            (n.listen_port, keep_auto)
-        } else {
-            // 若是编辑且节点此前已有自动分配端口且依然无冲突、在范围内，优先保留原端口减少扰动
-            let reuse = existing_by_key
-                .get(&(n.client_id.as_str(), n.role.as_str(), resolved_hop))
-                .filter(|old| {
-                    old.listen_port > 0
-                        && range_set.allows_manual(old.listen_port)
-                        && has_port_conflict(&occupied, &[l4], listen_ip, old.listen_port).is_none()
-                })
-                .map(|old| old.listen_port);
-            if let Some(p) = reuse {
-                (p, true)
-            } else {
-                let effective = range_set.effective_for_auto();
-                let is_free = |p: u16| has_port_conflict(&occupied, &[l4], listen_ip, p).is_none();
-                let alloc = if cli.port_alloc_mode == "random" {
-                    effective.allocate_random(random_alloc_seed(), is_free)
+            // 1. 可达性校验（仅实际充当监听方的节点需要可达地址；NAT 反向 middle/exit 无需任何 IP）
+            if is_fwd_listener {
+                let reachable = if use_shared_relay {
+                    resolve_dial_addr_ex(cli, raw_cip, 0, true, &ip_pref, state).is_some()
                 } else {
-                    effective.allocate_sequential(is_free)
+                    resolve_dial_host(cli, raw_cip, &ip_pref, state).is_some()
                 };
-                let Some(port) = alloc else {
-                    return Err((4109, format!("节点 {} 可用端口耗尽", cli.name)));
-                };
-                (port, true)
+                if !reachable {
+                    return Err((
+                        4106,
+                        format!(
+                            "节点 {} 未配置公网/内网 IP 或 connect_ip，且当前无已上报 IP，上游无法直连",
+                            cli.name
+                        ),
+                    ));
+                }
             }
-        };
+            if is_rev_listener {
+                let reachable = if reverse_use_shared_relay {
+                    resolve_dial_addr_ex(cli, raw_cip, 0, true, &ip_pref, state).is_some()
+                } else {
+                    resolve_dial_host(cli, raw_cip, &ip_pref, state).is_some()
+                };
+                if !reachable {
+                    return Err((
+                        4106,
+                        format!(
+                            "上游反向监听节点 {} 未配置公网/内网 IP、connect_ip 或共享中继外部地址，下游无法反向回连",
+                            cli.name
+                        ),
+                    ));
+                }
+            }
 
-        let (secret, secret_old, auth_ver) =
-            match existing_by_key.get(&(n.client_id.as_str(), n.role.as_str(), resolved_hop)) {
-                Some(old) if !old.auth_secret.is_empty() => (
-                    old.auth_secret.clone(),
-                    old.auth_secret_old.clone(),
-                    old.auth_version.max(1),
-                ),
-                _ => (generate_node_secret(), String::new(), 1),
+            // 2. 独享端口分配/校验（共享口节点与非监听节点 listen_port = 0）
+            let needs_dedicated_fwd = is_fwd_listener && !use_shared_relay;
+            let needs_dedicated_rev = is_rev_listener && !reverse_use_shared_relay;
+            let needs_dedicated_port = needs_dedicated_fwd || needs_dedicated_rev;
+
+            let (final_port, port_auto) = if needs_dedicated_port {
+                let dedicated_proto = if needs_dedicated_fwd {
+                    eff_proto
+                } else {
+                    rev_proto_opt.map(String::as_str).unwrap_or(eff_proto)
+                };
+                let l4 = transport_l4(dedicated_proto);
+                let listen_ip = effective_listen_ip("", cli).map_err(|e| (4102, e))?;
+                let range_set = PortRangeSet::parse(&cli.port_range).ok_or_else(|| {
+                    (
+                        4102,
+                        format!("节点 {} port_range 非法: {}", cli.name, cli.port_range),
+                    )
+                })?;
+                // 关键：exclude_tunnel_forwards_of = None，确保 entry 独享反向口绝不与本隧道既有 TunnelForward 自冲突；
+                // 若该节点为本次编辑新增的 entry（尚未写入 direct_tunnel_nodes），再显式并入 existing_forwards 防止自动分配撞车后被 Step 5 误拒
+                let mut occupied = state
+                    .db
+                    .list_client_occupied_ports_ex(
+                        &cli.id,
+                        existing_tunnel_id,
+                        None,
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .map_err(|e| (500, format!("{e}")))?;
+                if n.role == "entry"
+                    && needs_dedicated_rev
+                    && !old_entries.contains(n.client_id.as_str())
+                    && !existing_forwards.is_empty()
+                {
+                    for f in existing_forwards {
+                        let lip_str = effective_listen_ip_str(&f.listen_ip, cli);
+                        let l4s: &[&str] = match f.protocol.as_str() {
+                            "tcp" => &["tcp"],
+                            "udp" => &["udp"],
+                            _ => &["tcp", "udp"],
+                        };
+                        for &p in l4s {
+                            occupied.push(OccupiedPort {
+                                proto: p.to_string(),
+                                bind_ip: lip_str.clone(),
+                                port: f.listen_port,
+                                source: format!("direct_forward:{}", f.name),
+                            });
+                        }
+                    }
+                }
+
+                let pair = if n.listen_port > 0 {
+                    if !range_set.allows_manual(n.listen_port) {
+                        return Err((
+                            4107,
+                            format!(
+                                "节点 {} 端口 {} 不在允许端口范围({})内",
+                                cli.name, n.listen_port, cli.port_range
+                            ),
+                        ));
+                    }
+                    if let Some(msg) = has_port_conflict(&occupied, &[l4], listen_ip, n.listen_port)
+                    {
+                        return Err((4108, format!("节点 {} {msg}", cli.name)));
+                    }
+                    let keep_auto = existing_by_key
+                        .get(&(n.client_id.as_str(), n.role.as_str(), hop))
+                        .map(|old| old.listen_port == n.listen_port && old.port_auto)
+                        .unwrap_or(false);
+                    (n.listen_port, keep_auto)
+                } else {
+                    let reuse = existing_by_key
+                        .get(&(n.client_id.as_str(), n.role.as_str(), hop))
+                        .filter(|old| {
+                            old.listen_port > 0
+                                && range_set.allows_manual(old.listen_port)
+                                && has_port_conflict(&occupied, &[l4], listen_ip, old.listen_port)
+                                    .is_none()
+                        })
+                        .map(|old| old.listen_port);
+                    if let Some(p) = reuse {
+                        (p, true)
+                    } else {
+                        let effective = range_set.effective_for_auto();
+                        let is_free =
+                            |p: u16| has_port_conflict(&occupied, &[l4], listen_ip, p).is_none();
+                        let alloc = if cli.port_alloc_mode == "random" {
+                            effective.allocate_random(random_alloc_seed(), is_free)
+                        } else {
+                            effective.allocate_sequential(is_free)
+                        };
+                        let Some(port) = alloc else {
+                            return Err((4109, format!("节点 {} 可用端口耗尽", cli.name)));
+                        };
+                        (port, true)
+                    }
+                };
+                if n.role == "entry" && needs_dedicated_rev {
+                    entry_dedicated_rev_ports.insert(
+                        cli.id.clone(),
+                        (l4.to_string(), pair.0, effective_listen_ip_str("", cli)),
+                    );
+                }
+                pair
+            } else {
+                (0, false)
             };
 
-        prepared_nodes.push(NewDirectTunnelNode {
-            client_id: n.client_id.clone(),
-            role: n.role.clone(),
-            hop_index: resolved_hop,
-            listen_port: final_port,
-            port_auto,
-            connect_ip: canonical_connect_ip,
-            protocol: nproto,
-            strategy: n.strategy.trim().to_ascii_lowercase(),
-            auth_secret: secret,
-            auth_secret_old: secret_old,
-            auth_version: auth_ver,
-            priority: n.priority,
-        });
+            // 3. 认证密钥（所有 middle/exit 节点无论正反向均持独立密钥；entry 置空）
+            let (secret, secret_old, auth_ver) = if hop == 0 {
+                (String::new(), String::new(), 1)
+            } else {
+                match existing_by_key.get(&(n.client_id.as_str(), n.role.as_str(), hop)) {
+                    Some(old) if !old.auth_secret.is_empty() => (
+                        old.auth_secret.clone(),
+                        old.auth_secret_old.clone(),
+                        old.auth_version.max(1),
+                    ),
+                    _ => (generate_node_secret(), String::new(), 1),
+                }
+            };
+
+            let final_connect_ip = if !is_fwd_listener && !is_rev_listener {
+                String::new()
+            } else {
+                raw_cip.clone()
+            };
+
+            prepared_nodes.push(NewDirectTunnelNode {
+                client_id: n.client_id.clone(),
+                role: n.role.clone(),
+                hop_index: hop,
+                listen_port: final_port,
+                port_auto,
+                connect_ip: final_connect_ip,
+                protocol: nproto,
+                strategy: n.strategy.trim().to_ascii_lowercase(),
+                auth_secret: secret,
+                auth_secret_old: secret_old,
+                auth_version: auth_ver,
+                priority: n.priority,
+                connect_mode: cmode.clone(),
+                resolved_connect_mode: rmode.clone(),
+                use_shared_relay,
+                reverse_use_shared_relay,
+            });
+        }
     }
 
-    // 3. 若隧道编辑新增了 entry 节点，复核全部既有转发规则的端口范围、跨表冲突及同隧道既有规则互冲突（R1.2 / B-3）
+    // Step 5：若隧道编辑新增了 entry 节点，复核全部既有转发规则的端口范围、跨表冲突（含该新入口刚分配的独享反向口）及同隧道既有规则互冲突
     if !existing_forwards.is_empty() {
-        let old_entries: HashSet<&str> = existing_nodes
-            .iter()
-            .filter(|n| n.role == "entry")
-            .map(|n| n.client_id.as_str())
-            .collect();
         for entry in &entry_clients {
             if old_entries.contains(entry.client_id.as_str()) {
                 continue;
@@ -1491,9 +2144,17 @@ async fn validate_and_prepare_tunnel(
             })?;
             let mut occupied = state
                 .db
-                .list_client_occupied_ports(&cli.id, existing_tunnel_id, None, None)
+                .list_client_occupied_ports_ex(&cli.id, existing_tunnel_id, None, None, None, false)
                 .await
                 .map_err(|e| (500, format!("{e}")))?;
+            if let Some((rev_l4, rev_port, rev_ip)) = entry_dedicated_rev_ports.get(&cli.id) {
+                occupied.push(OccupiedPort {
+                    proto: rev_l4.clone(),
+                    bind_ip: rev_ip.clone(),
+                    port: *rev_port,
+                    source: "direct_tunnel_reverse_listen".to_string(),
+                });
+            }
             let mut range_errors: Vec<String> = Vec::new();
             let mut conflict_errors: Vec<String> = Vec::new();
             for f in existing_forwards {
@@ -1591,11 +2252,12 @@ async fn validate_and_prepare_tunnel(
     })
 }
 
-// ---------------- 实体编译（DB -> RelayListenerSpec / TunnelRouteSpec / TunnelForwardSpec） ----------------
+// ---------------- 实体编译（DB -> RelayListenerSpec / TunnelRouteSpec / ReverseDialSpec / TunnelForwardSpec） ----------------
 
 struct CompiledClientSpecs {
     listeners: Vec<RelayListenerSpec>,
     routes: Vec<TunnelRouteSpec>,
+    reverse_dialers: Vec<ReverseDialSpec>,
     forwards: Vec<TunnelForwardSpec>,
 }
 
@@ -1613,7 +2275,14 @@ fn compile_tunnel_specs(
     }
     let max_hop = hops.keys().next_back().copied().unwrap_or(0);
 
-    // 1. 中继监听器（middle + exit）
+    let new_specs = || CompiledClientSpecs {
+        listeners: Vec::new(),
+        routes: Vec::new(),
+        reverse_dialers: Vec::new(),
+        forwards: Vec::new(),
+    };
+
+    // 1. 中继监听器（forward 模式的 middle + exit）与反向拨号器（reverse 模式的 middle + exit）
     for n in nodes {
         if n.role != "middle" && n.role != "exit" {
             continue;
@@ -1628,30 +2297,98 @@ fn compile_tunnel_specs(
         } else {
             TunnelNodeRole::Exit
         };
-        let spec = RelayListenerSpec {
-            id: n.id as u64,
-            tunnel_id: tunnel.id as u64,
-            role,
-            enabled: tunnel.enabled && cli.enabled,
-            listen_addr: effective_listen_ip_str("", cli),
-            listen_port: n.listen_port,
-            transport,
-            auth_secret: n.auth_secret.clone(),
-            auth_secret_old: n.auth_secret_old.clone(),
-            // 私网出站双保险交集（R3.1）：必须隧道级 AND 出口节点级同时允许
-            allow_private_targets: tunnel.allow_private_targets && cli.allow_private_egress,
-            next_route_id: (role == TunnelNodeRole::Middle)
-                .then(|| route_id_for(tunnel.id, n.hop_index)),
-        };
-        by_client
-            .entry(n.client_id.clone())
-            .or_insert_with(|| CompiledClientSpecs {
-                listeners: Vec::new(),
-                routes: Vec::new(),
-                forwards: Vec::new(),
-            })
-            .listeners
-            .push(spec);
+        let next_route_id =
+            (role == TunnelNodeRole::Middle).then(|| route_id_for(tunnel.id, n.hop_index));
+        let allow_private_targets = tunnel.allow_private_targets && cli.allow_private_egress;
+
+        if n.resolved_connect_mode == "reverse" {
+            let mut upstreams = Vec::new();
+            if let Some(prev_nodes) = hops.get(&(n.hop_index - 1)) {
+                let mut sorted_prev: Vec<&DirectTunnelNodeRow> = prev_nodes.clone();
+                sorted_prev.sort_by_key(|u| (u.priority, u.id));
+                for up in sorted_prev {
+                    let Some(up_cli) = client_map.get(&up.client_id) else {
+                        continue;
+                    };
+                    if !up_cli.enabled {
+                        continue;
+                    }
+                    if up.reverse_use_shared_relay
+                        && (!up_cli.relay_enabled || up_cli.relay_port == 0)
+                    {
+                        continue;
+                    }
+                    let Some(dial_addr) = resolve_dial_addr_ex(
+                        up_cli,
+                        &up.connect_ip,
+                        up.listen_port,
+                        up.reverse_use_shared_relay,
+                        &tunnel.ip_preference,
+                        state,
+                    ) else {
+                        continue;
+                    };
+                    upstreams.push(PeerTarget {
+                        node_id: up.id as u64,
+                        addr: dial_addr,
+                        transport,
+                        auth_secret: n.auth_secret.clone(),
+                        pool_carriers: default_pool_carriers(transport),
+                        connect_mode: PeerLinkMode::Reverse,
+                        auth_secret_old: String::new(),
+                        peer_client_id: up.client_id.clone(),
+                    });
+                }
+            }
+            let spec = ReverseDialSpec {
+                id: n.id as u64,
+                tunnel_id: tunnel.id as u64,
+                role,
+                enabled: tunnel.enabled && cli.enabled && !upstreams.is_empty(),
+                allow_private_targets,
+                next_route_id,
+                upstreams,
+            };
+            by_client
+                .entry(n.client_id.clone())
+                .or_insert_with(new_specs)
+                .reverse_dialers
+                .push(spec);
+        } else {
+            let (listen_addr, listen_port, shared_ok) = if n.use_shared_relay {
+                (
+                    effective_relay_listen_ip_str(cli),
+                    cli.relay_port,
+                    cli.relay_enabled && cli.relay_port > 0,
+                )
+            } else {
+                (
+                    effective_listen_ip_str("", cli),
+                    n.listen_port,
+                    n.listen_port > 0,
+                )
+            };
+            let spec = RelayListenerSpec {
+                id: n.id as u64,
+                tunnel_id: tunnel.id as u64,
+                role,
+                enabled: tunnel.enabled && cli.enabled && shared_ok,
+                listen_addr,
+                listen_port,
+                transport,
+                auth_secret: n.auth_secret.clone(),
+                auth_secret_old: n.auth_secret_old.clone(),
+                // 私网出站双保险交集（R3.1）：必须隧道级 AND 出口节点级同时允许
+                allow_private_targets,
+                next_route_id,
+                use_shared_relay: n.use_shared_relay,
+            };
+            by_client
+                .entry(n.client_id.clone())
+                .or_insert_with(new_specs)
+                .listeners
+                .push(spec);
+        }
     }
 
     // 2. 出向路由（每个存在下一跳 h+1 的 hop h：entry + middle）
@@ -1665,6 +2402,7 @@ fn compile_tunnel_specs(
         let mut sorted_next: Vec<&DirectTunnelNodeRow> = next_nodes.clone();
         sorted_next.sort_by_key(|n| (n.priority, n.id));
         let mut peers = Vec::new();
+        let mut rev_transport: Option<TunnelTransport> = None;
         for next in sorted_next {
             let Some(next_cli) = client_map.get(&next.client_id) else {
                 continue;
@@ -1672,24 +2410,47 @@ fn compile_tunnel_specs(
             if !next_cli.enabled {
                 continue;
             }
-            let Some(dial_addr) = resolve_dial_addr(
-                next_cli,
-                &next.connect_ip,
-                next.listen_port,
-                &tunnel.ip_preference,
-                state,
-            ) else {
-                continue;
-            };
             let eff_proto = effective_node_proto(&tunnel.protocol, &next.protocol);
             let transport = parse_transport(eff_proto).unwrap_or(TunnelTransport::Tls);
-            peers.push(PeerTarget {
-                node_id: next.id as u64,
-                addr: dial_addr,
-                transport,
-                auth_secret: next.auth_secret.clone(),
-                pool_carriers: default_pool_carriers(transport),
-            });
+            if next.resolved_connect_mode == "reverse" {
+                if rev_transport.is_none() {
+                    rev_transport = Some(transport);
+                }
+                peers.push(PeerTarget {
+                    node_id: next.id as u64,
+                    addr: String::new(),
+                    transport,
+                    auth_secret: next.auth_secret.clone(),
+                    pool_carriers: default_pool_carriers(transport),
+                    connect_mode: PeerLinkMode::Reverse,
+                    auth_secret_old: next.auth_secret_old.clone(),
+                    peer_client_id: next.client_id.clone(),
+                });
+            } else {
+                if next.use_shared_relay && (!next_cli.relay_enabled || next_cli.relay_port == 0) {
+                    continue;
+                }
+                let Some(dial_addr) = resolve_dial_addr_ex(
+                    next_cli,
+                    &next.connect_ip,
+                    next.listen_port,
+                    next.use_shared_relay,
+                    &tunnel.ip_preference,
+                    state,
+                ) else {
+                    continue;
+                };
+                peers.push(PeerTarget {
+                    node_id: next.id as u64,
+                    addr: dial_addr,
+                    transport,
+                    auth_secret: next.auth_secret.clone(),
+                    pool_carriers: default_pool_carriers(transport),
+                    connect_mode: PeerLinkMode::Forward,
+                    auth_secret_old: String::new(),
+                    peer_client_id: String::new(),
+                });
+            }
         }
         let retries = peers.len().saturating_sub(1).min(3) as u32;
         let bw = (!tunnel.bandwidth_limit.is_empty()).then(|| tunnel.bandwidth_limit.clone());
@@ -1697,10 +2458,37 @@ fn compile_tunnel_specs(
             let Some(cli) = client_map.get(&cur.client_id) else {
                 continue;
             };
+            let (reverse_listen, rev_ready) = if let Some(rt) = rev_transport {
+                if cur.reverse_use_shared_relay {
+                    let ok = cli.relay_enabled && cli.relay_port > 0;
+                    (
+                        Some(ReverseListenConfig {
+                            use_shared_relay: true,
+                            listen_addr: effective_relay_listen_ip_str(cli),
+                            listen_port: cli.relay_port,
+                            transport: rt,
+                        }),
+                        ok,
+                    )
+                } else {
+                    let ok = cur.listen_port > 0;
+                    (
+                        Some(ReverseListenConfig {
+                            use_shared_relay: false,
+                            listen_addr: effective_listen_ip_str("", cli),
+                            listen_port: cur.listen_port,
+                            transport: rt,
+                        }),
+                        ok,
+                    )
+                }
+            } else {
+                (None, true)
+            };
             let route = TunnelRouteSpec {
                 id: route_id_for(tunnel.id, hop),
                 tunnel_id: tunnel.id as u64,
-                enabled: tunnel.enabled && cli.enabled && !peers.is_empty(),
+                enabled: tunnel.enabled && cli.enabled && !peers.is_empty() && rev_ready,
                 strategy: parse_strategy(&cur.strategy).unwrap_or(RouteStrategy::Fifo),
                 fail_timeout_s: 60,
                 max_fails: 1,
@@ -1708,14 +2496,11 @@ fn compile_tunnel_specs(
                 use_compression: tunnel.use_compression,
                 bandwidth_limit: bw.clone(),
                 peers: peers.clone(),
+                reverse_listen,
             };
             by_client
                 .entry(cur.client_id.clone())
-                .or_insert_with(|| CompiledClientSpecs {
-                    listeners: Vec::new(),
-                    routes: Vec::new(),
-                    forwards: Vec::new(),
-                })
+                .or_insert_with(new_specs)
                 .routes
                 .push(route);
         }
@@ -1730,11 +2515,7 @@ fn compile_tunnel_specs(
         };
         let entry = by_client
             .entry(en.client_id.clone())
-            .or_insert_with(|| CompiledClientSpecs {
-                listeners: Vec::new(),
-                routes: Vec::new(),
-                forwards: Vec::new(),
-            });
+            .or_insert_with(new_specs);
         for f in forwards {
             let spec = TunnelForwardSpec {
                 id: f.id as u64,
@@ -1759,26 +2540,65 @@ fn compile_tunnel_specs(
     by_client
 }
 
+fn entity_requires_reverse_shared_relay(entity: &SyncEntity) -> bool {
+    match entity {
+        SyncEntity::NodeRelay(_) | SyncEntity::ReverseDial(_) => true,
+        SyncEntity::RelayListener(l) => l.use_shared_relay,
+        SyncEntity::TunnelRoute(r) => {
+            r.reverse_listen.is_some()
+                || r.peers
+                    .iter()
+                    .any(|p| p.connect_mode == PeerLinkMode::Reverse)
+        }
+        _ => false,
+    }
+}
+
+fn entity_type_requires_reverse_shared_relay(entity_type: &str) -> bool {
+    matches!(entity_type, ENTITY_NODE_RELAY | ENTITY_REVERSE_DIAL)
+}
+
+fn node_downstream_entity_type(n: &DirectTunnelNodeRow) -> &'static str {
+    if n.resolved_connect_mode == "reverse" {
+        ENTITY_REVERSE_DIAL
+    } else {
+        ENTITY_RELAY_LISTENER
+    }
+}
+
 /// 构造某客户端在全量 `ServiceSync` 阶段应收到的直连隧道实体集合。
-/// 调用方须先确认该客户端会话具备 `"direct_tunnel"` capability。
+/// - 先于 `my_nodes.is_empty()` 构造节点级 `NodeRelaySpec`（0 隧道客户端开启共享口也可生效）；
+/// - 对缺失 `CAPABILITY_REVERSE_SHARED_RELAY` 的老会话实施实体级硬隔离，避免下发未知变体或 `use_shared_relay` 实体。
 pub async fn build_client_sync_entities(state: &AppState, client_id: &str) -> Vec<SyncEntity> {
+    let supports_v2 = state
+        .sessions
+        .get(client_id)
+        .is_some_and(|s| s.has_capability(CAPABILITY_REVERSE_SHARED_RELAY));
+    let mut out = Vec::new();
+    if supports_v2 {
+        if let Ok(Some(cli)) = state.db.get_client(client_id).await {
+            if let Some(nr) = build_node_relay_spec(&cli) {
+                out.push(SyncEntity::NodeRelay(Box::new(nr)));
+            }
+        }
+    }
+
     let Ok(my_nodes) = state
         .db
         .list_direct_tunnel_nodes_for_client(client_id)
         .await
     else {
-        return Vec::new();
+        return out;
     };
     if my_nodes.is_empty() {
-        return Vec::new();
+        return out;
     }
     let tids: BTreeSet<i64> = my_nodes.iter().map(|n| n.tunnel_id).collect();
     let Ok(clients) = state.db.list_clients().await else {
-        return Vec::new();
+        return out;
     };
     let client_map: HashMap<String, ClientRow> =
         clients.into_iter().map(|c| (c.id.clone(), c)).collect();
-    let mut out = Vec::new();
     for tid in tids {
         let Ok(Some(tunnel)) = state.db.get_direct_tunnel(tid).await else {
             continue;
@@ -1794,27 +2614,49 @@ pub async fn build_client_sync_entities(state: &AppState, client_id: &str) -> Ve
         };
         let mut compiled = compile_tunnel_specs(state, &tunnel, &nodes, &forwards, &client_map);
         if let Some(specs) = compiled.remove(client_id) {
+            let mut blocked_routes: HashSet<u64> = HashSet::new();
             for l in specs.listeners {
-                if l.enabled {
-                    out.push(SyncEntity::RelayListener(Box::new(l)));
+                if !l.enabled {
+                    continue;
                 }
+                if !supports_v2 && l.use_shared_relay {
+                    continue;
+                }
+                out.push(SyncEntity::RelayListener(Box::new(l)));
             }
             for r in specs.routes {
-                if r.enabled {
-                    out.push(SyncEntity::TunnelRoute(Box::new(r)));
+                if !r.enabled {
+                    continue;
+                }
+                let needs_v2 = r.reverse_listen.is_some()
+                    || r.peers
+                        .iter()
+                        .any(|p| p.connect_mode == PeerLinkMode::Reverse);
+                if !supports_v2 && needs_v2 {
+                    blocked_routes.insert(r.id);
+                    continue;
+                }
+                out.push(SyncEntity::TunnelRoute(Box::new(r)));
+            }
+            if supports_v2 {
+                for rd in specs.reverse_dialers {
+                    if rd.enabled {
+                        out.push(SyncEntity::ReverseDial(Box::new(rd)));
+                    }
                 }
             }
             for f in specs.forwards {
-                if f.enabled {
-                    out.push(SyncEntity::TunnelForward(Box::new(f)));
+                if !f.enabled || blocked_routes.contains(&f.route_id) {
+                    continue;
                 }
+                out.push(SyncEntity::TunnelForward(Box::new(f)));
             }
         }
     }
     out
 }
 
-// ---------------- 两阶段下游优先下发（严格门控 direct_tunnel capability） ----------------
+// ---------------- 两阶段监听方优先下发（严格门控 direct_tunnel + reverse_shared_relay capability） ----------------
 
 fn capable_session(state: &AppState, client_id: &str) -> Option<Arc<Session>> {
     state
@@ -1832,6 +2674,11 @@ async fn send_update_capable(
     let Some(sess) = capable_session(state, client_id) else {
         return false;
     };
+    if entity_requires_reverse_shared_relay(&entity)
+        && !sess.has_capability(CAPABILITY_REVERSE_SHARED_RELAY)
+    {
+        return false;
+    }
     sess.send_bounded(
         ServerMessage::ServiceUpdate(Box::new(ServiceUpdate { revision, entity })),
         CONTROL_SEND_TIMEOUT,
@@ -1849,6 +2696,11 @@ async fn send_remove_capable(
     let Some(sess) = capable_session(state, client_id) else {
         return false;
     };
+    if entity_type_requires_reverse_shared_relay(entity_type)
+        && !sess.has_capability(CAPABILITY_REVERSE_SHARED_RELAY)
+    {
+        return false;
+    }
     sess.send_bounded(
         ServerMessage::ServiceRemove(ServiceRemove {
             revision,
@@ -1882,7 +2734,27 @@ fn rev_for(revs: &[(String, i64)], client_id: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// 两阶段下游优先推送整条隧道配置（含移除已摘除节点的旧实体）。
+async fn wait_phase_waiters(
+    state: &AppState,
+    waiters: Vec<oneshot::Receiver<Result<(), String>>>,
+    registered_keys: Vec<(String, u64, String)>,
+) {
+    if waiters.is_empty() {
+        return;
+    }
+    let _ = tokio::time::timeout(PHASE1_WAIT_TIMEOUT, futures::future::join_all(waiters)).await;
+    let mut g = state.direct_tunnels.rollout_waiters.lock().await;
+    for key in registered_keys {
+        if let Some(list) = g.get_mut(&key) {
+            list.retain(|tx| !tx.is_closed());
+            if list.is_empty() {
+                g.remove(&key);
+            }
+        }
+    }
+}
+
+/// 多阶段监听方优先推送整条隧道配置（含方向翻转预清理、正向监听 -> 反向监听分段等待、纯正向路由 -> 反向拨号 -> 入口转发严格序）。
 async fn push_tunnel_rollout(
     state: &Arc<AppState>,
     tunnel: &DirectTunnelRow,
@@ -1898,12 +2770,11 @@ async fn push_tunnel_rollout(
         clients.into_iter().map(|c| (c.id.clone(), c)).collect();
     let compiled = compile_tunnel_specs(state, tunnel, nodes, forwards, &client_map);
 
-    // 停用状态：合并 nodes 与 old_nodes 去重后按上游 -> 下游逆序发送 ServiceRemove，
-    // 防止单次编辑同时设 enabled=false 与移除节点时旧节点遗漏停服。
+    // 停用状态：合并 nodes 与 old_nodes 去重后按上游 -> 下游逆序发送 ServiceRemove（精确区分 Forward/Reverse 实体类型）
     if !tunnel.enabled {
         let mut seen_entry: HashSet<String> = HashSet::new();
-        let mut seen_middle: HashSet<(String, i64, i64)> = HashSet::new();
-        let mut seen_exit: HashSet<(String, i64)> = HashSet::new();
+        let mut seen_mid_route: HashSet<(String, i64)> = HashSet::new();
+        let mut seen_down: HashSet<(String, i64, &'static str)> = HashSet::new();
         for n in nodes.iter().chain(old_nodes.iter()) {
             let rev = rev_for(revs, &n.client_id);
             match n.role.as_str() {
@@ -1927,33 +2798,27 @@ async fn push_tunnel_rollout(
                     )
                     .await;
                 }
-                "middle" if seen_middle.insert((n.client_id.clone(), n.id, n.hop_index)) => {
-                    send_remove_capable(
-                        state,
-                        &n.client_id,
-                        rev,
-                        ENTITY_TUNNEL_ROUTE,
-                        route_id_for(tunnel.id, n.hop_index),
-                    )
-                    .await;
-                    send_remove_capable(
-                        state,
-                        &n.client_id,
-                        rev,
-                        ENTITY_RELAY_LISTENER,
-                        n.id as u64,
-                    )
-                    .await;
+                "middle" => {
+                    if seen_mid_route.insert((n.client_id.clone(), n.hop_index)) {
+                        send_remove_capable(
+                            state,
+                            &n.client_id,
+                            rev,
+                            ENTITY_TUNNEL_ROUTE,
+                            route_id_for(tunnel.id, n.hop_index),
+                        )
+                        .await;
+                    }
+                    let et = node_downstream_entity_type(n);
+                    if seen_down.insert((n.client_id.clone(), n.id, et)) {
+                        send_remove_capable(state, &n.client_id, rev, et, n.id as u64).await;
+                    }
                 }
-                "exit" if seen_exit.insert((n.client_id.clone(), n.id)) => {
-                    send_remove_capable(
-                        state,
-                        &n.client_id,
-                        rev,
-                        ENTITY_RELAY_LISTENER,
-                        n.id as u64,
-                    )
-                    .await;
+                "exit" => {
+                    let et = node_downstream_entity_type(n);
+                    if seen_down.insert((n.client_id.clone(), n.id, et)) {
+                        send_remove_capable(state, &n.client_id, rev, et, n.id as u64).await;
+                    }
                 }
                 _ => {}
             }
@@ -1961,9 +2826,8 @@ async fn push_tunnel_rollout(
         return;
     }
 
-    // 预清理（Phase 0）：先移除被替换/摘除的旧节点实体，确保同客户端变更 hop_index/角色并复用原端口时，
-    // 客户端 FIFO worker 严格先关闭旧监听器释放端口，再绑定新监听器（彻底消除 EADDRINUSE）。
-    let new_node_ids: HashSet<i64> = nodes.iter().map(|n| n.id).collect();
+    // Phase 0（预清理）：移除被替换/摘除的旧节点实体，以及同节点发生 Forward<->Reverse 方向翻转的旧实体
+    let new_by_id: HashMap<i64, &DirectTunnelNodeRow> = nodes.iter().map(|n| (n.id, n)).collect();
     let new_entries: HashSet<&str> = nodes
         .iter()
         .filter(|n| n.role == "entry")
@@ -1991,105 +2855,185 @@ async fn push_tunnel_rollout(
             )
             .await;
         }
-        if (old.role == "middle" || old.role == "exit") && !new_node_ids.contains(&old.id) {
-            if old.role == "middle" {
-                send_remove_capable(
-                    state,
-                    &old.client_id,
-                    rev,
-                    ENTITY_TUNNEL_ROUTE,
-                    route_id_for(tunnel.id, old.hop_index),
-                )
-                .await;
+        if old.role == "middle" || old.role == "exit" {
+            match new_by_id.get(&old.id) {
+                None => {
+                    if old.role == "middle" {
+                        send_remove_capable(
+                            state,
+                            &old.client_id,
+                            rev,
+                            ENTITY_TUNNEL_ROUTE,
+                            route_id_for(tunnel.id, old.hop_index),
+                        )
+                        .await;
+                    }
+                    send_remove_capable(
+                        state,
+                        &old.client_id,
+                        rev,
+                        node_downstream_entity_type(old),
+                        old.id as u64,
+                    )
+                    .await;
+                }
+                Some(cur) if cur.resolved_connect_mode != old.resolved_connect_mode => {
+                    send_remove_capable(
+                        state,
+                        &old.client_id,
+                        rev,
+                        node_downstream_entity_type(old),
+                        old.id as u64,
+                    )
+                    .await;
+                }
+                _ => {}
             }
-            send_remove_capable(
-                state,
-                &old.client_id,
-                rev,
-                ENTITY_RELAY_LISTENER,
-                old.id as u64,
-            )
-            .await;
         }
     }
 
-    // Phase 1：下游优先推送全部 RelayListener（从最大 hop_index 往 hop 1），并有界等待确认
+    // Phase 1a：先推并有界等待全部正向 RelayListener（从最大 hop 往 hop 1）
     let mut relay_nodes: Vec<&DirectTunnelNodeRow> = nodes
         .iter()
-        .filter(|n| n.role == "middle" || n.role == "exit")
+        .filter(|n| {
+            (n.role == "middle" || n.role == "exit") && n.resolved_connect_mode == "forward"
+        })
         .collect();
     relay_nodes.sort_by_key(|a| std::cmp::Reverse(a.hop_index));
 
-    let mut phase1_waiters = Vec::new();
-    let mut registered_keys: Vec<(String, u64, String)> = Vec::new();
+    let mut phase1a_waiters = Vec::new();
+    let mut phase1a_keys: Vec<(String, u64, String)> = Vec::new();
     for n in &relay_nodes {
         let Some(specs) = compiled.get(&n.client_id) else {
             continue;
         };
         let rev = rev_for(revs, &n.client_id);
         for l in &specs.listeners {
-            if l.id == n.id as u64 && l.enabled {
-                if capable_session(state, &n.client_id).is_none() {
-                    continue;
-                }
-                let key = (ENTITY_RELAY_LISTENER.to_string(), l.id, n.client_id.clone());
-                let rx =
-                    register_rollout_waiter(state, ENTITY_RELAY_LISTENER, l.id, &n.client_id).await;
-                if send_update_capable(
-                    state,
-                    &n.client_id,
-                    rev,
-                    SyncEntity::RelayListener(Box::new(l.clone())),
-                )
-                .await
-                {
-                    registered_keys.push(key);
-                    phase1_waiters.push(rx);
-                } else {
-                    // 显式先 drop(rx) 再按 tx.is_closed() 清理，避免词法作用域末尾才析构导致清理失效
-                    drop(rx);
-                    let mut g = state.direct_tunnels.rollout_waiters.lock().await;
-                    if let Some(list) = g.get_mut(&key) {
-                        list.retain(|tx| !tx.is_closed());
-                        if list.is_empty() {
-                            g.remove(&key);
-                        }
+            if l.id != n.id as u64 {
+                continue;
+            }
+            if !l.enabled {
+                send_remove_capable(state, &n.client_id, rev, ENTITY_RELAY_LISTENER, l.id).await;
+                continue;
+            }
+            let Some(sess) = capable_session(state, &n.client_id) else {
+                continue;
+            };
+            if l.use_shared_relay && !sess.has_capability(CAPABILITY_REVERSE_SHARED_RELAY) {
+                continue;
+            }
+            let key = (ENTITY_RELAY_LISTENER.to_string(), l.id, n.client_id.clone());
+            let rx =
+                register_rollout_waiter(state, ENTITY_RELAY_LISTENER, l.id, &n.client_id).await;
+            if send_update_capable(
+                state,
+                &n.client_id,
+                rev,
+                SyncEntity::RelayListener(Box::new(l.clone())),
+            )
+            .await
+            {
+                phase1a_keys.push(key);
+                phase1a_waiters.push(rx);
+            } else {
+                drop(rx);
+                let mut g = state.direct_tunnels.rollout_waiters.lock().await;
+                if let Some(list) = g.get_mut(&key) {
+                    list.retain(|tx| !tx.is_closed());
+                    if list.is_empty() {
+                        g.remove(&key);
                     }
                 }
             }
         }
     }
-    if !phase1_waiters.is_empty() {
-        let _ = tokio::time::timeout(
-            PHASE1_WAIT_TIMEOUT,
-            futures::future::join_all(phase1_waiters),
-        )
-        .await;
-        // 无论超时与否，清扫所有 receiver 已 drop 的失效 sender，防止 rollout_waiters 增长
-        let mut g = state.direct_tunnels.rollout_waiters.lock().await;
-        for key in registered_keys {
-            if let Some(list) = g.get_mut(&key) {
-                list.retain(|tx| !tx.is_closed());
-                if list.is_empty() {
-                    g.remove(&key);
-                }
-            }
-        }
-    }
+    wait_phase_waiters(state, phase1a_waiters, phase1a_keys).await;
 
-    // Phase 2：推送出向 TunnelRoute（middle 然后 entry）与入口 TunnelForward
+    // Phase 1b：再推并有界等待所有含 reverse_listen 的上游 TunnelRoute（确保被动反向监听方先于下游 ReverseDial 就绪）
     let mut route_nodes: Vec<&DirectTunnelNodeRow> = nodes
         .iter()
         .filter(|n| n.role == "middle" || n.role == "entry")
         .collect();
     route_nodes.sort_by_key(|a| std::cmp::Reverse(a.hop_index));
+
+    let mut phase1b_waiters = Vec::new();
+    let mut phase1b_keys: Vec<(String, u64, String)> = Vec::new();
+    let mut blocked_routes_by_client: HashMap<String, HashSet<u64>> = HashMap::new();
+
     for n in &route_nodes {
         let Some(specs) = compiled.get(&n.client_id) else {
             continue;
         };
         let rev = rev_for(revs, &n.client_id);
         for r in &specs.routes {
+            if r.reverse_listen.is_none() {
+                continue;
+            }
+            if !r.enabled {
+                send_remove_capable(state, &n.client_id, rev, ENTITY_TUNNEL_ROUTE, r.id).await;
+                continue;
+            }
+            let Some(sess) = capable_session(state, &n.client_id) else {
+                continue;
+            };
+            if !sess.has_capability(CAPABILITY_REVERSE_SHARED_RELAY) {
+                blocked_routes_by_client
+                    .entry(n.client_id.clone())
+                    .or_default()
+                    .insert(r.id);
+                continue;
+            }
+            let key = (ENTITY_TUNNEL_ROUTE.to_string(), r.id, n.client_id.clone());
+            let rx = register_rollout_waiter(state, ENTITY_TUNNEL_ROUTE, r.id, &n.client_id).await;
+            if send_update_capable(
+                state,
+                &n.client_id,
+                rev,
+                SyncEntity::TunnelRoute(Box::new(r.clone())),
+            )
+            .await
+            {
+                phase1b_keys.push(key);
+                phase1b_waiters.push(rx);
+            } else {
+                drop(rx);
+                let mut g = state.direct_tunnels.rollout_waiters.lock().await;
+                if let Some(list) = g.get_mut(&key) {
+                    list.retain(|tx| !tx.is_closed());
+                    if list.is_empty() {
+                        g.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+    wait_phase_waiters(state, phase1b_waiters, phase1b_keys).await;
+
+    // Phase 2.1：推送纯正向 TunnelRoute（先于 ReverseDial，消除无入站跳板机 middle 的 next route not ready 窗口）
+    for n in &route_nodes {
+        let Some(specs) = compiled.get(&n.client_id) else {
+            continue;
+        };
+        let rev = rev_for(revs, &n.client_id);
+        for r in &specs.routes {
+            if r.reverse_listen.is_some() {
+                continue;
+            }
             if r.enabled {
+                let needs_v2 = r
+                    .peers
+                    .iter()
+                    .any(|p| p.connect_mode == PeerLinkMode::Reverse);
+                if needs_v2
+                    && capable_session(state, &n.client_id)
+                        .is_some_and(|s| !s.has_capability(CAPABILITY_REVERSE_SHARED_RELAY))
+                {
+                    blocked_routes_by_client
+                        .entry(n.client_id.clone())
+                        .or_default()
+                        .insert(r.id);
+                    continue;
+                }
                 send_update_capable(
                     state,
                     &n.client_id,
@@ -2101,20 +3045,59 @@ async fn push_tunnel_rollout(
                 send_remove_capable(state, &n.client_id, rev, ENTITY_TUNNEL_ROUTE, r.id).await;
             }
         }
-        if n.role == "entry" {
-            for f in &specs.forwards {
-                if f.enabled {
+    }
+
+    // Phase 2.2：推送反向拨号器 ReverseDial（从最大 hop 往 hop 1）
+    let mut rev_dial_nodes: Vec<&DirectTunnelNodeRow> = nodes
+        .iter()
+        .filter(|n| {
+            (n.role == "middle" || n.role == "exit") && n.resolved_connect_mode == "reverse"
+        })
+        .collect();
+    rev_dial_nodes.sort_by_key(|a| std::cmp::Reverse(a.hop_index));
+    for n in &rev_dial_nodes {
+        let Some(specs) = compiled.get(&n.client_id) else {
+            continue;
+        };
+        let rev = rev_for(revs, &n.client_id);
+        for rd in &specs.reverse_dialers {
+            if rd.id == n.id as u64 {
+                if rd.enabled {
                     send_update_capable(
                         state,
                         &n.client_id,
                         rev,
-                        SyncEntity::TunnelForward(Box::new(f.clone())),
+                        SyncEntity::ReverseDial(Box::new(rd.clone())),
                     )
                     .await;
                 } else {
-                    send_remove_capable(state, &n.client_id, rev, ENTITY_TUNNEL_FORWARD, f.id)
-                        .await;
+                    send_remove_capable(state, &n.client_id, rev, ENTITY_REVERSE_DIAL, rd.id).await;
                 }
+            }
+        }
+    }
+
+    // Phase 2.3：最后推送入口 TunnelForward
+    for n in nodes.iter().filter(|n| n.role == "entry") {
+        let Some(specs) = compiled.get(&n.client_id) else {
+            continue;
+        };
+        let rev = rev_for(revs, &n.client_id);
+        let blocked = blocked_routes_by_client.get(&n.client_id);
+        for f in &specs.forwards {
+            if blocked.is_some_and(|b| b.contains(&f.route_id)) {
+                continue;
+            }
+            if f.enabled {
+                send_update_capable(
+                    state,
+                    &n.client_id,
+                    rev,
+                    SyncEntity::TunnelForward(Box::new(f.clone())),
+                )
+                .await;
+            } else {
+                send_remove_capable(state, &n.client_id, rev, ENTITY_TUNNEL_FORWARD, f.id).await;
             }
         }
     }
@@ -2231,7 +3214,7 @@ pub async fn update_tunnel(
         let tunnel_disabled = !prep.tunnel.enabled;
         let mut st = state.direct_tunnels.node_statuses.write().await;
         st.retain(|(et, eid, cid), _| match et.as_str() {
-            ENTITY_RELAY_LISTENER => !old_node_ids.contains(eid),
+            ENTITY_RELAY_LISTENER | ENTITY_REVERSE_DIAL => !old_node_ids.contains(eid),
             ENTITY_TUNNEL_ROUTE => (*eid >> 4) != id as u64,
             ENTITY_TUNNEL_FORWARD => {
                 !(fwd_ids.contains(eid)
@@ -2327,7 +3310,7 @@ pub async fn set_tunnel_enabled(
         let fwd_ids: HashSet<u64> = forwards.iter().map(|f| f.id as u64).collect();
         let mut st = state.direct_tunnels.node_statuses.write().await;
         st.retain(|(et, eid, _), _| match et.as_str() {
-            ENTITY_RELAY_LISTENER => !node_ids.contains(eid),
+            ENTITY_RELAY_LISTENER | ENTITY_REVERSE_DIAL => !node_ids.contains(eid),
             ENTITY_TUNNEL_ROUTE => (*eid >> 4) != id as u64,
             ENTITY_TUNNEL_FORWARD => !fwd_ids.contains(eid),
             _ => true,
@@ -2417,7 +3400,7 @@ pub async fn delete_tunnel(state: &Arc<AppState>, id: i64) -> Result<(), (i32, S
         let fwd_id_set: HashSet<u64> = forwards.iter().map(|f| f.id as u64).collect();
         let mut st = state.direct_tunnels.node_statuses.write().await;
         st.retain(|(et, eid, _), _| match et.as_str() {
-            ENTITY_RELAY_LISTENER => !node_id_set.contains(eid),
+            ENTITY_RELAY_LISTENER | ENTITY_REVERSE_DIAL => !node_id_set.contains(eid),
             ENTITY_TUNNEL_FORWARD => !fwd_id_set.contains(eid),
             ENTITY_TUNNEL_ROUTE => (*eid >> 4) != id as u64,
             _ => true,
@@ -2425,7 +3408,7 @@ pub async fn delete_tunnel(state: &Arc<AppState>, id: i64) -> Result<(), (i32, S
     }
     drop(_cli_g);
 
-    // 逆序（上游 -> 下游）向在线具备 capability 的客户端发送 ServiceRemove
+    // 逆序（上游 -> 下游）向在线具备 capability 的客户端发送 ServiceRemove（精确区分 Forward/Reverse 实体类型）
     for n in nodes.iter().filter(|n| n.role == "entry") {
         let rev = rev_for(&revs, &n.client_id);
         for f in &forwards {
@@ -2450,11 +3433,25 @@ pub async fn delete_tunnel(state: &Arc<AppState>, id: i64) -> Result<(), (i32, S
             route_id_for(id, n.hop_index),
         )
         .await;
-        send_remove_capable(state, &n.client_id, rev, ENTITY_RELAY_LISTENER, n.id as u64).await;
+        send_remove_capable(
+            state,
+            &n.client_id,
+            rev,
+            node_downstream_entity_type(n),
+            n.id as u64,
+        )
+        .await;
     }
     for n in nodes.iter().filter(|n| n.role == "exit") {
         let rev = rev_for(&revs, &n.client_id);
-        send_remove_capable(state, &n.client_id, rev, ENTITY_RELAY_LISTENER, n.id as u64).await;
+        send_remove_capable(
+            state,
+            &n.client_id,
+            rev,
+            node_downstream_entity_type(n),
+            n.id as u64,
+        )
+        .await;
     }
     state
         .events
@@ -2519,65 +3516,7 @@ pub async fn rotate_tunnel_secrets(
             _ = st_bg.shutdown.cancelled() => return,
             _ = tokio::time::sleep(SECRET_ROTATE_GRACE) => {}
         }
-        let _tun_g = st_bg.direct_tunnels.lock_tunnels(&[id]).await;
-        let mut any_cleared = false;
-        for (node_id, target_ver) in &versions_bg {
-            match st_bg
-                .db
-                .clear_node_old_secret_if_version(*node_id, *target_ver)
-                .await
-            {
-                Ok(true) => any_cleared = true,
-                Ok(false) => {
-                    debug!(
-                        node_id,
-                        target_ver, "skip stale old-secret cleanup (version advanced)"
-                    );
-                }
-                Err(e) => {
-                    warn!(node_id, error = %e, "clear_node_old_secret_if_version failed");
-                }
-            }
-        }
-        if any_cleared {
-            if let (Ok(Some(t)), Ok(new_nodes), Ok(clients)) = (
-                st_bg.db.get_direct_tunnel(id).await,
-                st_bg.db.list_direct_tunnel_nodes(id).await,
-                st_bg.db.list_clients().await,
-            ) {
-                let relay_cids: Vec<String> = new_nodes
-                    .iter()
-                    .filter(|n| n.role == "middle" || n.role == "exit")
-                    .map(|n| n.client_id.clone())
-                    .collect();
-                let cmap: HashMap<String, ClientRow> =
-                    clients.into_iter().map(|c| (c.id.clone(), c)).collect();
-                let compiled = compile_tunnel_specs(&st_bg, &t, &new_nodes, &[], &cmap);
-                let mut to_push: Vec<(String, u64, RelayListenerSpec)> = Vec::new();
-                {
-                    let _cli_g = lock_clients(&st_bg, &relay_cids).await;
-                    for n in new_nodes
-                        .iter()
-                        .filter(|n| n.role == "middle" || n.role == "exit")
-                    {
-                        if let Some(specs) = compiled.get(&n.client_id) {
-                            for l in &specs.listeners {
-                                if l.id == n.id as u64 && l.enabled {
-                                    let rev =
-                                        st_bg.db.bump_revision(&n.client_id).await.unwrap_or(0);
-                                    st_bg.bump_cfg_gen(&n.client_id);
-                                    to_push.push((n.client_id.clone(), rev, l.clone()));
-                                }
-                            }
-                        }
-                    }
-                }
-                for (cid, rev, l) in to_push {
-                    send_update_capable(&st_bg, &cid, rev, SyncEntity::RelayListener(Box::new(l)))
-                        .await;
-                }
-            }
-        }
+        cleanup_rotated_tunnel_old_secrets(&st_bg, id, &versions_bg).await;
     });
 
     state
@@ -2589,6 +3528,97 @@ pub async fn rotate_tunnel_secrets(
         )
         .await;
     Ok(versions)
+}
+
+/// 60s 宽限期满后按 `target_auth_version` 条件清理 `auth_secret_old`，
+/// 并在确实发生清理时同步刷新全部正向 `RelayListener` 与反向监听方（`entry`/`middle`）`TunnelRoute`。
+async fn cleanup_rotated_tunnel_old_secrets(
+    state: &Arc<AppState>,
+    id: i64,
+    versions: &[(i64, i64)],
+) -> bool {
+    let _tun_g = state.direct_tunnels.lock_tunnels(&[id]).await;
+    let mut any_cleared = false;
+    for (node_id, target_ver) in versions {
+        match state
+            .db
+            .clear_node_old_secret_if_version(*node_id, *target_ver)
+            .await
+        {
+            Ok(true) => any_cleared = true,
+            Ok(false) => {
+                debug!(
+                    node_id,
+                    target_ver, "skip stale old-secret cleanup (version advanced)"
+                );
+            }
+            Err(e) => {
+                warn!(node_id, error = %e, "clear_node_old_secret_if_version failed");
+            }
+        }
+    }
+    if any_cleared {
+        if let (Ok(Some(t)), Ok(new_nodes), Ok(clients)) = (
+            state.db.get_direct_tunnel(id).await,
+            state.db.list_direct_tunnel_nodes(id).await,
+            state.db.list_clients().await,
+        ) {
+            let cmap: HashMap<String, ClientRow> =
+                clients.into_iter().map(|c| (c.id.clone(), c)).collect();
+            let compiled = compile_tunnel_specs(state, &t, &new_nodes, &[], &cmap);
+            // 同时刷新正向监听方 RelayListener 与反向监听方（entry/middle）TunnelRoute，彻底移除 auth_secret_old
+            let mut entities_by_cid: BTreeMap<String, Vec<SyncEntity>> = BTreeMap::new();
+            for n in &new_nodes {
+                let Some(specs) = compiled.get(&n.client_id) else {
+                    continue;
+                };
+                if (n.role == "middle" || n.role == "exit") && n.resolved_connect_mode == "forward"
+                {
+                    for l in &specs.listeners {
+                        if l.id == n.id as u64 && l.enabled {
+                            entities_by_cid
+                                .entry(n.client_id.clone())
+                                .or_default()
+                                .push(SyncEntity::RelayListener(Box::new(l.clone())));
+                        }
+                    }
+                }
+                if n.role == "entry" || n.role == "middle" {
+                    let rid = route_id_for(id, n.hop_index);
+                    for r in &specs.routes {
+                        if r.id == rid
+                            && r.enabled
+                            && (r.reverse_listen.is_some()
+                                || r.peers
+                                    .iter()
+                                    .any(|p| p.connect_mode == PeerLinkMode::Reverse))
+                        {
+                            entities_by_cid
+                                .entry(n.client_id.clone())
+                                .or_default()
+                                .push(SyncEntity::TunnelRoute(Box::new(r.clone())));
+                        }
+                    }
+                }
+            }
+            let target_cids: Vec<String> = entities_by_cid.keys().cloned().collect();
+            let mut to_push: Vec<(String, u64, SyncEntity)> = Vec::new();
+            if !target_cids.is_empty() {
+                let _cli_g = lock_clients(state, &target_cids).await;
+                for (cid, ents) in entities_by_cid {
+                    let rev = state.db.bump_revision(&cid).await.unwrap_or(0);
+                    state.bump_cfg_gen(&cid);
+                    for ent in ents {
+                        to_push.push((cid.clone(), rev, ent));
+                    }
+                }
+            }
+            for (cid, rev, ent) in to_push {
+                send_update_capable(state, &cid, rev, ent).await;
+            }
+        }
+    }
+    any_cleared
 }
 
 /// 按转发规则执行全链路分段诊断：自动带入规则绑定的全部 `remote_addrs`，无需手工填写目标地址。
@@ -2676,6 +3706,11 @@ async fn diagnose_tunnel_inner(
     let mut waiters: Vec<(DirectTunnelNodeRow, oneshot::Receiver<TunnelProbeReport>)> = Vec::new();
     let mut pre_reports: HashMap<String, DiagnoseNodeReport> = HashMap::new();
 
+    let reverse_hops: HashSet<i64> = nodes
+        .iter()
+        .filter(|n| n.resolved_connect_mode == "reverse" && n.hop_index > 0)
+        .map(|n| n.hop_index - 1)
+        .collect();
     for n in &nodes {
         let name = cname
             .get(&n.client_id)
@@ -2706,6 +3741,25 @@ async fn diagnose_tunnel_inner(
                     hop_index: n.hop_index,
                     status: "unsupported".into(),
                     message: "客户端版本不支持直连隧道能力".into(),
+                    results: Vec::new(),
+                },
+            );
+            continue;
+        }
+        let needs_v2 = n.resolved_connect_mode == "reverse"
+            || n.use_shared_relay
+            || n.reverse_use_shared_relay
+            || reverse_hops.contains(&n.hop_index);
+        if needs_v2 && !sess.has_capability(CAPABILITY_REVERSE_SHARED_RELAY) {
+            pre_reports.insert(
+                n.client_id.clone(),
+                DiagnoseNodeReport {
+                    client_id: n.client_id.clone(),
+                    client_name: name,
+                    role: n.role.clone(),
+                    hop_index: n.hop_index,
+                    status: "unsupported".into(),
+                    message: "客户端版本不支持反向建链/共享中继口能力".into(),
                     results: Vec::new(),
                 },
             );
@@ -3021,10 +4075,25 @@ async fn push_single_forward(
     entry_clients: &[ClientRow],
     revs: &[(String, i64)],
 ) {
+    let hop1_has_reverse = state
+        .db
+        .list_direct_tunnel_nodes(tunnel.id)
+        .await
+        .map(|ns| {
+            ns.iter()
+                .any(|n| n.hop_index == 1 && n.resolved_connect_mode == "reverse")
+        })
+        .unwrap_or(true);
     for cli in entry_clients {
         let rev = rev_for(revs, &cli.id);
         let enabled = tunnel.enabled && forward.enabled && cli.enabled;
         if enabled {
+            if hop1_has_reverse
+                && capable_session(state, &cli.id)
+                    .is_some_and(|s| !s.has_capability(CAPABILITY_REVERSE_SHARED_RELAY))
+            {
+                continue;
+            }
             let spec = TunnelForwardSpec {
                 id: forward.id as u64,
                 tunnel_id: tunnel.id as u64,
@@ -3516,28 +4585,137 @@ pub async fn reset_forward_traffic(state: &Arc<AppState>, id: i64) -> Result<(),
 
 // ---------------- 客户端网络/启停变更联动（R3.1，严格遵守全局锁序） ----------------
 
-/// 修改客户端 `listen_ip`、`port_range` 或公网/内网 IP 前，复核其名下既有直连中继与转发端口是否兼容、
-/// 以及作为 `middle`/`exit` 节点是否仍可解析直连拨号地址。
-/// 若涉及 `listen_ip`/`port_range` 变更，调用方须已按全局锁序持有 `port_alloc_lock -> client serial_lock`。
-pub async fn validate_client_network_compatibility(
+/// 客户端网络与共享中继口变更候选参数（供 `validate_client_network_compatibility_ex` 使用）。
+pub struct ClientNetworkCandidate<'a> {
+    pub listen_ip: &'a str,
+    pub port_range: &'a str,
+    pub public_ipv4: &'a str,
+    pub public_ipv6: &'a str,
+    pub intranet_ip: &'a str,
+    pub relay_enabled: bool,
+    pub relay_listen_ip: &'a str,
+    pub relay_port: u16,
+    pub relay_protocol: &'a str,
+    pub relay_external_addr: &'a str,
+}
+
+/// Fail-closed 保护：若客户端存在正在复用其共享中继口的隧道节点，
+/// 禁止关闭 `relay_enabled` 或修改 `relay_protocol`，并返回受影响隧道名称列表。
+pub async fn check_shared_relay_dependents_compat(
     state: &AppState,
     current_client: &ClientRow,
-    new_listen_ip: &str,
-    new_port_range: &str,
-    new_public_ipv4: &str,
-    new_public_ipv6: &str,
-    new_intranet_ip: &str,
+    next_relay_enabled: bool,
+    next_relay_protocol: &str,
+) -> Result<(), String> {
+    let relay_proto = next_relay_protocol.trim().to_ascii_lowercase();
+    if next_relay_enabled && relay_proto == current_client.relay_protocol {
+        return Ok(());
+    }
+    let my_nodes = state
+        .db
+        .list_direct_tunnel_nodes_for_client(&current_client.id)
+        .await
+        .map_err(|e| format!("{e}"))?;
+    let shared_tids: BTreeSet<i64> = my_nodes
+        .iter()
+        .filter(|n| n.use_shared_relay || n.reverse_use_shared_relay)
+        .map(|n| n.tunnel_id)
+        .collect();
+    if shared_tids.is_empty() {
+        return Ok(());
+    }
+    let mut names = Vec::with_capacity(shared_tids.len());
+    for tid in &shared_tids {
+        let label = state
+            .db
+            .get_direct_tunnel(*tid)
+            .await
+            .ok()
+            .flatten()
+            .map(|t| format!("{}(#{})", t.name, t.id))
+            .unwrap_or_else(|| format!("#{tid}"));
+        names.push(label);
+    }
+    let reason = if !next_relay_enabled {
+        "关闭共享中继口"
+    } else {
+        "修改共享中继协议"
+    };
+    Err(format!(
+        "无法{reason}：以下隧道正在复用该节点共享中继口，请先修改或停删相关隧道: {}",
+        names.join("、")
+    ))
+}
+
+/// 修改客户端网络或节点级共享中继口配置前的全量 fail-closed 兼容性校验：
+/// 1. 校验共享中继口自身参数、端口范围与跨表端口冲突；
+/// 2. 若客户端存在任何依赖其共享中继口的隧道节点（`use_shared_relay=1` 或 `reverse_use_shared_relay=1`），
+///    直接拒绝关闭 `relay_enabled` 或变更 `relay_protocol`（列出受影响隧道名）；
+/// 3. 仅对实际充当监听方的节点角色复核可达性与独享端口（跳过 NAT 反向 `middle`/`exit` 与 `use_shared_relay=1` 的 `listen_port=0` 节点；
+///    补齐作为反向监听方的 `entry`/`middle` 可达性与独享端口复核），并复核名下全部直连转发规则。
+///
+/// 调用方须已按全局锁序持有 `port_alloc_lock -> client serial_lock`。
+pub async fn validate_client_network_compatibility_ex(
+    state: &AppState,
+    current_client: &ClientRow,
+    cand: &ClientNetworkCandidate<'_>,
 ) -> Result<(), String> {
     let client_id = current_client.id.as_str();
-    let range_set = PortRangeSet::parse(new_port_range)
-        .ok_or_else(|| format!("port_range 非法: {new_port_range}"))?;
-    let eff_ip_str = if new_listen_ip.trim().is_empty() {
+    let range_set = PortRangeSet::parse(cand.port_range)
+        .ok_or_else(|| format!("port_range 非法: {}", cand.port_range))?;
+    let eff_ip_str = if cand.listen_ip.trim().is_empty() {
         "0.0.0.0"
     } else {
-        new_listen_ip.trim()
+        cand.listen_ip.trim()
     };
     let eff_ip =
         parse_bind_ip(eff_ip_str).ok_or_else(|| format!("listen_ip 非法: {eff_ip_str}"))?;
+
+    let relay_proto = cand.relay_protocol.trim().to_ascii_lowercase();
+    if parse_transport(&relay_proto).is_none() {
+        return Err(format!("不支持的共享中继协议: {}", cand.relay_protocol));
+    }
+    if !cand.relay_external_addr.trim().is_empty() {
+        parse_connect_endpoint(cand.relay_external_addr)?;
+    }
+    let eff_relay_ip_str = if !cand.relay_listen_ip.trim().is_empty() {
+        cand.relay_listen_ip.trim()
+    } else {
+        eff_ip_str
+    };
+    let eff_relay_ip = parse_bind_ip(eff_relay_ip_str)
+        .ok_or_else(|| format!("relay_listen_ip 非法: {eff_relay_ip_str}"))?;
+
+    // 1. 共享中继口自身范围与跨表冲突检查
+    let candidate_relay_occ = if cand.relay_enabled {
+        if cand.relay_port == 0 {
+            return Err("启用共享中继口时端口不能为 0".into());
+        }
+        if !range_set.allows_manual(cand.relay_port) {
+            return Err(format!(
+                "新 port_range({}) 不包含共享中继端口 {}",
+                cand.port_range, cand.relay_port
+            ));
+        }
+        let relay_l4 = transport_l4(&relay_proto);
+        let occupied = state
+            .db
+            .list_client_occupied_ports_ex(client_id, None, None, None, None, true)
+            .await
+            .map_err(|e| format!("{e}"))?;
+        if let Some(msg) = has_port_conflict(&occupied, &[relay_l4], eff_relay_ip, cand.relay_port)
+        {
+            return Err(format!("共享中继端口冲突: {msg}"));
+        }
+        Some(OccupiedPort {
+            proto: relay_l4.to_string(),
+            bind_ip: eff_relay_ip_str.to_string(),
+            port: cand.relay_port,
+            source: "client_shared_relay".to_string(),
+        })
+    } else {
+        None
+    };
 
     let my_nodes = state
         .db
@@ -3547,55 +4725,144 @@ pub async fn validate_client_network_compatibility(
     if my_nodes.is_empty() {
         return Ok(());
     }
-    let mut candidate_client = current_client.clone();
-    candidate_client.public_ipv4 = new_public_ipv4.trim().to_string();
-    candidate_client.public_ipv6 = new_public_ipv6.trim().to_string();
-    candidate_client.intranet_ip = new_intranet_ip.trim().to_string();
 
-    // 1. 复核该客户端名下 middle/exit 中继端口与拨号地址可达性
-    for n in my_nodes
-        .iter()
-        .filter(|n| n.role == "middle" || n.role == "exit")
-    {
-        if !range_set.allows_manual(n.listen_port) {
-            return Err(format!(
-                "新 port_range({new_port_range}) 不包含既有中继节点端口 {}",
-                n.listen_port
-            ));
-        }
+    // 2. Fail-closed 保护：存在共享中继依赖隧道时，禁止关闭 relay_enabled 或修改 relay_protocol
+    check_shared_relay_dependents_compat(state, current_client, cand.relay_enabled, &relay_proto)
+        .await?;
+
+    let mut candidate_client = current_client.clone();
+    candidate_client.listen_ip = cand.listen_ip.trim().to_string();
+    candidate_client.port_range = cand.port_range.trim().to_string();
+    candidate_client.public_ipv4 = cand.public_ipv4.trim().to_string();
+    candidate_client.public_ipv6 = cand.public_ipv6.trim().to_string();
+    candidate_client.intranet_ip = cand.intranet_ip.trim().to_string();
+    candidate_client.relay_enabled = cand.relay_enabled;
+    candidate_client.relay_listen_ip = cand.relay_listen_ip.trim().to_string();
+    candidate_client.relay_port = cand.relay_port;
+    candidate_client.relay_protocol = relay_proto;
+    candidate_client.relay_external_addr = cand.relay_external_addr.trim().to_string();
+
+    // 3. 按实际监听角色复核可达性与独享端口
+    for n in &my_nodes {
         let tunnel_row = state.db.get_direct_tunnel(n.tunnel_id).await.ok().flatten();
         let ip_pref = tunnel_row
             .as_ref()
             .map(|t| t.ip_preference.as_str())
             .unwrap_or("auto");
-        if resolve_dial_addr(
-            &candidate_client,
-            &n.connect_ip,
-            n.listen_port,
-            ip_pref,
-            state,
-        )
-        .is_none()
-        {
-            return Err(format!(
-                "修改 IP 后中继节点 {} 在隧道 #{} 无法解析直连地址（请保留公网/内网 IP 或为节点配置 connect_ip）",
-                current_client.name, n.tunnel_id
-            ));
-        }
         let tunnel_proto = tunnel_row
-            .map(|t| t.protocol)
-            .unwrap_or_else(|| "tls".into());
-        let l4 = transport_l4(effective_node_proto(&tunnel_proto, &n.protocol));
-        let occupied = state
+            .as_ref()
+            .map(|t| t.protocol.as_str())
+            .unwrap_or("tls");
+        let tnodes = state
             .db
-            .list_client_occupied_ports(client_id, Some(n.tunnel_id), None, None)
+            .list_direct_tunnel_nodes(n.tunnel_id)
             .await
             .map_err(|e| format!("{e}"))?;
-        if let Some(msg) = has_port_conflict(&occupied, &[l4], eff_ip, n.listen_port) {
-            return Err(format!("新监听地址导致中继端口冲突: {msg}"));
+
+        let is_fwd_listener =
+            (n.role == "middle" || n.role == "exit") && n.resolved_connect_mode == "forward";
+        let rev_down_proto = if n.role == "entry" || n.role == "middle" {
+            tnodes
+                .iter()
+                .find(|d| d.hop_index == n.hop_index + 1 && d.resolved_connect_mode == "reverse")
+                .map(|d| effective_node_proto(tunnel_proto, &d.protocol).to_string())
+        } else {
+            None
+        };
+        let is_rev_listener = rev_down_proto.is_some();
+
+        if is_fwd_listener {
+            if resolve_dial_addr_ex(
+                &candidate_client,
+                &n.connect_ip,
+                n.listen_port,
+                n.use_shared_relay,
+                ip_pref,
+                state,
+            )
+            .is_none()
+            {
+                return Err(format!(
+                    "修改网络配置后中继节点 {} 在隧道 #{} 无法解析直连地址（请保留公网/内网 IP 或配置 connect_ip / 共享中继外部地址）",
+                    current_client.name, n.tunnel_id
+                ));
+            }
+            if !n.use_shared_relay && n.listen_port > 0 {
+                if !range_set.allows_manual(n.listen_port) {
+                    return Err(format!(
+                        "新 port_range({}) 不包含既有中继节点端口 {}",
+                        cand.port_range, n.listen_port
+                    ));
+                }
+                let l4 = transport_l4(effective_node_proto(tunnel_proto, &n.protocol));
+                let mut occupied = state
+                    .db
+                    .list_client_occupied_ports_ex(
+                        client_id,
+                        Some(n.tunnel_id),
+                        None,
+                        None,
+                        None,
+                        true,
+                    )
+                    .await
+                    .map_err(|e| format!("{e}"))?;
+                if let Some(ref ro) = candidate_relay_occ {
+                    occupied.push(ro.clone());
+                }
+                if let Some(msg) = has_port_conflict(&occupied, &[l4], eff_ip, n.listen_port) {
+                    return Err(format!("新监听地址导致中继端口冲突: {msg}"));
+                }
+            }
+        }
+
+        if is_rev_listener {
+            if resolve_dial_addr_ex(
+                &candidate_client,
+                &n.connect_ip,
+                n.listen_port,
+                n.reverse_use_shared_relay,
+                ip_pref,
+                state,
+            )
+            .is_none()
+            {
+                return Err(format!(
+                    "修改网络配置后反向监听节点 {} 在隧道 #{} 无法解析下游回连地址（请保留公网/内网 IP 或配置 connect_ip / 共享中继外部地址）",
+                    current_client.name, n.tunnel_id
+                ));
+            }
+            if !n.reverse_use_shared_relay && n.listen_port > 0 {
+                if !range_set.allows_manual(n.listen_port) {
+                    return Err(format!(
+                        "新 port_range({}) 不包含既有反向监听端口 {}",
+                        cand.port_range, n.listen_port
+                    ));
+                }
+                let rev_l4 = transport_l4(rev_down_proto.as_deref().unwrap_or(tunnel_proto));
+                let mut occupied = state
+                    .db
+                    .list_client_occupied_ports_ex(
+                        client_id,
+                        Some(n.tunnel_id),
+                        None,
+                        None,
+                        None,
+                        true,
+                    )
+                    .await
+                    .map_err(|e| format!("{e}"))?;
+                if let Some(ref ro) = candidate_relay_occ {
+                    occupied.push(ro.clone());
+                }
+                if let Some(msg) = has_port_conflict(&occupied, &[rev_l4], eff_ip, n.listen_port) {
+                    return Err(format!("新监听地址导致反向监听端口冲突: {msg}"));
+                }
+            }
         }
     }
-    // 2. 复核该客户端作为 entry 承载的全部直连转发规则
+
+    // 4. 复核该客户端作为 entry 承载的全部直连转发规则
     let entry_tids: BTreeSet<i64> = my_nodes
         .iter()
         .filter(|n| n.role == "entry")
@@ -3610,36 +4877,117 @@ pub async fn validate_client_network_compatibility(
         for f in forwards {
             if !range_set.allows_manual(f.listen_port) {
                 return Err(format!(
-                    "新 port_range({new_port_range}) 不包含既有转发规则 {} 的端口 {}",
-                    f.name, f.listen_port
+                    "新 port_range({}) 不包含既有转发规则 {} 的端口 {}",
+                    cand.port_range, f.name, f.listen_port
                 ));
             }
-            if f.listen_ip.trim().is_empty() {
-                let l4s: &[&str] = match f.protocol.as_str() {
-                    "tcp" => &["tcp"],
-                    "udp" => &["udp"],
-                    _ => &["tcp", "udp"],
-                };
-                let occupied = state
-                    .db
-                    .list_client_occupied_ports(client_id, None, Some(f.id), None)
-                    .await
-                    .map_err(|e| format!("{e}"))?;
-                if let Some(msg) = has_port_conflict(&occupied, l4s, eff_ip, f.listen_port) {
-                    return Err(format!("新监听地址导致转发规则 {} 端口冲突: {msg}", f.name));
-                }
+            let fwd_ip = if f.listen_ip.trim().is_empty() {
+                eff_ip
+            } else {
+                parse_bind_ip(f.listen_ip.trim()).unwrap_or(eff_ip)
+            };
+            let l4s: &[&str] = match f.protocol.as_str() {
+                "tcp" => &["tcp"],
+                "udp" => &["udp"],
+                _ => &["tcp", "udp"],
+            };
+            let mut occupied = state
+                .db
+                .list_client_occupied_ports_ex(client_id, None, None, Some(f.id), None, true)
+                .await
+                .map_err(|e| format!("{e}"))?;
+            if let Some(ref ro) = candidate_relay_occ {
+                occupied.push(ro.clone());
+            }
+            if let Some(msg) = has_port_conflict(&occupied, l4s, fwd_ip, f.listen_port) {
+                return Err(format!(
+                    "新网络/共享口配置导致转发规则 {} 端口冲突: {msg}",
+                    f.name
+                ));
             }
         }
     }
     Ok(())
 }
 
-/// 客户端启用/禁用或网络/私网出站参数变更后的统一热联动入口（须在释放客户端 `serial_lock` 后调用）。
-/// 严格按 `tunnel_locks(升序) -> client serial_locks(字典升序)` 加锁，跳过已停用隧道：
-/// - `allow_private_egress` 撤权/放行或 IP/`listen_ip` 变更立即推送更新至受影响上下游节点；
-/// - 客户端禁用时移除其在各隧道的实体并摘除上游 peer，且状态聚合感知禁用节点；
-/// - 客户端重新启用时自动恢复其监听/路由并重新加入上游 peer 列表。
-pub async fn on_client_changed(state: &Arc<AppState>, client_id: &str, disabled_now: bool) {
+/// 兼容旧调用签名的网络兼容性校验入口（保留客户端当前共享中继口配置不变）。
+#[cfg(test)]
+pub async fn validate_client_network_compatibility(
+    state: &AppState,
+    current_client: &ClientRow,
+    new_listen_ip: &str,
+    new_port_range: &str,
+    new_public_ipv4: &str,
+    new_public_ipv6: &str,
+    new_intranet_ip: &str,
+) -> Result<(), String> {
+    validate_client_network_compatibility_ex(
+        state,
+        current_client,
+        &ClientNetworkCandidate {
+            listen_ip: new_listen_ip,
+            port_range: new_port_range,
+            public_ipv4: new_public_ipv4,
+            public_ipv6: new_public_ipv6,
+            intranet_ip: new_intranet_ip,
+            relay_enabled: current_client.relay_enabled,
+            relay_listen_ip: &current_client.relay_listen_ip,
+            relay_port: current_client.relay_port,
+            relay_protocol: &current_client.relay_protocol,
+            relay_external_addr: &current_client.relay_external_addr,
+        },
+    )
+    .await
+}
+
+/// 客户端启用/禁用或网络/共享中继口/私网出站参数变更后的统一热联动入口（须在释放客户端 `serial_lock` 后调用）。
+/// - 先于 `if nodes.is_empty()` 在同一把 `serial_lock(client_id)` 临界区内重读 DB 最新快照、清旧共享口状态缓存、
+///   推进 revision 并完成 `NodeRelay` 入队，随后立即释放 `serial_lock` 再进入 `lock_tunnels`（既消除并发版本倒挂与共享口复活竞态，又严守全局锁序）；
+/// - 再按 `tunnel_locks(升序) -> client serial_locks(字典升序)` 加锁联动全部受影响隧道。
+pub async fn on_client_changed(state: &Arc<AppState>, client_id: &str, _disabled_now: bool) {
+    // 1. 节点级共享中继口独立热同步（覆盖 0 隧道客户端；全部在 serial_lock 内串行化，
+    //    严格以锁内最新 DB 快照为准判定停用态，杜绝陈旧 disabled_now=true 误拆已重新启用的共享口）
+    let effective_disabled = {
+        let lock = state.serial_lock(client_id);
+        let _g = lock.lock().await;
+        let current_client = state.db.get_client(client_id).await.ok().flatten();
+        let is_disabled = current_client.as_ref().is_none_or(|c| !c.enabled);
+        let nr_spec = if is_disabled {
+            None
+        } else {
+            current_client.as_ref().and_then(build_node_relay_spec)
+        };
+        let node_relay_rev = state.db.bump_revision(client_id).await.unwrap_or(0);
+        state.bump_cfg_gen(client_id);
+        {
+            let mut st = state.direct_tunnels.node_statuses.write().await;
+            st.remove(&(
+                ENTITY_NODE_RELAY.to_string(),
+                NODE_RELAY_ENTITY_ID,
+                client_id.to_string(),
+            ));
+        }
+        if let Some(nr) = nr_spec {
+            send_update_capable(
+                state,
+                client_id,
+                node_relay_rev,
+                SyncEntity::NodeRelay(Box::new(nr)),
+            )
+            .await;
+        } else {
+            send_remove_capable(
+                state,
+                client_id,
+                node_relay_rev,
+                ENTITY_NODE_RELAY,
+                NODE_RELAY_ENTITY_ID,
+            )
+            .await;
+        }
+        is_disabled
+    };
+
     let Ok(nodes) = state
         .db
         .list_direct_tunnel_nodes_for_client(client_id)
@@ -3657,7 +5005,7 @@ pub async fn on_client_changed(state: &Arc<AppState>, client_id: &str, disabled_
         .into_iter()
         .collect();
     let _tun_g = state.direct_tunnels.lock_tunnels(&tids).await;
-    if disabled_now {
+    if effective_disabled {
         state
             .direct_tunnels
             .clear_active_conns_for_client(&state.metrics, client_id);
@@ -3686,13 +5034,13 @@ pub async fn on_client_changed(state: &Arc<AppState>, client_id: &str, disabled_
                 }
             }
         }
-        // 清理本隧道旧节点状态缓存（含该客户端名下 ENTITY_TUNNEL_FORWARD，确保禁用/启用/网络变更后与 entry_statuses 严格一致）
+        // 清理本隧道旧节点状态缓存（补齐 ENTITY_REVERSE_DIAL，绝不误删节点级 ENTITY_NODE_RELAY）
         {
             let node_ids: HashSet<u64> = tnodes.iter().map(|n| n.id as u64).collect();
             let fwd_ids: HashSet<u64> = forwards.iter().map(|f| f.id as u64).collect();
             let mut st = state.direct_tunnels.node_statuses.write().await;
             st.retain(|(et, eid, cid), _| match et.as_str() {
-                ENTITY_RELAY_LISTENER => !node_ids.contains(eid),
+                ENTITY_RELAY_LISTENER | ENTITY_REVERSE_DIAL => !node_ids.contains(eid),
                 ENTITY_TUNNEL_ROUTE => (*eid >> 4) != tid as u64,
                 ENTITY_TUNNEL_FORWARD => !(fwd_ids.contains(eid) && cid == client_id),
                 _ => true,
@@ -3703,7 +5051,7 @@ pub async fn on_client_changed(state: &Arc<AppState>, client_id: &str, disabled_
         for f in &forwards {
             aggregate_forward_status(state, f.id, &tnodes).await;
         }
-        if disabled_now {
+        if effective_disabled {
             let my_rev = rev_for(&revs, client_id);
             for n in tnodes.iter().filter(|n| n.client_id == client_id) {
                 if n.role == "entry" {
@@ -3740,14 +5088,14 @@ pub async fn on_client_changed(state: &Arc<AppState>, client_id: &str, disabled_
                         state,
                         client_id,
                         my_rev,
-                        ENTITY_RELAY_LISTENER,
+                        node_downstream_entity_type(n),
                         n.id as u64,
                     )
                     .await;
                 }
             }
         }
-        // 推送最新收敛配置（含 allow_private_egress 撤权、IP/listen_ip 变更、禁用摘除或启用恢复）
+        // 推送最新收敛配置（含 allow_private_egress 撤权、IP/listen_ip/共享中继口变更、禁用摘除或启用恢复）
         push_tunnel_rollout(state, &t, &tnodes, &forwards, &[], &revs).await;
     }
 }
@@ -3818,7 +5166,53 @@ pub async fn on_apply_result(state: &Arc<AppState>, sess: &Arc<Session>, r: &App
     }
 
     match entity {
-        ENTITY_RELAY_LISTENER => {
+        ENTITY_NODE_RELAY => {
+            if entity_id != NODE_RELAY_ENTITY_ID {
+                warn!(
+                    client = %sess.client_id,
+                    entity_id,
+                    "apply result for invalid node_relay entity_id; ignored"
+                );
+                return;
+            }
+            // 无论 r.ok 或 !r.ok 均复核共享中继口当前是否处于活跃启用态，防止停用前的迟到回执回写脏状态
+            let active = state
+                .db
+                .get_client(&sess.client_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.enabled && c.relay_enabled);
+            if !active {
+                sess.confirm_applied(r.revision, r.ok).await;
+                return;
+            }
+            record_node_status(
+                state,
+                entity,
+                NODE_RELAY_ENTITY_ID,
+                &sess.client_id,
+                r.revision,
+                &status,
+                &message,
+            )
+            .await;
+            if let Ok(nodes) = state
+                .db
+                .list_direct_tunnel_nodes_for_client(&sess.client_id)
+                .await
+            {
+                let shared_tids: BTreeSet<i64> = nodes
+                    .iter()
+                    .filter(|n| n.use_shared_relay || n.reverse_use_shared_relay)
+                    .map(|n| n.tunnel_id)
+                    .collect();
+                for tid in shared_tids {
+                    aggregate_tunnel_status(state, tid).await;
+                }
+            }
+        }
+        ENTITY_RELAY_LISTENER | ENTITY_REVERSE_DIAL => {
             let Ok(all_nodes) = state.db.list_all_direct_tunnel_nodes().await else {
                 sess.confirm_applied(r.revision, r.ok).await;
                 return;
@@ -3831,8 +5225,19 @@ pub async fn on_apply_result(state: &Arc<AppState>, sess: &Arc<Session>, r: &App
                 warn!(
                     client = %sess.client_id,
                     owner = %node.client_id,
-                    listener_id = entity_id,
-                    "apply result for foreign relay_listener; ignored"
+                    entity,
+                    node_id = entity_id,
+                    "apply result for foreign direct tunnel node; ignored"
+                );
+                return;
+            }
+            if node_downstream_entity_type(node) != entity {
+                warn!(
+                    client = %sess.client_id,
+                    entity,
+                    expected = node_downstream_entity_type(node),
+                    node_id = entity_id,
+                    "apply result entity type mismatches node resolved_connect_mode; ignored"
                 );
                 return;
             }
@@ -4004,16 +5409,28 @@ async fn aggregate_tunnel_status(state: &AppState, tunnel_id: i64) {
     let clients = state.db.list_clients().await.unwrap_or_default();
     let client_map: HashMap<&str, &ClientRow> =
         clients.iter().map(|c| (c.id.as_str(), c)).collect();
+    let reverse_hops: HashSet<i64> = nodes
+        .iter()
+        .filter(|n| n.resolved_connect_mode == "reverse" && n.hop_index > 0)
+        .map(|n| n.hop_index - 1)
+        .collect();
     let (worst_status, worst_msg) = {
         let g = state.direct_tunnels.node_statuses.read().await;
         let mut worst_status = "running".to_string();
         let mut worst_msg = String::new();
-        // 按节点（client_id）粒度合并（middle 同时有 listener + route 时只计 1 个节点），并统计处于最高异常严重级的去重节点数
+        // 按节点（client_id）粒度合并（middle 同时有 listener/reverse_dial + route 时只计 1 个节点），并统计处于最高异常严重级的去重节点数
         let mut worst_bad_clients: HashSet<&str> = HashSet::new();
         for n in &nodes {
             let cli = client_map.get(n.client_id.as_str()).copied();
             let cname = cli.map(|c| c.name.as_str()).unwrap_or(n.client_id.as_str());
-            let (node_st, node_raw_msg) = compute_node_runtime_status(true, n, cli, &g);
+            let (node_st, node_raw_msg) = compute_node_runtime_status(
+                state,
+                true,
+                reverse_hops.contains(&n.hop_index),
+                n,
+                cli,
+                &g,
+            );
             let node_sev = status_severity(&node_st);
             let cur_sev = status_severity(&worst_status);
             if node_sev > cur_sev {
@@ -4374,6 +5791,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "c-exit".into(),
@@ -4384,6 +5802,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                 ],
             },
@@ -4522,6 +5941,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "c-exit".into(),
@@ -4532,6 +5952,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                 ],
             },
@@ -4735,6 +6156,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "c-ex".into(),
@@ -4745,6 +6167,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                 ],
             },
@@ -4929,6 +6352,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "c-ex".into(),
@@ -4939,6 +6363,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                 ],
             },
@@ -5021,6 +6446,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "c-ex".into(),
@@ -5031,6 +6457,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                 ],
             },
@@ -5189,6 +6616,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "c-ex".into(),
@@ -5199,6 +6627,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                 ],
             },
@@ -5291,6 +6720,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "c-ex".into(),
@@ -5301,6 +6731,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                 ],
             },
@@ -5472,6 +6903,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "en-b".into(),
@@ -5482,6 +6914,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "round".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "ex-1".into(),
@@ -5492,6 +6925,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                 ],
             },
@@ -5699,6 +7133,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "ex-1".into(),
@@ -5709,6 +7144,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                 ],
             },
@@ -5867,6 +7303,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "ex-1".into(),
@@ -5877,6 +7314,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                 ],
             },
@@ -5949,6 +7387,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "en-wild".into(),
@@ -5959,6 +7398,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "ex-1".into(),
@@ -5969,6 +7409,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                 ],
             },
@@ -5999,6 +7440,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "en-disjoint".into(),
@@ -6009,6 +7451,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                     TunnelNodeInput {
                         client_id: "ex-1".into(),
@@ -6019,6 +7462,7 @@ mod tests {
                         protocol: String::new(),
                         strategy: "fifo".into(),
                         priority: 100,
+                        connect_mode: String::new(),
                     },
                 ],
             },
@@ -6075,5 +7519,1249 @@ mod tests {
         .unwrap();
         assert_eq!(f_stopped.runtime_status, "stopped");
         assert_eq!(f_stopped.entry_statuses[0].status, "stopped");
+    }
+
+    #[tokio::test]
+    async fn auto_direction_ignores_private_and_ipv4_mapped_reported_ips() {
+        assert!(is_public_unicast_ip("203.0.113.10".parse().unwrap()));
+        assert!(is_public_unicast_ip(
+            "2606:4700:4700::1111".parse().unwrap()
+        ));
+        assert!(!is_public_unicast_ip("192.168.1.10".parse().unwrap()));
+        assert!(!is_public_unicast_ip("10.0.0.1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("172.16.0.1".parse().unwrap()));
+        assert!(!is_public_unicast_ip(
+            "::ffff:192.168.1.10".parse().unwrap()
+        ));
+        assert!(!is_public_unicast_ip("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("fe80::1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("fc00::1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("2001:db8::1".parse().unwrap()));
+
+        let state = test_state().await;
+        // 入口：公网 IP + 开启节点共享中继口 (:17200/tls)
+        state
+            .db
+            .create_client("en-pub", "entry-pub", "s1", "")
+            .await
+            .unwrap();
+        state
+            .db
+            .update_client_network(
+                "en-pub",
+                &ClientNetworkUpdate {
+                    public_ipv4: Some("203.0.113.1".into()),
+                    relay_enabled: Some(true),
+                    relay_port: Some(17200),
+                    relay_protocol: Some("tls".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        // 出口：无任何显式 IP，仅在线上报私网 IPv4 与 IPv4-mapped IPv6
+        state
+            .db
+            .create_client("ex-nat", "exit-nat", "s2", "")
+            .await
+            .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        state.sessions.register(Session::new_with_meta(
+            "ex-nat".into(),
+            "sess-nat".into(),
+            1,
+            tokio_util::sync::CancellationToken::new(),
+            tx,
+            vec![
+                "direct_tunnel".into(),
+                CAPABILITY_REVERSE_SHARED_RELAY.into(),
+            ],
+            vec!["192.168.1.10".into(), "::ffff:10.0.0.5".into()],
+        ));
+
+        let t = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-auto-rev".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: true,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "en-pub".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: String::new(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "ex-nat".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: "auto".into(),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+        let en = t.nodes.iter().find(|n| n.role == "entry").unwrap();
+        let ex = t.nodes.iter().find(|n| n.role == "exit").unwrap();
+        assert_eq!(ex.connect_mode, "auto");
+        assert_eq!(ex.resolved_connect_mode, "reverse");
+        assert_eq!(ex.listen_port, 0);
+        assert!(en.reverse_use_shared_relay);
+        assert_eq!(en.listen_port, 0);
+        assert_eq!(en.effective_relay_port, 17200);
+        assert_eq!(en.effective_dial_addr, "203.0.113.1:17200");
+    }
+
+    #[tokio::test]
+    async fn dual_nat_shared_relay_multi_entry_jump_host_and_protocol_constraints() {
+        let state = test_state().await;
+        // 双 NAT (entry-nat, exit-nat) + 单共享口公网中转 (mid-pub) + 另一公网入口/出口
+        state
+            .db
+            .create_client("entry-nat", "entry-nat", "s1", "")
+            .await
+            .unwrap();
+        state
+            .db
+            .create_client("exit-nat", "exit-nat", "s2", "")
+            .await
+            .unwrap();
+        state
+            .db
+            .create_client("mid-pub", "mid-pub", "s3", "")
+            .await
+            .unwrap();
+        state
+            .db
+            .update_client_network(
+                "mid-pub",
+                &ClientNetworkUpdate {
+                    public_ipv4: Some("198.51.100.10".into()),
+                    relay_enabled: Some(true),
+                    relay_port: Some(17200),
+                    relay_protocol: Some("tls".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        seed_client(
+            &state,
+            "entry-pub1",
+            "entry-pub1",
+            "198.51.100.11",
+            "20000-20020",
+            "sequential",
+            false,
+        )
+        .await;
+        seed_client(
+            &state,
+            "entry-pub2",
+            "entry-pub2",
+            "198.51.100.12",
+            "20000-20020",
+            "sequential",
+            false,
+        )
+        .await;
+        seed_client(
+            &state,
+            "exit-pub",
+            "exit-pub",
+            "198.51.100.13",
+            "30000-30020",
+            "sequential",
+            true,
+        )
+        .await;
+        state
+            .db
+            .create_client("mid-jump", "mid-jump", "s4", "")
+            .await
+            .unwrap();
+
+        // 1. 双 NAT 借单共享口公网中转：NAT Entry -> mid-pub(shared :17200) <- NAT Exit
+        let t_dual = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-dual-nat".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: true,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "entry-nat".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: String::new(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "mid-pub".into(),
+                        role: "middle".into(),
+                        hop_index: 1,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: "auto".into(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "exit-nat".into(),
+                        role: "exit".into(),
+                        hop_index: 2,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: "auto".into(),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        let mid = t_dual.nodes.iter().find(|n| n.role == "middle").unwrap();
+        let ex = t_dual.nodes.iter().find(|n| n.role == "exit").unwrap();
+        assert_eq!(mid.resolved_connect_mode, "forward");
+        assert!(mid.use_shared_relay);
+        assert!(mid.reverse_use_shared_relay);
+        assert_eq!(mid.listen_port, 0);
+        assert_eq!(ex.resolved_connect_mode, "reverse");
+        assert_eq!(ex.listen_port, 0);
+
+        let clients = state.db.list_clients().await.unwrap();
+        let cmap: HashMap<String, ClientRow> =
+            clients.into_iter().map(|c| (c.id.clone(), c)).collect();
+        let t_row = state
+            .db
+            .get_direct_tunnel(t_dual.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let t_nodes = state.db.list_direct_tunnel_nodes(t_dual.id).await.unwrap();
+        let compiled = compile_tunnel_specs(&state, &t_row, &t_nodes, &[], &cmap);
+        let mid_specs = &compiled["mid-pub"];
+        assert_eq!(mid_specs.listeners.len(), 1);
+        assert!(mid_specs.listeners[0].use_shared_relay);
+        assert_eq!(mid_specs.listeners[0].listen_port, 17200);
+        assert_eq!(mid_specs.routes.len(), 1);
+        let rl = mid_specs.routes[0].reverse_listen.as_ref().unwrap();
+        assert!(rl.use_shared_relay);
+        assert_eq!(rl.listen_port, 17200);
+        assert_eq!(mid_specs.routes[0].peers[0].addr, "");
+        assert_eq!(
+            mid_specs.routes[0].peers[0].connect_mode,
+            PeerLinkMode::Reverse
+        );
+        assert_eq!(mid_specs.routes[0].peers[0].peer_client_id, "exit-nat");
+        let ex_specs = &compiled["exit-nat"];
+        assert_eq!(ex_specs.reverse_dialers.len(), 1);
+        assert_eq!(ex_specs.reverse_dialers[0].upstreams.len(), 1);
+        assert_eq!(
+            ex_specs.reverse_dialers[0].upstreams[0].addr,
+            "198.51.100.10:17200"
+        );
+
+        // 2. 多入口 + NAT 出口（ReverseDialSpec.upstreams 含两个入口）
+        let t_multi = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-multi-entry-rev".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: true,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "entry-pub1".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 10,
+                        connect_mode: String::new(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "entry-pub2".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 20,
+                        connect_mode: String::new(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "exit-nat".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: "reverse".into(),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        let tm_row = state
+            .db
+            .get_direct_tunnel(t_multi.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let tm_nodes = state.db.list_direct_tunnel_nodes(t_multi.id).await.unwrap();
+        let cm = compile_tunnel_specs(&state, &tm_row, &tm_nodes, &[], &cmap);
+        assert_eq!(cm["exit-nat"].reverse_dialers[0].upstreams.len(), 2);
+
+        // 3. 无入站跳板机：entry-pub1 <- mid-jump(无IP) -> exit-pub
+        let t_jump = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-jump".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "entry-pub1".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: String::new(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "mid-jump".into(),
+                        role: "middle".into(),
+                        hop_index: 1,
+                        listen_port: 0,
+                        // B-1 回归：非监听的纯反向跳板机即使携带残留 connect_ip 也必须被归一化清空
+                        connect_ip: "203.0.113.77:18888".into(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: "reverse".into(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "exit-pub".into(),
+                        role: "exit".into(),
+                        hop_index: 2,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: "forward".into(),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        let jm = t_jump.nodes.iter().find(|n| n.role == "middle").unwrap();
+        assert_eq!(jm.resolved_connect_mode, "reverse");
+        assert_eq!(jm.listen_port, 0);
+        assert!(
+            jm.connect_ip.is_empty(),
+            "非监听纯反向 middle 的残留 connect_ip 必须归一化清空"
+        );
+        // A-1 回归：依赖共享中继口的节点，直接前置校验修改协议/关闭共享口必报错并列出受影响隧道
+        let mid_shared_row = state.db.get_client("mid-pub").await.unwrap().unwrap();
+        let proto_err = check_shared_relay_dependents_compat(&state, &mid_shared_row, true, "quic")
+            .await
+            .unwrap_err();
+        assert!(
+            proto_err.contains("dt-dual-nat"),
+            "修改共享中继协议的前置校验应列出受影响隧道名: {proto_err}"
+        );
+
+        // 4. 同跳层多反向节点协议不一致必须 4102 拒绝
+        let mismatch = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-bad-proto".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "entry-pub1".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: String::new(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "exit-nat".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: "tls".into(),
+                        strategy: "fifo".into(),
+                        priority: 10,
+                        connect_mode: "reverse".into(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "mid-jump".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: "quic".into(),
+                        strategy: "fifo".into(),
+                        priority: 20,
+                        connect_mode: "reverse".into(),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(mismatch.0, 4102);
+    }
+
+    #[tokio::test]
+    async fn dedicated_dial_addr_isolated_from_relay_external_addr_and_entry_reverse_no_self_conflict(
+    ) {
+        let state = test_state().await;
+        state
+            .db
+            .create_client("c-en", "entry", "s1", "")
+            .await
+            .unwrap();
+        state
+            .db
+            .update_client_network(
+                "c-en",
+                &ClientNetworkUpdate {
+                    public_ipv4: Some("198.51.100.21".into()),
+                    port_range: Some("20000-20005".into()),
+                    port_alloc_mode: Some("sequential".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .create_client("c-ex", "exit", "s2", "")
+            .await
+            .unwrap();
+        state
+            .db
+            .update_client_network(
+                "c-ex",
+                &ClientNetworkUpdate {
+                    public_ipv4: Some("198.51.100.22".into()),
+                    port_range: Some("30000-30005".into()),
+                    port_alloc_mode: Some("sequential".into()),
+                    relay_enabled: Some(true),
+                    relay_port: Some(17200),
+                    relay_protocol: Some("tls".into()),
+                    relay_external_addr: Some("203.0.113.99:29999".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // 独享口 (quic != tls 共享口) 绝不可被 relay_external_addr 污染
+        let ex_row = state.db.get_client("c-ex").await.unwrap().unwrap();
+        assert_eq!(
+            resolve_dial_addr_ex(&ex_row, "", 30000, false, "auto", &state).as_deref(),
+            Some("198.51.100.22:30000")
+        );
+        assert_eq!(
+            resolve_dial_addr_ex(&ex_row, "", 0, true, "auto", &state).as_deref(),
+            Some("203.0.113.99:29999")
+        );
+
+        // 先建正向隧道并建转发规则占 20000/tcp，再编辑隧道切换为 reverse，entry 独享反向口不得自冲突 20000
+        let t = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-self-conflict".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "c-en".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: String::new(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "c-ex".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: "forward".into(),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        let fwd = create_forward(
+            &state,
+            UpsertForwardReq {
+                tunnel_id: t.id,
+                name: "fwd-20000".into(),
+                enabled: true,
+                protocol: "tcp".into(),
+                listen_ip: String::new(),
+                listen_port: 20000,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fwd.listen_port, 20000);
+
+        // 手工把 entry 反向口设为 20000 必须报 4108 冲突
+        let conflict = update_tunnel(
+            &state,
+            t.id,
+            UpsertTunnelReq {
+                name: "dt-self-conflict".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "c-en".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 20000,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: String::new(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "c-ex".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: "reverse".into(),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(conflict.0, 4108);
+
+        // 自动分配 entry 反向口应跳过 20000，落到 20001
+        let updated = update_tunnel(
+            &state,
+            t.id,
+            UpsertTunnelReq {
+                name: "dt-self-conflict".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "c-en".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: String::new(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "c-ex".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: "reverse".into(),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        let en = updated.nodes.iter().find(|n| n.role == "entry").unwrap();
+        assert_eq!(en.listen_port, 20001);
+    }
+
+    #[tokio::test]
+    async fn zero_tunnel_node_relay_fail_closed_legacy_isolation_and_apply_cascade() {
+        let state = test_state().await;
+        // 0 隧道客户端开启共享中继口
+        state
+            .db
+            .create_client("c-solo", "solo-relay", "s1", "")
+            .await
+            .unwrap();
+        state
+            .db
+            .update_client_network(
+                "c-solo",
+                &ClientNetworkUpdate {
+                    public_ipv4: Some("203.0.113.5".into()),
+                    relay_enabled: Some(true),
+                    relay_port: Some(17200),
+                    relay_protocol: Some("tls".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (tx_solo, mut rx_solo) = tokio::sync::mpsc::channel(16);
+        let sess_solo = Session::new_with_meta(
+            "c-solo".into(),
+            "s-solo".into(),
+            1,
+            tokio_util::sync::CancellationToken::new(),
+            tx_solo,
+            vec![
+                "direct_tunnel".into(),
+                CAPABILITY_REVERSE_SHARED_RELAY.into(),
+            ],
+            vec![],
+        );
+        state.sessions.register(sess_solo.clone());
+
+        // 0 隧道客户端 build_sync_entities 必含 NodeRelay
+        let ents = state.build_sync_entities("c-solo").await;
+        assert!(matches!(ents.as_slice(), [SyncEntity::NodeRelay(nr)] if nr.listen_port == 17200));
+
+        // 0 隧道客户端 on_client_changed 必推 revision > 0 的 NodeRelay；
+        // 且即使传入陈旧 disabled_now=true，锁内以最新 DB enabled=true 为准，绝不误拆共享口（A-2/B-1 回归）
+        on_client_changed(&state, "c-solo", true).await;
+        let msg = rx_solo
+            .try_recv()
+            .expect("expected ServiceUpdate(NodeRelay)");
+        match msg {
+            ServerMessage::ServiceUpdate(su) => {
+                assert!(su.revision > 0, "0 隧道客户端绝不可下发 revision=0");
+                assert!(matches!(su.entity, SyncEntity::NodeRelay(_)));
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+
+        // 建立依赖 c-solo 共享中继口的反向隧道
+        state
+            .db
+            .create_client("c-nat", "nat-exit", "s2", "")
+            .await
+            .unwrap();
+        let t = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-shared-dep".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "c-solo".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: String::new(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "c-nat".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: "reverse".into(),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+        // Fail-closed：禁止关闭 c-solo 的 relay_enabled 或修改 relay_protocol
+        let solo_row = state.db.get_client("c-solo").await.unwrap().unwrap();
+        let err_off = validate_client_network_compatibility_ex(
+            &state,
+            &solo_row,
+            &ClientNetworkCandidate {
+                listen_ip: &solo_row.listen_ip,
+                port_range: &solo_row.port_range,
+                public_ipv4: &solo_row.public_ipv4,
+                public_ipv6: &solo_row.public_ipv6,
+                intranet_ip: &solo_row.intranet_ip,
+                relay_enabled: false,
+                relay_listen_ip: &solo_row.relay_listen_ip,
+                relay_port: 0,
+                relay_protocol: &solo_row.relay_protocol,
+                relay_external_addr: &solo_row.relay_external_addr,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_off.contains("dt-shared-dep"), "err={err_off}");
+
+        let err_proto = validate_client_network_compatibility_ex(
+            &state,
+            &solo_row,
+            &ClientNetworkCandidate {
+                listen_ip: &solo_row.listen_ip,
+                port_range: &solo_row.port_range,
+                public_ipv4: &solo_row.public_ipv4,
+                public_ipv6: &solo_row.public_ipv6,
+                intranet_ip: &solo_row.intranet_ip,
+                relay_enabled: true,
+                relay_listen_ip: &solo_row.relay_listen_ip,
+                relay_port: 17200,
+                relay_protocol: "quic",
+                relay_external_addr: &solo_row.relay_external_addr,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_proto.contains("dt-shared-dep"), "err={err_proto}");
+
+        // NAT 反向出口（listen_port=0）收窄 port_range 不得误拒
+        let nat_row = state.db.get_client("c-nat").await.unwrap().unwrap();
+        validate_client_network_compatibility_ex(
+            &state,
+            &nat_row,
+            &ClientNetworkCandidate {
+                listen_ip: "",
+                port_range: "40000-40010",
+                public_ipv4: "",
+                public_ipv6: "",
+                intranet_ip: "",
+                relay_enabled: false,
+                relay_listen_ip: "",
+                relay_port: 0,
+                relay_protocol: "tls",
+                relay_external_addr: "",
+            },
+        )
+        .await
+        .expect("NAT reverse exit with listen_port=0 must allow narrowing port_range");
+
+        // NODE_RELAY bind_error 回执级联重聚合依赖隧道为 bind_error
+        on_apply_result(
+            &state,
+            &sess_solo,
+            &ApplyResult {
+                revision: 5,
+                ok: false,
+                service_id: Some(NODE_RELAY_ENTITY_ID),
+                entity: Some(ENTITY_NODE_RELAY.into()),
+                error: Some(rh_protocol::message::ApplyError {
+                    service_id: Some(NODE_RELAY_ENTITY_ID),
+                    entity: Some(ENTITY_NODE_RELAY.into()),
+                    reason: "bind failed: address already in use".into(),
+                }),
+            },
+        )
+        .await;
+        let t_after = state.db.get_direct_tunnel(t.id).await.unwrap().unwrap();
+        assert_eq!(t_after.runtime_status, "bind_error");
+
+        // 老客户端（仅有 direct_tunnel，无 reverse_shared_relay）上线时严禁收到任何反向/共享口实体
+        let (tx_old, _rx_old) = tokio::sync::mpsc::channel(16);
+        state.sessions.register(Session::new_with_meta(
+            "c-solo".into(),
+            "s-old-v10".into(),
+            2,
+            tokio_util::sync::CancellationToken::new(),
+            tx_old,
+            vec!["direct_tunnel".into()],
+            vec![],
+        ));
+        assert!(
+            state.build_sync_entities("c-solo").await.is_empty(),
+            "老客户端不得收到 NodeRelay 或含 reverse_listen 的 TunnelRoute"
+        );
+        let statuses = snapshot_client_relay_statuses(&state, &[solo_row]).await;
+        assert_eq!(statuses["c-solo"].0, "unsupported");
+    }
+
+    #[tokio::test]
+    async fn rotate_tunnel_secrets_60s_cleanup_refreshes_reverse_route_and_guards_new_entry_port_and_late_error(
+    ) {
+        let state = test_state().await;
+        // 混合多跳：entry(无共享口) -> mid(共享 tls:17200 + 独享 quic) <- exit(NAT reverse)
+        seed_client(
+            &state,
+            "en-rot",
+            "entry-rot",
+            "198.51.100.31",
+            "20000-20010",
+            "sequential",
+            false,
+        )
+        .await;
+        seed_client(
+            &state,
+            "en-new",
+            "entry-new",
+            "198.51.100.32",
+            "20000-20010",
+            "sequential",
+            false,
+        )
+        .await;
+        state
+            .db
+            .create_client("mid-rot", "mid-rot", "s-mid", "")
+            .await
+            .unwrap();
+        state
+            .db
+            .update_client_network(
+                "mid-rot",
+                &ClientNetworkUpdate {
+                    public_ipv4: Some("198.51.100.33".into()),
+                    port_range: Some("30000-30010".into()),
+                    relay_enabled: Some(true),
+                    relay_port: Some(17200),
+                    relay_protocol: Some("tls".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .create_client("ex-rot", "exit-rot", "s-ex", "")
+            .await
+            .unwrap();
+
+        let (tx_mid, mut rx_mid) = tokio::sync::mpsc::channel(32);
+        let sess_mid = Session::new_with_meta(
+            "mid-rot".into(),
+            "s-mid-1".into(),
+            1,
+            tokio_util::sync::CancellationToken::new(),
+            tx_mid,
+            vec![
+                "direct_tunnel".into(),
+                CAPABILITY_REVERSE_SHARED_RELAY.into(),
+            ],
+            vec![],
+        );
+        state.sessions.register(sess_mid.clone());
+
+        let (tx_ex, mut rx_ex) = tokio::sync::mpsc::channel(32);
+        let sess_ex = Session::new_with_meta(
+            "ex-rot".into(),
+            "s-ex-1".into(),
+            2,
+            tokio_util::sync::CancellationToken::new(),
+            tx_ex,
+            vec![
+                "direct_tunnel".into(),
+                CAPABILITY_REVERSE_SHARED_RELAY.into(),
+            ],
+            vec![],
+        );
+        state.sessions.register(sess_ex);
+
+        // 创建非对称双监听 middle：上游 quic(独享 30000) + 下游 tls(共享 17200 reverse)
+        let t = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-rot-rev".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "en-rot".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: String::new(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "mid-rot".into(),
+                        role: "middle".into(),
+                        hop_index: 1,
+                        listen_port: 30000,
+                        connect_ip: String::new(),
+                        protocol: "quic".into(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: "forward".into(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "ex-rot".into(),
+                        role: "exit".into(),
+                        hop_index: 2,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: "tls".into(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: "reverse".into(),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+        // 核对非对称双监听 middle 的 shared_relay_port 与 effective_relay_port 精确区分（A-3 / B-6）
+        let mid_view = t.nodes.iter().find(|n| n.role == "middle").unwrap();
+        assert!(!mid_view.use_shared_relay);
+        assert!(mid_view.reverse_use_shared_relay);
+        assert_eq!(mid_view.effective_relay_port, 30000);
+        assert_eq!(mid_view.shared_relay_port, 17200);
+
+        while rx_mid.try_recv().is_ok() {}
+        while rx_ex.try_recv().is_ok() {}
+
+        // 1. 触发轮换（为了避免测试等 3s Phase1 超时，先用 spawn 异步应答或直接让 rotate 推送）
+        // 给 mid 注册一次轮换，同时校验 60s 清理函数精确刷新 RelayListener + 反向 TunnelRoute
+        let versions1 = rotate_tunnel_secrets(&state, t.id).await.unwrap();
+        assert_eq!(versions1.len(), 2);
+        // 清理轮换阶段推送的帧
+        let mut saw_mid_route_with_old = false;
+        while let Ok(msg) = rx_mid.try_recv() {
+            if let ServerMessage::ServiceUpdate(su) = msg {
+                if let SyncEntity::TunnelRoute(r) = su.entity {
+                    if r.peers.iter().any(|p| !p.auth_secret_old.is_empty()) {
+                        saw_mid_route_with_old = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_mid_route_with_old,
+            "rotate_tunnel_secrets 必须向反向监听方推送含 auth_secret_old 的 TunnelRoute"
+        );
+        let mut saw_ex_rev_dial = false;
+        while let Ok(msg) = rx_ex.try_recv() {
+            if let ServerMessage::ServiceUpdate(su) = msg {
+                if matches!(su.entity, SyncEntity::ReverseDial(_)) {
+                    saw_ex_rev_dial = true;
+                }
+            }
+        }
+        assert!(
+            saw_ex_rev_dial,
+            "rotate_tunnel_secrets 必须推送新 ReverseDial"
+        );
+
+        // 2. 触发 60s 条件清理：验证 DB 旧密钥清零，且 mid 收到 auth_secret_old == "" 的 RelayListener + TunnelRoute（revision > 0）
+        let cleared = cleanup_rotated_tunnel_old_secrets(&state, t.id, &versions1).await;
+        assert!(cleared);
+        let nodes_after = state.db.list_direct_tunnel_nodes(t.id).await.unwrap();
+        assert!(nodes_after.iter().all(|n| n.auth_secret_old.is_empty()));
+        let mut cleared_listener = false;
+        let mut cleared_route = false;
+        while let Ok(msg) = rx_mid.try_recv() {
+            if let ServerMessage::ServiceUpdate(su) = msg {
+                assert!(su.revision > 0);
+                match su.entity {
+                    SyncEntity::RelayListener(l) => {
+                        assert!(l.auth_secret_old.is_empty());
+                        cleared_listener = true;
+                    }
+                    SyncEntity::TunnelRoute(r) => {
+                        assert!(r.peers.iter().all(|p| p.auth_secret_old.is_empty()));
+                        cleared_route = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(cleared_listener, "60s 清理必须刷新正向 RelayListener");
+        assert!(cleared_route, "60s 清理必须刷新反向监听方 TunnelRoute");
+
+        // 3. 再次轮换后用陈旧 versions1 调用清理必须跳过（不误清新一轮 auth_secret_old）
+        let _versions2 = rotate_tunnel_secrets(&state, t.id).await.unwrap();
+        while rx_mid.try_recv().is_ok() {}
+        let stale_cleared = cleanup_rotated_tunnel_old_secrets(&state, t.id, &versions1).await;
+        assert!(!stale_cleared);
+        assert!(rx_mid.try_recv().is_err());
+
+        // 4. B-5 回归：带既有转发规则的正向隧道，编辑同时新增无共享口 entry + 切 reverse，自动分配必须跳过已有转发端口 20000
+        let t_b5 = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-b5".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "en-rot".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: String::new(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "mid-rot".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: "forward".into(),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        let f_b5 = create_forward(
+            &state,
+            UpsertForwardReq {
+                tunnel_id: t_b5.id,
+                name: "f-b5".into(),
+                enabled: true,
+                protocol: "tcp".into(),
+                listen_ip: String::new(),
+                listen_port: 20000,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(f_b5.listen_port, 20000);
+
+        let t_b5_upd = update_tunnel(
+            &state,
+            t_b5.id,
+            UpsertTunnelReq {
+                name: "dt-b5".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    TunnelNodeInput {
+                        client_id: "en-rot".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: String::new(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "en-new".into(),
+                        role: "entry".into(),
+                        hop_index: 0,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: String::new(),
+                    },
+                    TunnelNodeInput {
+                        client_id: "ex-rot".into(),
+                        role: "exit".into(),
+                        hop_index: 1,
+                        listen_port: 0,
+                        connect_ip: String::new(),
+                        protocol: String::new(),
+                        strategy: "fifo".into(),
+                        priority: 100,
+                        connect_mode: "reverse".into(),
+                    },
+                ],
+            },
+        )
+        .await
+        .expect("新增入口同时切 reverse 时自动分配应跳过既有转发端口 20000");
+        let en_new_node = t_b5_upd
+            .nodes
+            .iter()
+            .find(|n| n.client_id == "en-new")
+            .unwrap();
+        assert_eq!(en_new_node.listen_port, 20001);
+
+        // 5. A-6 / B-4 回归：共享口停用后迟到的 ok=false 回执不得回写 node_statuses
+        state
+            .db
+            .create_client("c-off", "off-relay", "s-off", "")
+            .await
+            .unwrap();
+        let (tx_off, _rx_off) = tokio::sync::mpsc::channel(8);
+        let sess_off = Session::new_with_meta(
+            "c-off".into(),
+            "s-off-1".into(),
+            9,
+            tokio_util::sync::CancellationToken::new(),
+            tx_off,
+            vec![
+                "direct_tunnel".into(),
+                CAPABILITY_REVERSE_SHARED_RELAY.into(),
+            ],
+            vec![],
+        );
+        on_apply_result(
+            &state,
+            &sess_off,
+            &ApplyResult {
+                revision: 3,
+                ok: false,
+                service_id: Some(NODE_RELAY_ENTITY_ID),
+                entity: Some(ENTITY_NODE_RELAY.into()),
+                error: Some(rh_protocol::message::ApplyError {
+                    service_id: Some(NODE_RELAY_ENTITY_ID),
+                    entity: Some(ENTITY_NODE_RELAY.into()),
+                    reason: "bind failed: address already in use".into(),
+                }),
+            },
+        )
+        .await;
+        assert!(
+            !state
+                .direct_tunnels
+                .node_statuses
+                .read()
+                .await
+                .contains_key(&(
+                    ENTITY_NODE_RELAY.to_string(),
+                    NODE_RELAY_ENTITY_ID,
+                    "c-off".to_string()
+                )),
+            "共享口未启用时迟到的失败回执不得写入 node_statuses"
+        );
     }
 }

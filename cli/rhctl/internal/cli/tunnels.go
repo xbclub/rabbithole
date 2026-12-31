@@ -107,13 +107,19 @@ func newTunnelsGetCmd() *cobra.Command {
 						Enabled       bool   `json:"enabled"`
 						RuntimeStatus string `json:"runtime_status"`
 						Nodes         []struct {
-							ID         int64  `json:"id"`
-							ClientName string `json:"client_name"`
-							Role       string `json:"role"`
-							HopIndex   int64  `json:"hop_index"`
-							ListenPort uint16 `json:"listen_port"`
-							ConnectIP  string `json:"connect_ip"`
-							Online     bool   `json:"client_online"`
+							ID                    int64  `json:"id"`
+							ClientName            string `json:"client_name"`
+							Role                  string `json:"role"`
+							HopIndex              int64  `json:"hop_index"`
+							ListenPort            uint16 `json:"listen_port"`
+							SharedRelayPort       uint16 `json:"shared_relay_port"`
+							EffectiveRelayPort    uint16 `json:"effective_relay_port"`
+							ConnectIP             string `json:"connect_ip"`
+							ConnectMode           string `json:"connect_mode"`
+							ResolvedConnectMode   string `json:"resolved_connect_mode"`
+							UseSharedRelay        bool   `json:"use_shared_relay"`
+							ReverseUseSharedRelay bool   `json:"reverse_use_shared_relay"`
+							Online                bool   `json:"client_online"`
 						} `json:"nodes"`
 					}
 					if err := json.Unmarshal(raw, &t); err != nil {
@@ -125,18 +131,39 @@ func newTunnelsGetCmd() *cobra.Command {
 						if conn == "" {
 							conn = "-"
 						}
+						mode := n.ResolvedConnectMode
+						if mode == "" {
+							mode = n.ConnectMode
+						}
+						if n.Role == "entry" || mode == "" {
+							mode = "-"
+						}
+						shared := "-"
+						if n.UseSharedRelay || n.ReverseUseSharedRelay {
+							port := n.SharedRelayPort
+							if port == 0 && (n.UseSharedRelay || n.Role == "entry") {
+								port = n.EffectiveRelayPort
+							}
+							if port > 0 {
+								shared = fmt.Sprintf("yes(:%d)", port)
+							} else {
+								shared = "yes"
+							}
+						}
 						rows = append(rows, []string{
 							strconv.FormatInt(n.ID, 10),
 							n.Role,
 							strconv.FormatInt(n.HopIndex, 10),
 							n.ClientName,
+							mode,
+							shared,
 							strconv.Itoa(int(n.ListenPort)),
 							conn,
 							boolStr(n.Online),
 						})
 					}
 					return WriteTable(os.Stdout,
-						[]string{"node_id", "role", "hop", "client", "listen_port", "connect_ip", "online"}, rows)
+						[]string{"node_id", "role", "hop", "client", "mode", "shared", "listen_port", "connect_ip", "online"}, rows)
 				})
 			})
 		},
@@ -171,7 +198,9 @@ func newTunnelsCreateCmd() *cobra.Command {
 	var file string
 	var name, proto, ipPref, bw, remark string
 	var entryIDs []string
-	var exitID, exitConnectIP string
+	var entryConnectIP string
+	var entryPort uint16
+	var exitID, exitConnectIP, connectMode string
 	var exitPort uint16
 	var compress, allowPriv, disabled bool
 	cmd := &cobra.Command{
@@ -203,20 +232,34 @@ func newTunnelsCreateCmd() *cobra.Command {
 				if strings.TrimSpace(name) == "" || len(cleanEntries) == 0 || strings.TrimSpace(exitID) == "" {
 					return fmt.Errorf("未指定 --file 时必须提供 --name、--entry 与 --exit")
 				}
+				cm := strings.ToLower(strings.TrimSpace(connectMode))
+				if cm != "" && cm != "forward" && cm != "reverse" && cm != "auto" {
+					return fmt.Errorf("--connect-mode 须为 forward、reverse 或 auto")
+				}
+				hasEntryEndpoint := cmd.Flags().Changed("entry-port") || cmd.Flags().Changed("entry-connect-ip") || entryPort > 0 || strings.TrimSpace(entryConnectIP) != ""
+				if len(cleanEntries) > 1 && hasEntryEndpoint {
+					return fmt.Errorf("多个 --entry 时不支持使用 --entry-port 或 --entry-connect-ip，请改用 --file JSON 为各入口分别配置")
+				}
 				nodes := make([]api.TunnelNodeInput, 0, len(cleanEntries)+1)
 				for _, eid := range cleanEntries {
-					nodes = append(nodes, api.TunnelNodeInput{
+					n := api.TunnelNodeInput{
 						ClientID: eid,
 						Role:     "entry",
 						HopIndex: 0,
-					})
+					}
+					if len(cleanEntries) == 1 {
+						n.ListenPort = entryPort
+						n.ConnectIP = strings.TrimSpace(entryConnectIP)
+					}
+					nodes = append(nodes, n)
 				}
 				nodes = append(nodes, api.TunnelNodeInput{
-					ClientID:   strings.TrimSpace(exitID),
-					Role:       "exit",
-					HopIndex:   1,
-					ListenPort: exitPort,
-					ConnectIP:  strings.TrimSpace(exitConnectIP),
+					ClientID:    strings.TrimSpace(exitID),
+					Role:        "exit",
+					HopIndex:    1,
+					ListenPort:  exitPort,
+					ConnectIP:   strings.TrimSpace(exitConnectIP),
+					ConnectMode: cm,
 				})
 				body = api.UpsertDirectTunnelReq{
 					Name:                name,
@@ -258,7 +301,10 @@ func newTunnelsCreateCmd() *cobra.Command {
 	f.StringVar(&proto, "protocol", "tls", "载体协议 tls|quic|kcp|ws|wss|tcp")
 	f.StringVar(&ipPref, "ip-preference", "auto", "拨号地址偏好 auto|v4|v6")
 	f.StringSliceVar(&entryIDs, "entry", nil, "快捷入口客户端 ID(可重复传参或逗号分隔，支持多入口)")
+	f.Uint16Var(&entryPort, "entry-port", 0, "快捷单入口反向独享监听端口(仅单 --entry 可用，0=复用共享口或自动分配)")
+	f.StringVar(&entryConnectIP, "entry-connect-ip", "", "快捷单入口外部接入地址(反向模式用，仅单 --entry 可用)")
 	f.StringVar(&exitID, "exit", "", "快捷单跳出口客户端 ID")
+	f.StringVar(&connectMode, "connect-mode", "", "快捷出口建链方向 forward|reverse|auto(留空由服务端默认)")
 	f.Uint16Var(&exitPort, "exit-port", 0, "快捷单跳出口本机监听端口(0=自动分配)")
 	f.StringVar(&exitConnectIP, "exit-connect-ip", "", "快捷单跳出口外部接入地址(可选，支持 IP / 域名 / IP:port / [IPv6]:port)")
 	f.StringVar(&bw, "bandwidth-limit", "", "隧道级带宽限速(如 10MB)")

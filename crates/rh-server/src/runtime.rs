@@ -122,9 +122,11 @@ pub async fn on_apply_result(state: &Arc<AppState>, sess: &Arc<Session>, r: &App
     if matches!(
         entity,
         Some(
-            rh_protocol::ENTITY_RELAY_LISTENER
+            rh_protocol::ENTITY_NODE_RELAY
+                | rh_protocol::ENTITY_RELAY_LISTENER
                 | rh_protocol::ENTITY_TUNNEL_ROUTE
                 | rh_protocol::ENTITY_TUNNEL_FORWARD
+                | rh_protocol::ENTITY_REVERSE_DIAL
         )
     ) {
         crate::direct_tunnel::on_apply_result(state, sess, r).await;

@@ -54,20 +54,40 @@ func newClientsListCmd() *cobra.Command {
 				}
 				return output(raw, func() error {
 					var rows []struct {
-						ID      string `json:"id"`
-						Name    string `json:"name"`
-						Online  bool   `json:"online"`
-						Enabled bool   `json:"enabled"`
-						Remark  string `json:"remark"`
+						ID            string `json:"id"`
+						Name          string `json:"name"`
+						Online        bool   `json:"online"`
+						Enabled       bool   `json:"enabled"`
+						RelayEnabled  bool   `json:"relay_enabled"`
+						RelayPort     uint16 `json:"relay_port"`
+						RelayProtocol string `json:"relay_protocol"`
+						RelayStatus   string `json:"relay_status"`
+						Remark        string `json:"remark"`
 					}
 					if err := json.Unmarshal(raw, &rows); err != nil {
 						return fmt.Errorf("响应解码失败: %w", err)
 					}
 					out := make([][]string, 0, len(rows))
 					for _, r := range rows {
-						out = append(out, []string{r.ID, r.Name, boolStr(r.Online), boolStr(r.Enabled), r.Remark})
+						relay := "-"
+						if r.RelayEnabled {
+							proto := r.RelayProtocol
+							if proto == "" {
+								proto = "tls"
+							}
+							status := r.RelayStatus
+							if status == "" {
+								status = "pending"
+							}
+							if r.RelayPort > 0 {
+								relay = fmt.Sprintf("%s:%d(%s)", proto, r.RelayPort, status)
+							} else {
+								relay = fmt.Sprintf("%s(%s)", proto, status)
+							}
+						}
+						out = append(out, []string{r.ID, r.Name, boolStr(r.Online), boolStr(r.Enabled), relay, r.Remark})
 					}
-					return WriteTable(os.Stdout, []string{"id", "name", "online", "enabled", "remark"}, out)
+					return WriteTable(os.Stdout, []string{"id", "name", "online", "enabled", "relay", "remark"}, out)
 				})
 			})
 		},
@@ -84,6 +104,11 @@ type clientsCreateFlags struct {
 	intranetIP, listenIP           string
 	portRange, portAllocMode       string
 	allowPrivateEgress             bool
+	relayEnabled                   bool
+	relayPort                      uint16
+	relayProtocol                  string
+	relayListenIP                  string
+	relayExternalAddr              string
 }
 
 func (v *clientsCreateFlags) bind(cmd *cobra.Command) {
@@ -100,6 +125,11 @@ func (v *clientsCreateFlags) bind(cmd *cobra.Command) {
 	f.StringVar(&v.portRange, "port-range", "", "允许端口范围(如 20000-30000,40000;空=不限)")
 	f.StringVar(&v.portAllocMode, "port-alloc-mode", "", "自动分配端口模式 sequential|random")
 	f.BoolVar(&v.allowPrivateEgress, "allow-private-egress", false, "允许作为直连隧道出口访问私网目标")
+	f.BoolVar(&v.relayEnabled, "relay-enabled", false, "启用节点级共享中继口(单端口多隧道复用)")
+	f.Uint16Var(&v.relayPort, "relay-port", 0, "共享中继口监听端口(0=自动分配)")
+	f.StringVar(&v.relayProtocol, "relay-protocol", "", "共享中继口协议 tls|quic|kcp|ws|wss|tcp")
+	f.StringVar(&v.relayListenIP, "relay-listen-ip", "", "共享中继口监听 IP(留空继承节点 listen-ip)")
+	f.StringVar(&v.relayExternalAddr, "relay-external-addr", "", "共享中继口外部映射地址(IP / 域名 / IP:port / [IPv6]:port)")
 }
 
 // applyCreate 把已显式给出的配额与网络字段填进 create 请求体。
@@ -138,6 +168,21 @@ func (v *clientsCreateFlags) applyCreate(cmd *cobra.Command, req *api.CreateClie
 	}
 	if fl.Changed("allow-private-egress") {
 		req.AllowPrivateEgress = &v.allowPrivateEgress
+	}
+	if fl.Changed("relay-enabled") {
+		req.RelayEnabled = &v.relayEnabled
+	}
+	if fl.Changed("relay-listen-ip") {
+		req.RelayListenIP = &v.relayListenIP
+	}
+	if fl.Changed("relay-port") {
+		req.RelayPort = &v.relayPort
+	}
+	if fl.Changed("relay-protocol") {
+		req.RelayProtocol = &v.relayProtocol
+	}
+	if fl.Changed("relay-external-addr") {
+		req.RelayExternalAddr = &v.relayExternalAddr
 	}
 }
 
@@ -182,6 +227,21 @@ func (v *clientsCreateFlags) applyUpdate(cmd *cobra.Command, req *api.UpdateClie
 	}
 	if fl.Changed("allow-private-egress") {
 		req.AllowPrivateEgress = &v.allowPrivateEgress
+	}
+	if fl.Changed("relay-enabled") {
+		req.RelayEnabled = &v.relayEnabled
+	}
+	if fl.Changed("relay-listen-ip") {
+		req.RelayListenIP = &v.relayListenIP
+	}
+	if fl.Changed("relay-port") {
+		req.RelayPort = &v.relayPort
+	}
+	if fl.Changed("relay-protocol") {
+		req.RelayProtocol = &v.relayProtocol
+	}
+	if fl.Changed("relay-external-addr") {
+		req.RelayExternalAddr = &v.relayExternalAddr
 	}
 }
 

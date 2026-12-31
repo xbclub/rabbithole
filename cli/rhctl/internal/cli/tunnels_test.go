@@ -58,9 +58,9 @@ func TestContract_tunnels_list_create_rotate_diagnose(t *testing.T) {
 		}
 	})
 
-	t.Run("get_shows_connect_ip_column", func(t *testing.T) {
+	t.Run("get_shows_connect_ip_mode_and_shared_columns", func(t *testing.T) {
 		got := captureServer(t, func(w http.ResponseWriter) {
-			_, _ = w.Write([]byte(envelopeOK(`{"id":2,"name":"t-quick","protocol":"tls","enabled":true,"runtime_status":"running","nodes":[{"id":11,"client_name":"node-a","role":"entry","hop_index":0,"listen_port":0,"connect_ip":"","client_online":true},{"id":12,"client_name":"node-b","role":"exit","hop_index":1,"listen_port":31000,"connect_ip":"203.0.113.10:28888","client_online":true}]}`)))
+			_, _ = w.Write([]byte(envelopeOK(`{"id":2,"name":"t-quick","protocol":"tls","enabled":true,"runtime_status":"running","nodes":[{"id":11,"client_name":"node-a","role":"entry","hop_index":0,"listen_port":0,"shared_relay_port":17200,"effective_relay_port":17200,"connect_ip":"","connect_mode":"forward","resolved_connect_mode":"forward","use_shared_relay":false,"reverse_use_shared_relay":true,"client_online":true},{"id":12,"client_name":"node-mid","role":"middle","hop_index":1,"listen_port":21000,"shared_relay_port":17200,"effective_relay_port":21000,"connect_ip":"","connect_mode":"forward","resolved_connect_mode":"forward","use_shared_relay":false,"reverse_use_shared_relay":true,"client_online":true},{"id":13,"client_name":"node-b","role":"exit","hop_index":2,"listen_port":0,"shared_relay_port":0,"effective_relay_port":0,"connect_ip":"203.0.113.10:28888","connect_mode":"auto","resolved_connect_mode":"reverse","use_shared_relay":false,"reverse_use_shared_relay":false,"client_online":true}]}`)))
 		})
 		out, err := runCLI(t, cliArgs(got, "tunnels", "get", "2")...)
 		if err != nil {
@@ -69,10 +69,43 @@ func TestContract_tunnels_list_create_rotate_diagnose(t *testing.T) {
 		if got.Method != http.MethodGet || got.Path != "/api/direct-tunnels/2" {
 			t.Errorf("got %s %s", got.Method, got.Path)
 		}
-		for _, want := range []string{"connect_ip", "203.0.113.10:28888", "31000"} {
+		for _, want := range []string{"mode", "shared", "connect_ip", "reverse", "yes(:17200)", "203.0.113.10:28888"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("missing %q in:\n%s", want, out)
 			}
+		}
+		if strings.Contains(out, "yes(:21000)") {
+			t.Errorf("asymmetric middle must not display dedicated port 21000 as shared relay:\n%s", out)
+		}
+	})
+
+	t.Run("create_reverse_with_entry_port_and_multi_entry_guard", func(t *testing.T) {
+		got := captureServer(t, func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(envelopeOK(`{"id":6,"name":"t-rev","protocol":"tls","runtime_status":"pending"}`)))
+		})
+		_, err := runCLI(t, cliArgs(got, "tunnels", "create",
+			"--name", "t-rev", "--entry", "c1", "--entry-port", "27000", "--entry-connect-ip", "203.0.113.1:27000",
+			"--exit", "c2", "--connect-mode", "reverse")...)
+		if err != nil {
+			t.Fatalf("err=%v", err)
+		}
+		for _, want := range []string{`"listen_port":27000`, `"connect_ip":"203.0.113.1:27000"`, `"connect_mode":"reverse"`} {
+			if !strings.Contains(got.Body, want) {
+				t.Errorf("missing %q in body: %s", want, got.Body)
+			}
+		}
+
+		gotErr := captureServer(t, func(w http.ResponseWriter) {
+			t.Error("multi-entry with --entry-port must fail locally")
+		})
+		_, err = runCLI(t, cliArgs(gotErr, "tunnels", "create",
+			"--name", "t-bad", "--entry", "c1", "--entry", "c2", "--entry-port", "27000",
+			"--exit", "c3", "--connect-mode", "reverse")...)
+		if err == nil {
+			t.Fatalf("expected error when combining multiple --entry with --entry-port")
+		}
+		if gotErr.Method != "" {
+			t.Errorf("unexpected HTTP request sent: %s %s", gotErr.Method, gotErr.Path)
 		}
 	})
 

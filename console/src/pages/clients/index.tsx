@@ -16,7 +16,7 @@ import {
   Waypoints,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { useForm } from 'react-hook-form';
+import { useForm, useWatch } from 'react-hook-form';
 import { Link, useNavigate } from 'react-router';
 import { z } from 'zod';
 
@@ -71,6 +71,7 @@ import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import type { FieldInfoKey } from '@/features/field-info';
+import { relayStatusLabel, tunnelStatusSignal } from '@/features/direct-tunnel/helpers';
 import { focusFirstControl } from '@/lib/dialog-focus';
 import { feedbackSuccess } from '@/lib/feedback';
 import { bytesToMb, fmtBytes, fmtRelative, mbToBytes } from '@/lib/format';
@@ -78,22 +79,46 @@ import { qk } from '@/lib/query-keys';
 import { cn } from '@/lib/utils';
 import { ROUTES } from '@/router/paths';
 
-const clientSchema = z.object({
-  name: z.string().min(1, '请输入名称').max(64, '最多 64 字符'),
-  remark: z.string(),
-  enabled: z.boolean(),
-  rate_limit: z.string(),
-  max_conns: z.number().min(0, '不能为负数').nullable(),
-  max_services: z.number().min(0, '不能为负数').nullable(),
-  flow_limit_mb: z.number().min(0, '不能为负数').nullable(),
-  public_ipv4: z.string(),
-  public_ipv6: z.string(),
-  intranet_ip: z.string(),
-  listen_ip: z.string(),
-  port_range: z.string(),
-  port_alloc_mode: z.enum(['sequential', 'random']),
-  allow_private_egress: z.boolean(),
-});
+const clientSchema = z
+  .object({
+    name: z.string().min(1, '请输入名称').max(64, '最多 64 字符'),
+    remark: z.string(),
+    enabled: z.boolean(),
+    rate_limit: z.string(),
+    max_conns: z.number().min(0, '不能为负数').nullable(),
+    max_services: z.number().min(0, '不能为负数').nullable(),
+    flow_limit_mb: z.number().min(0, '不能为负数').nullable(),
+    public_ipv4: z.string(),
+    public_ipv6: z.string(),
+    intranet_ip: z.string(),
+    listen_ip: z.string(),
+    port_range: z.string(),
+    port_alloc_mode: z.enum(['sequential', 'random']),
+    allow_private_egress: z.boolean(),
+    relay_enabled: z.boolean(),
+    relay_protocol: z.enum(['tls', 'quic', 'kcp', 'ws', 'wss', 'tcp']),
+    relay_port: z.number().nullable(),
+    relay_listen_ip: z.string(),
+    relay_external_addr: z.string(),
+  })
+  .superRefine((values, ctx) => {
+    if (!values.relay_enabled || values.relay_port === null) return;
+    if (!Number.isInteger(values.relay_port) || values.relay_port < 0 || values.relay_port > 65535) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['relay_port'],
+        message: '共享中继端口须为 0–65535 的整数',
+      });
+    }
+  });
+
+const RELAY_PROTOCOLS = ['tls', 'quic', 'wss', 'ws', 'kcp', 'tcp'] as const;
+type RelayProtocol = (typeof RELAY_PROTOCOLS)[number];
+
+function normalizeRelayProtocol(raw?: string): RelayProtocol {
+  const v = (raw ?? 'tls').toLowerCase();
+  return (RELAY_PROTOCOLS as readonly string[]).includes(v) ? (v as RelayProtocol) : 'tls';
+}
 
 type ClientForm = z.infer<typeof clientSchema>;
 type QuotaField = 'flow_limit_mb' | 'max_conns' | 'max_services';
@@ -135,8 +160,14 @@ export default function ClientsPage() {
       port_range: '',
       port_alloc_mode: 'sequential',
       allow_private_egress: false,
+      relay_enabled: false,
+      relay_protocol: 'tls',
+      relay_port: null,
+      relay_listen_ip: '',
+      relay_external_addr: '',
     },
   });
+  const relayEnabled = useWatch({ control: form.control, name: 'relay_enabled' });
 
   const clientsQuery = useQuery({ queryKey: qk.clients, queryFn: listClients });
   const servicesQuery = useQuery({ queryKey: qk.services(), queryFn: () => listServices() });
@@ -197,6 +228,15 @@ export default function ClientsPage() {
         port_range: values.port_range.trim() || undefined,
         port_alloc_mode: values.port_alloc_mode,
         allow_private_egress: values.allow_private_egress,
+        relay_enabled: values.relay_enabled,
+        relay_protocol: values.relay_enabled ? values.relay_protocol : undefined,
+        relay_port: values.relay_enabled ? (values.relay_port ?? 0) : undefined,
+        relay_listen_ip: values.relay_enabled
+          ? values.relay_listen_ip.trim() || undefined
+          : undefined,
+        relay_external_addr: values.relay_enabled
+          ? values.relay_external_addr.trim() || undefined
+          : undefined,
       }),
     onSuccess: (result) => {
       feedbackSuccess('客户端已创建');
@@ -207,7 +247,15 @@ export default function ClientsPage() {
   });
 
   const updateMut = useMutation({
-    mutationFn: ({ id, values }: { id: string; values: ClientForm }) =>
+    mutationFn: ({
+      id,
+      prevRelayEnabled,
+      values,
+    }: {
+      id: string;
+      prevRelayEnabled: boolean;
+      values: ClientForm;
+    }) =>
       updateClient(id, {
         name: values.name,
         remark: values.remark,
@@ -223,6 +271,17 @@ export default function ClientsPage() {
         port_range: values.port_range.trim(),
         port_alloc_mode: values.port_alloc_mode,
         allow_private_egress: values.allow_private_egress,
+        ...(values.relay_enabled
+          ? {
+              relay_enabled: true,
+              relay_protocol: values.relay_protocol,
+              relay_port: values.relay_port ?? 0,
+              relay_listen_ip: values.relay_listen_ip.trim(),
+              relay_external_addr: values.relay_external_addr.trim(),
+            }
+          : prevRelayEnabled
+            ? { relay_enabled: false }
+            : {}),
       }),
     onSuccess: () => {
       feedbackSuccess('已保存');
@@ -275,6 +334,11 @@ export default function ClientsPage() {
       port_range: '',
       port_alloc_mode: 'sequential',
       allow_private_egress: false,
+      relay_enabled: false,
+      relay_protocol: 'tls',
+      relay_port: null,
+      relay_listen_ip: '',
+      relay_external_addr: '',
     });
     setFormOpen(true);
   }
@@ -288,7 +352,8 @@ export default function ClientsPage() {
           row.public_ipv6 ||
           row.intranet_ip ||
           row.port_range ||
-          row.allow_private_egress,
+          row.allow_private_egress ||
+          row.relay_enabled,
       ),
     );
     form.reset({
@@ -306,13 +371,22 @@ export default function ClientsPage() {
       port_range: row.port_range ?? '',
       port_alloc_mode: row.port_alloc_mode === 'random' ? 'random' : 'sequential',
       allow_private_egress: Boolean(row.allow_private_egress),
+      relay_enabled: Boolean(row.relay_enabled),
+      relay_protocol: normalizeRelayProtocol(row.relay_protocol),
+      relay_port: row.relay_port && row.relay_port > 0 ? row.relay_port : null,
+      relay_listen_ip: row.relay_listen_ip ?? '',
+      relay_external_addr: row.relay_external_addr ?? '',
     });
     setFormOpen(true);
   }
 
   const onSubmit = form.handleSubmit((values) => {
     if (editing) {
-      updateMut.mutate({ id: editing.id, values });
+      updateMut.mutate({
+        id: editing.id,
+        prevRelayEnabled: Boolean(editing.relay_enabled),
+        values,
+      });
     } else {
       createMut.mutate(values);
     }
@@ -350,6 +424,33 @@ export default function ClientsPage() {
     );
   }
 
+  function renderRelayBadge(row: ClientRow) {
+    if (!row.relay_enabled) {
+      return <span className="text-xs text-muted-foreground">-</span>;
+    }
+    const proto = (row.relay_protocol || 'tls').toUpperCase();
+    const portText = row.relay_port && row.relay_port > 0 ? `:${row.relay_port}` : '';
+    const status = row.relay_status || 'pending';
+    const badge = (
+      <span className="inline-flex items-center gap-1.5">
+        <Mono className="text-xs font-medium text-foreground">
+          {proto}
+          {portText}
+        </Mono>
+        <StatusBadge signal={tunnelStatusSignal(status)} text={relayStatusLabel(status)} />
+      </span>
+    );
+    if (!row.relay_message) return badge;
+    return (
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span>{badge}</span>
+        </TooltipTrigger>
+        <TooltipContent className="max-w-80 break-all">{row.relay_message}</TooltipContent>
+      </Tooltip>
+    );
+  }
+
   function renderRowDetail(row: ClientRow) {
     return (
       <div className="space-y-1.5">
@@ -376,6 +477,10 @@ export default function ClientsPage() {
         <div className="flex items-center justify-between gap-3">
           <span className="text-muted-foreground">端口池</span>
           <Mono>{row.port_range || '默认(10000-60000)'}</Mono>
+        </div>
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-muted-foreground">共享中继口</span>
+          {renderRelayBadge(row)}
         </div>
       </div>
     );
@@ -496,6 +601,12 @@ export default function ClientsPage() {
           </Link>
         );
       },
+    },
+    {
+      id: 'relay',
+      meta: { label: '共享中继口' },
+      header: '共享中继口',
+      cell: ({ row }) => renderRelayBadge(row.original),
     },
     {
       id: 'meta',
@@ -786,6 +897,13 @@ export default function ClientsPage() {
                           </Mono>
                         </div>
                       </div>
+
+                      {client.relay_enabled ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/20 bg-primary/5 px-2.5 py-1.5 text-xs">
+                          <span className="font-medium text-muted-foreground">共享中继口</span>
+                          {renderRelayBadge(client)}
+                        </div>
+                      ) : null}
 
                       {client.remark ? (
                         <p className="line-clamp-2 text-xs text-muted-foreground">
@@ -1142,6 +1260,116 @@ export default function ClientsPage() {
                           </FormItem>
                         )}
                       />
+                    </div>
+                    <div className="space-y-3 rounded-lg border border-border/70 bg-background/60 p-3 sm:col-span-2">
+                      <FormField
+                        control={form.control}
+                        name="relay_enabled"
+                        render={({ field }) => (
+                          <FormItem className="flex flex-row items-center justify-between gap-4">
+                            <div className="space-y-0.5">
+                              <FormLabel>节点共享中继口</FormLabel>
+                              <p className="text-xs text-muted-foreground">
+                                开启后该节点仅占用 1 个固定端口，即可复用于任意多条直连隧道的正向入站与反向回连。
+                              </p>
+                            </div>
+                            <FormControl>
+                              <Switch
+                                checked={field.value}
+                                onCheckedChange={field.onChange}
+                                aria-label="节点共享中继口"
+                              />
+                            </FormControl>
+                          </FormItem>
+                        )}
+                      />
+                      {relayEnabled ? (
+                        <div className="grid gap-3 border-t border-border/60 pt-3 sm:grid-cols-2">
+                          <FormField
+                            control={form.control}
+                            name="relay_protocol"
+                            render={({ field }) => (
+                              <FormItem>
+                                <FormLabel>共享中继协议</FormLabel>
+                                <Select
+                                  value={field.value}
+                                  onValueChange={(next) =>
+                                    field.onChange(normalizeRelayProtocol(next))
+                                  }
+                                >
+                                  <FormControl>
+                                    <SelectTrigger className="w-full" aria-label="共享中继协议">
+                                      <SelectValue />
+                                    </SelectTrigger>
+                                  </FormControl>
+                                  <SelectContent>
+                                    <SelectItem value="tls">TLS（默认加密）</SelectItem>
+                                    <SelectItem value="quic">QUIC（UDP 加密）</SelectItem>
+                                    <SelectItem value="wss">WSS（WebSocket TLS）</SelectItem>
+                                    <SelectItem value="ws">WS（WebSocket）</SelectItem>
+                                    <SelectItem value="kcp">KCP（UDP 低延迟）</SelectItem>
+                                    <SelectItem value="tcp">TCP（内网明文）</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                                <FormMessage />
+                              </FormItem>
+                            )}
+                          />
+                          <FormField
+                            control={form.control}
+                            name="relay_port"
+                            render={({ field }) => (
+                              <FormItem>
+                                <FormLabel>共享中继端口</FormLabel>
+                                <FormControl>
+                                  <Input
+                                    ref={field.ref}
+                                    name={field.name}
+                                    type="number"
+                                    inputMode="numeric"
+                                    min={0}
+                                    max={65535}
+                                    placeholder="留空或 0 自动分配"
+                                    value={field.value ?? ''}
+                                    onBlur={field.onBlur}
+                                    onChange={(e) => {
+                                      const raw = e.target.value;
+                                      field.onChange(raw === '' ? null : Number(raw));
+                                    }}
+                                  />
+                                </FormControl>
+                                <FormMessage />
+                              </FormItem>
+                            )}
+                          />
+                          <FormField
+                            control={form.control}
+                            name="relay_listen_ip"
+                            render={({ field }) => (
+                              <FormItem>
+                                <FormLabel>共享中继监听 IP</FormLabel>
+                                <FormControl>
+                                  <Input placeholder="留空继承默认监听 IP" {...field} />
+                                </FormControl>
+                                <FormMessage />
+                              </FormItem>
+                            )}
+                          />
+                          <FormField
+                            control={form.control}
+                            name="relay_external_addr"
+                            render={({ field }) => (
+                              <FormItem>
+                                <FormLabel>共享中继外部映射地址</FormLabel>
+                                <FormControl>
+                                  <Input placeholder="可选，如 203.0.113.10:17200" {...field} />
+                                </FormControl>
+                                <FormMessage />
+                              </FormItem>
+                            )}
+                          />
+                        </div>
+                      ) : null}
                     </div>
                   </CollapsibleContent>
                 </Collapsible>

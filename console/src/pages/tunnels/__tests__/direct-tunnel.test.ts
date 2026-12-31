@@ -2,13 +2,16 @@ import { describe, expect, it } from 'vitest';
 
 import {
   MAX_MIDDLE_HOPS,
+  deriveHopDirectionPreview,
   formatBindEndpoint,
   formatNodeEndpointLabel,
   intersectEntryPortRanges,
+  isPublicUnicastIp,
   joinConnectEndpoint,
   normalizeChain,
   parsePortRangeSet,
   parseRemoteAddrs,
+  relayStatusLabel,
   splitConnectEndpoint,
   summarizeDiagnoseByEntry,
   tunnelStatusSignal,
@@ -310,5 +313,192 @@ describe('Direct Tunnel 路由与辅助函数', () => {
       { clientId: 'en-a', clientName: 'entry-a', ok: true, totalRttMs: 37 },
       { clientId: 'en-b', clientName: 'entry-b', ok: false, totalRttMs: null },
     ]);
+  });
+
+  it('normalizeChain 在 hop 1 含 reverse/auto 时保留入口端口与映射地址，仅全 forward 时归零', () => {
+    const revRes = normalizeChain([
+      mkNode('entry', 'c-en', {
+        listen_port: 27000,
+        accessMode: 'mapped',
+        extHost: '203.0.113.1',
+        extPort: '27001',
+      }),
+      mkNode('exit', 'c-ex', { connect_mode: 'reverse' }),
+    ]);
+    expect(revRes.error).toBeUndefined();
+    expect(revRes.nodes[0]).toMatchObject({
+      client_id: 'c-en',
+      listen_port: 27000,
+      connect_ip: '203.0.113.1:27001',
+    });
+    expect(revRes.nodes[1]).toMatchObject({
+      client_id: 'c-ex',
+      connect_mode: 'reverse',
+    });
+
+    const autoRes = normalizeChain([
+      mkNode('entry', 'c-en', { listen_port: 27002 }),
+      mkNode('exit', 'c-ex', { connect_mode: 'auto' }),
+    ]);
+    expect(autoRes.error).toBeUndefined();
+    expect(autoRes.nodes[0]?.listen_port).toBe(27002);
+
+    const fwdRes = normalizeChain([
+      mkNode('entry', 'c-en', {
+        listen_port: 27000,
+        accessMode: 'mapped',
+        extHost: '203.0.113.1',
+        extPort: '27001',
+      }),
+      mkNode('exit', 'c-ex', { connect_mode: 'forward', listen_port: 31000 }),
+    ]);
+    expect(fwdRes.error).toBeUndefined();
+    expect(fwdRes.nodes[0]?.listen_port).toBe(0);
+    expect(fwdRes.nodes[0]?.connect_ip).toBe('');
+    // 反向出口隐藏的残留映射地址与端口不得阻断保存或透传到后端（A-5 / B-4）
+    const revClean = normalizeChain([
+      mkNode('entry', 'c-en', { listen_port: 27000 }),
+      mkNode('exit', 'c-ex', {
+        connect_mode: 'reverse',
+        listen_port: 31000,
+        accessMode: 'mapped',
+        extHost: '',
+        extPort: '28888',
+      }),
+    ]);
+    expect(revClean.error).toBeUndefined();
+    expect(revClean.nodes[1]).toMatchObject({
+      client_id: 'c-ex',
+      listen_port: 0,
+      connect_ip: '',
+      connect_mode: 'reverse',
+    });
+
+    // B-1 回归：无入站反向跳板机 middle（下游 exit 为 forward）隐藏残留 extPort 不阻断保存且清空；
+    // 若下游 exit 为 reverse，则该 middle 作为反向监听方保留其映射配置
+    const jumpMiddleClean = normalizeChain([
+      mkNode('entry', 'c-en'),
+      mkNode('middle', 'c-mid', {
+        hopGroup: 1,
+        connect_mode: 'reverse',
+        listen_port: 29100,
+        accessMode: 'mapped',
+        extHost: '',
+        extPort: '29999',
+      }),
+      mkNode('exit', 'c-ex', { connect_mode: 'forward', listen_port: 22000 }),
+    ]);
+    expect(jumpMiddleClean.error).toBeUndefined();
+    expect(jumpMiddleClean.nodes[1]).toMatchObject({
+      client_id: 'c-mid',
+      listen_port: 0,
+      connect_ip: '',
+      connect_mode: 'reverse',
+    });
+
+    const revListenerMiddle = normalizeChain([
+      mkNode('entry', 'c-en'),
+      mkNode('middle', 'c-mid', {
+        hopGroup: 1,
+        connect_mode: 'reverse',
+        listen_port: 29100,
+        accessMode: 'mapped',
+        extHost: '203.0.113.55',
+        extPort: '29999',
+      }),
+      mkNode('exit', 'c-ex', { connect_mode: 'reverse' }),
+    ]);
+    expect(revListenerMiddle.error).toBeUndefined();
+    expect(revListenerMiddle.nodes[1]).toMatchObject({
+      client_id: 'c-mid',
+      listen_port: 29100,
+      connect_ip: '203.0.113.55:29999',
+      connect_mode: 'reverse',
+    });
+  });
+
+  it('deriveHopDirectionPreview 与 isPublicUnicastIp 完整处理 IPv6 规范展开、ipPreference 与共享中继口', () => {
+    expect(isPublicUnicastIp('203.0.113.10')).toBe(true);
+    expect(isPublicUnicastIp('2606:4700:4700::1111')).toBe(true);
+    expect(isPublicUnicastIp('192.168.1.5')).toBe(false);
+    expect(isPublicUnicastIp('::ffff:10.0.0.8')).toBe(false);
+    expect(isPublicUnicastIp('::ffff:c0a8:0101')).toBe(false);
+    expect(isPublicUnicastIp('0:0:0:0:0:ffff:192.168.1.1')).toBe(false);
+    expect(isPublicUnicastIp('0:0:0:0:0:0:0:1')).toBe(false);
+    expect(isPublicUnicastIp('0100::1')).toBe(false);
+    expect(isPublicUnicastIp('fe80::1')).toBe(false);
+    expect(relayStatusLabel('running')).toBe('运行中');
+    expect(relayStatusLabel('unsupported')).toBe('需升级客户端');
+    expect(tunnelStatusSignal('unsupported')).toBe('error');
+
+    const baseClient = {
+      id: 'c',
+      name: 'c',
+      enabled: true,
+      online: true,
+      remark: '',
+      created_at: 0,
+      last_online_at: null,
+      client_version: '0.10.5',
+      hostname: 'h',
+      os: 'linux',
+      expected_revision: 1,
+    };
+    const pubEntry = {
+      ...baseClient,
+      id: 'en',
+      public_ipv4: '203.0.113.1',
+      relay_enabled: true,
+      relay_port: 17200,
+      relay_protocol: 'tls',
+    };
+    const natExit = {
+      ...baseClient,
+      id: 'ex',
+      reported_ips: ['192.168.1.20', '::ffff:172.16.0.5', '::ffff:c0a8:0101'],
+    };
+
+    // NAT 出口（仅私网 reported_ips）+ 公网共享口入口 -> auto 推导为 reverse 且复用入口 :17200
+    expect(
+      deriveHopDirectionPreview({
+        connectMode: 'auto',
+        downstreamClient: natExit,
+        upstreamNodes: [{ client: pubEntry }],
+        effectiveProtocol: 'tls',
+      }),
+    ).toEqual({
+      direction: 'reverse',
+      listenerUsesSharedRelay: true,
+      listenerSharedPort: 17200,
+    });
+
+    // ipPreference = 'v4' 且出口仅有 public_ipv6 时，与后端一致推导出 reverse（A-2 / B-2）
+    expect(
+      deriveHopDirectionPreview({
+        connectMode: 'auto',
+        downstreamClient: { ...baseClient, id: 'ex-v6', public_ipv6: '2606:4700:4700::1111' },
+        upstreamNodes: [{ client: pubEntry }],
+        effectiveProtocol: 'tls',
+        ipPreference: 'v4',
+      }),
+    ).toEqual({
+      direction: 'reverse',
+      listenerUsesSharedRelay: true,
+      listenerSharedPort: 17200,
+    });
+
+    // 双方均无可达地址 -> unresolved
+    expect(
+      deriveHopDirectionPreview({
+        connectMode: 'auto',
+        downstreamClient: natExit,
+        upstreamNodes: [{ client: { ...baseClient, id: 'nat-en', reported_ips: ['10.0.0.2'] } }],
+        effectiveProtocol: 'tls',
+      }),
+    ).toEqual({
+      direction: 'unresolved',
+      listenerUsesSharedRelay: false,
+      listenerSharedPort: 0,
+    });
   });
 });

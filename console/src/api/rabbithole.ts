@@ -34,7 +34,17 @@ export interface ClientRow {
   port_range?: string;
   port_alloc_mode?: 'sequential' | 'random' | string;
   allow_private_egress?: boolean;
+  /** 节点级共享中继口配置与实时状态。 */
+  relay_enabled?: boolean;
+  relay_listen_ip?: string;
+  relay_port?: number;
+  relay_port_auto?: boolean;
+  relay_protocol?: string;
+  relay_external_addr?: string;
+  relay_status?: string;
+  relay_message?: string;
   supports_direct_tunnel?: boolean;
+  supports_reverse_shared_relay?: boolean;
   reported_ips?: string[];
 }
 
@@ -102,10 +112,7 @@ export interface EventRow {
 }
 
 // ---------- clients ----------
-export async function listClients(): Promise<ClientRow[]> {
-  return httpGet<ClientRow[]>('/clients');
-}
-export async function createClient(data: {
+export interface CreateClientPayload {
   name: string;
   remark?: string;
   /** F2 配额字段:后端 M1 前忽略未知字段,属预期。 */
@@ -120,28 +127,44 @@ export async function createClient(data: {
   port_range?: string;
   port_alloc_mode?: string;
   allow_private_egress?: boolean;
-}): Promise<{ id: string; secret: string }> {
+  relay_enabled?: boolean;
+  relay_listen_ip?: string;
+  relay_port?: number;
+  relay_protocol?: string;
+  relay_external_addr?: string;
+}
+
+export interface UpdateClientPayload {
+  name?: string;
+  remark?: string;
+  enabled?: boolean;
+  rate_limit?: string;
+  max_conns?: number;
+  flow_limit?: number;
+  max_services?: number;
+  public_ipv4?: string;
+  public_ipv6?: string;
+  intranet_ip?: string;
+  listen_ip?: string;
+  port_range?: string;
+  port_alloc_mode?: string;
+  allow_private_egress?: boolean;
+  relay_enabled?: boolean;
+  relay_listen_ip?: string;
+  relay_port?: number;
+  relay_protocol?: string;
+  relay_external_addr?: string;
+}
+
+export async function listClients(): Promise<ClientRow[]> {
+  return httpGet<ClientRow[]>('/clients');
+}
+export async function createClient(
+  data: CreateClientPayload,
+): Promise<{ id: string; secret: string }> {
   return httpPost('/clients', data);
 }
-export async function updateClient(
-  id: string,
-  data: {
-    name?: string;
-    remark?: string;
-    enabled?: boolean;
-    rate_limit?: string;
-    max_conns?: number;
-    flow_limit?: number;
-    max_services?: number;
-    public_ipv4?: string;
-    public_ipv6?: string;
-    intranet_ip?: string;
-    listen_ip?: string;
-    port_range?: string;
-    port_alloc_mode?: string;
-    allow_private_egress?: boolean;
-  },
-): Promise<unknown> {
+export async function updateClient(id: string, data: UpdateClientPayload): Promise<unknown> {
   return httpPut(`/clients/${id}`, data);
 }
 export async function deleteClient(id: string): Promise<unknown> {
@@ -214,6 +237,7 @@ export interface DirectTunnelNodeView {
   client_name: string;
   client_online: boolean;
   supports_direct_tunnel: boolean;
+  supports_reverse_shared_relay?: boolean;
   role: 'entry' | 'middle' | 'exit' | string;
   hop_index: number;
   listen_port: number;
@@ -223,6 +247,13 @@ export interface DirectTunnelNodeView {
   strategy: string;
   auth_version: number;
   priority: number;
+  connect_mode?: 'forward' | 'reverse' | 'auto' | string;
+  resolved_connect_mode?: 'forward' | 'reverse' | string;
+  use_shared_relay?: boolean;
+  reverse_use_shared_relay?: boolean;
+  shared_relay_port?: number;
+  effective_relay_port?: number;
+  effective_dial_addr?: string;
   runtime_status?: string;
   runtime_message?: string;
   created_at: number;
@@ -266,6 +297,7 @@ export interface DirectTunnelNodeInput {
   protocol?: string;
   strategy?: string;
   priority?: number;
+  connect_mode?: 'forward' | 'reverse' | 'auto';
 }
 
 export interface UpsertDirectTunnelPayload {

@@ -9,13 +9,15 @@
 //!   `mux.shutdown_all()`，确保零中断与零 fd 泄漏。
 
 use crate::tunnel::auth::{
-    client_handshake, run_client_keepalive, to_transport_protocol, MuxShutdownGuard,
+    client_handshake_with_mode, run_client_keepalive_with_probe, to_transport_protocol,
+    MuxShutdownGuard, PeerAuthLookup,
 };
 use anyhow::{anyhow, bail, Result};
 use rh_core::bandwidth::BandwidthQuantity;
 use rh_core::ratelimit::TokenBucket;
 use rh_protocol::{
-    frame, FrameType, PeerOpenStream, PeerTarget, ProbeHopResult, RouteStrategy, TunnelRouteSpec,
+    frame, FrameType, PeerLinkMode, PeerOpenStream, PeerTarget, ProbeHopResult, RouteStrategy,
+    TunnelRouteSpec,
 };
 use rh_transport::{BoxedIo, ClientTransportConfig, Multiplexer, TlsClientOptions};
 use std::collections::{HashMap, HashSet};
@@ -24,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -51,6 +53,9 @@ struct ActiveCarrier {
     dead: Arc<AtomicBool>,
     active_streams: Arc<AtomicUsize>,
     drain_notify: Arc<Notify>,
+    probe_tx: mpsc::Sender<oneshot::Sender<Result<u64, String>>>,
+    used_current_secret: bool,
+    secret_gen: u64,
 }
 
 impl ActiveCarrier {
@@ -144,6 +149,10 @@ struct PeerSlot {
     tunnel_id: u64,
     client_id: String,
     target: PeerTarget,
+    /// 动态密钥槽 `(auth_secret, auth_secret_old)`：供反向模式原地热更新密钥而不踢断存量载体。
+    secrets: Arc<std::sync::RwLock<(String, String)>>,
+    /// 当前密钥代次：每次 `auth_secret` 变化递增，用于防旧密钥在途反向连接覆盖同代新密钥健康载体。
+    secret_gen: AtomicU64,
     lanes: Vec<Arc<CarrierLane>>,
     rr_carrier: AtomicUsize,
     breaker: std::sync::Mutex<BreakerState>,
@@ -169,10 +178,16 @@ impl PeerSlot {
             .map(|i| Arc::new(CarrierLane::new(i as u16)))
             .collect();
         let slot_cancel = route_shutdown.child_token();
+        let secrets = Arc::new(std::sync::RwLock::new((
+            target.auth_secret.clone(),
+            target.auth_secret_old.clone(),
+        )));
         Self {
             tunnel_id,
             client_id,
             target,
+            secrets,
+            secret_gen: AtomicU64::new(0),
             lanes,
             rr_carrier: AtomicUsize::new(0),
             breaker: std::sync::Mutex::new(BreakerState {
@@ -185,6 +200,92 @@ impl PeerSlot {
             route_shutdown,
             slot_cancel,
         }
+    }
+
+    fn current_secrets(&self) -> (String, String) {
+        self.secrets.read().unwrap().clone()
+    }
+
+    fn update_secrets(&self, auth_secret: String, auth_secret_old: String) {
+        let mut g = self.secrets.write().unwrap();
+        if g.0 != auth_secret {
+            self.secret_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        *g = (auth_secret, auth_secret_old);
+    }
+
+    /// 反向模式：接收由下游反向拨入并完成 `PEER_AUTH` + `PEER_CERT` 的载体，注入对应槽位。
+    /// - 对 `carrier_index % self.lanes.len()` 取模防越界 panic；
+    /// - 若旧密钥的延迟在途连接抵达且槽位已存在同代新密钥健康载体，则拒绝覆盖避免密钥回退；
+    /// - 若该槽位已有旧载体则平滑 `retire_gracefully` 排空（零中断）；
+    /// - 启动 `run_client_keepalive_with_probe`（令牌派生自 `route_shutdown`，支持 60s 排空与即时 1-RTT 探测）。
+    fn accept_reverse_carrier(
+        &self,
+        carrier_index: u16,
+        mux: Arc<Multiplexer>,
+        ctrl: BoxedIo,
+        heartbeat_s: u32,
+        used_current_secret: bool,
+    ) -> bool {
+        if self.slot_cancel.is_cancelled() || self.target.connect_mode != PeerLinkMode::Reverse {
+            mux.shutdown_all();
+            return false;
+        }
+        let lane_idx = (carrier_index as usize) % self.lanes.len();
+        let lane = &self.lanes[lane_idx];
+        let dead = Arc::new(AtomicBool::new(false));
+        let keepalive_cancel = self.route_shutdown.child_token();
+        let (probe_tx, probe_rx) = mpsc::channel(8);
+        let cur_gen = self.secret_gen.load(Ordering::Acquire);
+        let carrier = Arc::new(ActiveCarrier {
+            mux: mux.clone(),
+            keepalive_cancel: keepalive_cancel.clone(),
+            dead: dead.clone(),
+            active_streams: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+            probe_tx,
+            used_current_secret,
+            secret_gen: cur_gen,
+        });
+        let old_carrier = {
+            let mut w = lane.active.write().unwrap();
+            if self.slot_cancel.is_cancelled() {
+                drop(w);
+                carrier.shutdown_immediately();
+                return false;
+            }
+            if !used_current_secret
+                && w.as_ref().is_some_and(|cur| {
+                    !cur.is_dead() && cur.used_current_secret && cur.secret_gen == cur_gen
+                })
+            {
+                drop(w);
+                carrier.shutdown_immediately();
+                return false;
+            }
+            w.replace(carrier)
+        };
+        if let Some(old) = old_carrier {
+            old.retire_gracefully(self.route_shutdown.clone());
+        }
+        self.record_success();
+
+        let rtt = self.ewma_rtt_us.clone();
+        let last_pong_ms = self.last_pong_ms.clone();
+        tokio::spawn(async move {
+            run_client_keepalive_with_probe(
+                ctrl,
+                heartbeat_s,
+                rtt,
+                last_pong_ms,
+                Some(probe_rx),
+                keepalive_cancel,
+            )
+            .await;
+            dead.store(true, Ordering::Release);
+            mux.shutdown_all();
+        });
+        true
     }
 
     fn lane_count(&self) -> usize {
@@ -242,10 +343,19 @@ impl PeerSlot {
                 .min_by_key(|(idx, _, load)| (*load, (*idx + k - rr) % k))
                 .cloned()
                 .unwrap();
-            if healthy.len() < k {
+            if self.target.connect_mode == PeerLinkMode::Forward && healthy.len() < k {
                 self.maybe_spawn_warmup();
             }
             return Ok((best_idx, best_carrier, false));
+        }
+
+        // 反向模式绝不主动拨号：无健康反向载体时立即报错，由上层触发切向下一个健康备出口
+        if self.target.connect_mode == PeerLinkMode::Reverse {
+            bail!(
+                "reverse peer {} ({}) not connected",
+                self.target.node_id,
+                self.target.peer_client_id
+            );
         }
 
         // 冷启动或全通道失效：先检查槽位级 500ms 单航班冷却，避免死节点在 500ms 窗内跨 k 条通道重复重拨
@@ -432,13 +542,16 @@ impl PeerSlot {
 
         let mux = rh_transport::connect(&cfg).await?;
         let mut mux_guard = MuxShutdownGuard::new(mux.clone());
-        let (ctrl, hb) = client_handshake(
+        let (cur_secret, _) = self.current_secrets();
+        let (ctrl, hb) = client_handshake_with_mode(
             &mux,
             self.tunnel_id,
             &self.client_id,
             carrier_index,
+            PeerLinkMode::Forward,
+            self.target.node_id,
             self.target.transport,
-            &self.target.auth_secret,
+            &cur_secret,
             cert_sink.as_ref(),
         )
         .await?;
@@ -447,12 +560,16 @@ impl PeerSlot {
         // 注意：保活令牌必须派生自 route_shutdown（而非 slot_cancel），
         // 这样 retire() 取消 slot_cancel 中止在途拨号时，存量活跃载体仍能完整走完 60s 优雅排空。
         let keepalive_cancel = self.route_shutdown.child_token();
+        let (probe_tx, probe_rx) = mpsc::channel(8);
         let carrier = Arc::new(ActiveCarrier {
             mux: mux.clone(),
             keepalive_cancel: keepalive_cancel.clone(),
             dead: dead.clone(),
             active_streams: Arc::new(AtomicUsize::new(0)),
             drain_notify: Arc::new(Notify::new()),
+            probe_tx,
+            used_current_secret: true,
+            secret_gen: self.secret_gen.load(Ordering::Acquire),
         });
         mux_guard.disarm();
 
@@ -462,7 +579,15 @@ impl PeerSlot {
         let rtt = self.ewma_rtt_us.clone();
         let last_pong_ms = self.last_pong_ms.clone();
         tokio::spawn(async move {
-            run_client_keepalive(ctrl, hb, rtt, last_pong_ms, keepalive_cancel).await;
+            run_client_keepalive_with_probe(
+                ctrl,
+                hb,
+                rtt,
+                last_pong_ms,
+                Some(probe_rx),
+                keepalive_cancel,
+            )
+            .await;
             dead2.store(true, Ordering::Release);
             mux2.shutdown_all();
         });
@@ -470,7 +595,7 @@ impl PeerSlot {
     }
 }
 
-async fn resolve_peer_addr(raw: &str) -> Result<SocketAddr> {
+pub(crate) async fn resolve_peer_addr(raw: &str) -> Result<SocketAddr> {
     if let Ok(a) = raw.parse::<SocketAddr>() {
         return Ok(a);
     }
@@ -503,7 +628,7 @@ fn is_valid_sni_dns_name(host: &str) -> bool {
     !last_label.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn extract_sni_host(raw: &str) -> String {
+pub(crate) fn extract_sni_host(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
         let inner = rest
@@ -533,18 +658,43 @@ struct RouteInner {
     tunnel_bucket: Option<Arc<TokenBucket>>,
 }
 
+/// 同步反向认证快速索引条目（供 `RelayIngressHub` 无 `.await` 亚微秒读取最新双密钥与 `peer_client_id`）。
+struct ReverseAuthEntry {
+    secrets: Arc<std::sync::RwLock<(String, String)>>,
+    peer_client_id: String,
+    slot: Arc<PeerSlot>,
+}
+
 /// 单条出向路由运行时句柄（由多条 `TunnelForwardSpec` 或 `Middle` 中继共享）。
 pub struct RouteHandle {
     client_id: String,
     shutdown: CancellationToken,
     inner: RwLock<RouteInner>,
+    reverse_index: std::sync::RwLock<HashMap<u64, ReverseAuthEntry>>,
     rr_cursor: AtomicUsize,
 }
 
 impl RouteHandle {
+    fn build_reverse_index(slots: &[Arc<PeerSlot>]) -> HashMap<u64, ReverseAuthEntry> {
+        let mut map = HashMap::new();
+        for s in slots {
+            if s.target.connect_mode == PeerLinkMode::Reverse {
+                map.insert(
+                    s.target.node_id,
+                    ReverseAuthEntry {
+                        secrets: s.secrets.clone(),
+                        peer_client_id: s.target.peer_client_id.clone(),
+                        slot: s.clone(),
+                    },
+                );
+            }
+        }
+        map
+    }
+
     pub fn new(client_id: String, spec: TunnelRouteSpec, shutdown: CancellationToken) -> Self {
         let tunnel_bucket = parse_bucket(spec.bandwidth_limit.as_deref(), spec.tunnel_id);
-        let slots = spec
+        let slots: Vec<Arc<PeerSlot>> = spec
             .peers
             .iter()
             .cloned()
@@ -557,6 +707,7 @@ impl RouteHandle {
                 ))
             })
             .collect();
+        let reverse_index = std::sync::RwLock::new(Self::build_reverse_index(&slots));
         Self {
             client_id,
             shutdown,
@@ -565,6 +716,7 @@ impl RouteHandle {
                 slots,
                 tunnel_bucket,
             }),
+            reverse_index,
             rr_cursor: AtomicUsize::new(0),
         }
     }
@@ -581,33 +733,82 @@ impl RouteHandle {
         self.inner.read().await.spec.use_compression
     }
 
-    /// 热更新路由：未变更 peer（含 `pool_carriers`）复用现有活跃载体；密钥/载体数变更或被移除 peer 优雅排空后关停。
+    /// 供 `RelayIngressHub` 反向握手同步查表（零 `.await` 亚微秒读取最新双密钥与预期 `client_id`）。
+    pub fn lookup_reverse_peer_auth_sync(&self, peer_node_id: u64) -> Option<PeerAuthLookup> {
+        let g = self.reverse_index.read().unwrap();
+        let entry = g.get(&peer_node_id)?;
+        let (auth_secret, auth_secret_old) = entry.secrets.read().unwrap().clone();
+        Some(PeerAuthLookup {
+            auth_secret,
+            auth_secret_old,
+            expected_client_id: Some(entry.peer_client_id.clone()),
+        })
+    }
+
+    /// 供 `RelayIngressHub` 将已完成反向认证的载体同步注入对应 `PeerSlot`。
+    pub fn accept_reverse_carrier_sync(
+        &self,
+        peer_node_id: u64,
+        carrier_index: u16,
+        mux: Arc<Multiplexer>,
+        ctrl: BoxedIo,
+        heartbeat_s: u32,
+        used_current_secret: bool,
+    ) -> bool {
+        let slot = {
+            let g = self.reverse_index.read().unwrap();
+            g.get(&peer_node_id).map(|e| e.slot.clone())
+        };
+        let Some(slot) = slot else {
+            mux.shutdown_all();
+            return false;
+        };
+        slot.accept_reverse_carrier(carrier_index, mux, ctrl, heartbeat_s, used_current_secret)
+    }
+
+    /// 返回当前路由下全部 `Reverse` 候选的下游 `node_id` 列表。
+    pub fn reverse_peer_node_ids_sync(&self) -> Vec<u64> {
+        self.reverse_index.read().unwrap().keys().copied().collect()
+    }
+
+    /// 热更新路由：
+    /// - `Forward` 槽位：按 `(node_id, Forward, addr, transport, auth_secret, pool_carriers)` 复用；
+    /// - `Reverse` 槽位：按 `(node_id, Reverse, transport, pool_carriers, peer_client_id)` 原地复用（忽略 `addr`
+    ///   并原地热更新双密钥槽 `(auth_secret, auth_secret_old)`，绝不在轮换密钥期间踢断存量反向载体）。
     pub async fn update(&self, new_spec: TunnelRouteSpec) {
         let new_bucket = parse_bucket(new_spec.bandwidth_limit.as_deref(), new_spec.tunnel_id);
         let retired: Vec<Arc<PeerSlot>> = {
             let mut g = self.inner.write().await;
-            let mut old_map: HashMap<(u64, String, u8, String, u16), Arc<PeerSlot>> =
-                HashMap::new();
-            for s in g.slots.drain(..) {
-                let key = (
-                    s.target.node_id,
-                    s.target.addr.clone(),
-                    s.target.transport as u8,
-                    s.target.auth_secret.clone(),
-                    s.target.pool_carriers.clamp(1, 4),
-                );
-                old_map.insert(key, s);
+            #[derive(Hash, PartialEq, Eq)]
+            enum SlotReuseKey {
+                Forward(u64, String, u8, String, u16),
+                Reverse(u64, u8, u16, String),
             }
-            let mut next_slots = Vec::with_capacity(new_spec.peers.len());
-            for p in &new_spec.peers {
-                let key = (
+            let make_key = |p: &PeerTarget| match p.connect_mode {
+                PeerLinkMode::Forward => SlotReuseKey::Forward(
                     p.node_id,
                     p.addr.clone(),
                     p.transport as u8,
                     p.auth_secret.clone(),
                     p.pool_carriers.clamp(1, 4),
-                );
-                if let Some(reused) = old_map.remove(&key) {
+                ),
+                PeerLinkMode::Reverse => SlotReuseKey::Reverse(
+                    p.node_id,
+                    p.transport as u8,
+                    p.pool_carriers.clamp(1, 4),
+                    p.peer_client_id.clone(),
+                ),
+            };
+            let mut old_map: HashMap<SlotReuseKey, Arc<PeerSlot>> = HashMap::new();
+            for s in g.slots.drain(..) {
+                old_map.insert(make_key(&s.target), s);
+            }
+            let mut next_slots = Vec::with_capacity(new_spec.peers.len());
+            for p in &new_spec.peers {
+                if let Some(reused) = old_map.remove(&make_key(p)) {
+                    if p.connect_mode == PeerLinkMode::Reverse {
+                        reused.update_secrets(p.auth_secret.clone(), p.auth_secret_old.clone());
+                    }
                     next_slots.push(reused);
                 } else {
                     next_slots.push(Arc::new(PeerSlot::new(
@@ -619,6 +820,7 @@ impl RouteHandle {
                 }
             }
             g.spec = new_spec;
+            *self.reverse_index.write().unwrap() = Self::build_reverse_index(&next_slots);
             g.slots = next_slots;
             g.tunnel_bucket = new_bucket;
             old_map.into_values().collect()
@@ -630,6 +832,7 @@ impl RouteHandle {
 
     /// 优雅排空所有载体（路由移除时调用）。
     pub async fn retire_all(&self) {
+        self.reverse_index.write().unwrap().clear();
         let slots: Vec<Arc<PeerSlot>> = {
             let mut g = self.inner.write().await;
             std::mem::take(&mut g.slots)
@@ -641,6 +844,7 @@ impl RouteHandle {
 
     /// 立即强制关停所有载体（致命拒绝 / 进程关闭时调用）。
     pub async fn shutdown_all_now(&self) {
+        self.reverse_index.write().unwrap().clear();
         let slots: Vec<Arc<PeerSlot>> = {
             let mut g = self.inner.write().await;
             std::mem::take(&mut g.slots)
@@ -806,9 +1010,75 @@ impl RouteHandle {
     }
 
     /// 针对该路由下全部下游候选并发执行一次真实连通性与 RTT 探测（供 `TUNNEL_DIAGNOSE` 使用）。
+    /// - `Forward` 候选：新建临时握手 + 1 次 `PEER_PING`/`PEER_PONG` 测真实单跳 1-RTT；
+    /// - `Reverse` 候选：通过健康反向载体的 `probe_tx` 触发即时 `PEER_PING`/`PEER_PONG` 测真实 1-RTT，
+    ///   `addr` 统一格式 `"reverse:<peer_client_id>"`；无健康载体回报 `ok: false`。
     pub async fn probe_peers(&self, timeout: Duration) -> Vec<ProbeHopResult> {
         let slots = self.inner.read().await.slots.clone();
         let futs = slots.into_iter().map(|slot| async move {
+            if slot.target.connect_mode == PeerLinkMode::Reverse {
+                let label = format!("reverse:{}", slot.target.peer_client_id);
+                let live_carrier = slot.lanes.iter().find_map(|l| {
+                    let g = l.active.read().unwrap();
+                    g.as_ref().filter(|c| !c.is_dead()).cloned()
+                });
+                let Some(carrier) = live_carrier else {
+                    return ProbeHopResult {
+                        node_id: slot.target.node_id,
+                        addr: label,
+                        ok: false,
+                        rtt_ms: None,
+                        handshake_ms: None,
+                        error: Some("reverse peer not connected".into()),
+                    };
+                };
+                let (tx, rx) = oneshot::channel();
+                if carrier.probe_tx.try_send(tx).is_err() {
+                    return ProbeHopResult {
+                        node_id: slot.target.node_id,
+                        addr: label,
+                        ok: false,
+                        rtt_ms: None,
+                        handshake_ms: None,
+                        error: Some("reverse probe queue busy or closed".into()),
+                    };
+                }
+                return match tokio::time::timeout(timeout, rx).await {
+                    Ok(Ok(Ok(rtt_ms))) => ProbeHopResult {
+                        node_id: slot.target.node_id,
+                        addr: label,
+                        ok: true,
+                        rtt_ms: Some(rtt_ms),
+                        handshake_ms: None,
+                        error: None,
+                    },
+                    Ok(Ok(Err(e))) => ProbeHopResult {
+                        node_id: slot.target.node_id,
+                        addr: label,
+                        ok: false,
+                        rtt_ms: None,
+                        handshake_ms: None,
+                        error: Some(e),
+                    },
+                    Ok(Err(_)) => ProbeHopResult {
+                        node_id: slot.target.node_id,
+                        addr: label,
+                        ok: false,
+                        rtt_ms: None,
+                        handshake_ms: None,
+                        error: Some("reverse carrier closed during probe".into()),
+                    },
+                    Err(_) => ProbeHopResult {
+                        node_id: slot.target.node_id,
+                        addr: label,
+                        ok: false,
+                        rtt_ms: None,
+                        handshake_ms: None,
+                        error: Some("reverse probe timeout".into()),
+                    },
+                };
+            }
+
             let started = Instant::now();
             // 始终执行一次真实网络探测（新建临时握手测 RTT，不因缓存旧载体而误报健康）
             let probe_fut = async {
@@ -836,13 +1106,16 @@ impl RouteHandle {
                 };
                 let mux = rh_transport::connect(&cfg).await?;
                 let _guard = MuxShutdownGuard::new(mux.clone());
-                let (mut ctrl, _) = client_handshake(
+                let (cur_secret, _) = slot.current_secrets();
+                let (mut ctrl, _) = client_handshake_with_mode(
                     &mux,
                     slot.tunnel_id,
                     &slot.client_id,
                     0,
+                    PeerLinkMode::Forward,
+                    slot.target.node_id,
                     slot.target.transport,
-                    &slot.target.auth_secret,
+                    &cur_secret,
                     cert_sink.as_ref(),
                 )
                 .await?;
@@ -992,6 +1265,9 @@ mod tests {
                         transport: TunnelTransport::Tls,
                         auth_secret: sec.clone(),
                         pool_carriers: 1,
+                        connect_mode: PeerLinkMode::Forward,
+                        auth_secret_old: String::new(),
+                        peer_client_id: String::new(),
                     },
                     PeerTarget {
                         node_id: 102,
@@ -999,8 +1275,12 @@ mod tests {
                         transport: TunnelTransport::Tls,
                         auth_secret: sec,
                         pool_carriers: 1,
+                        connect_mode: PeerLinkMode::Forward,
+                        auth_secret_old: String::new(),
+                        peer_client_id: String::new(),
                     },
                 ],
+                reverse_listen: None,
             },
             CancellationToken::new(),
         );
@@ -1147,7 +1427,11 @@ mod tests {
                     transport: TunnelTransport::Tcp,
                     auth_secret: sec,
                     pool_carriers: 2,
+                    connect_mode: PeerLinkMode::Forward,
+                    auth_secret_old: String::new(),
+                    peer_client_id: String::new(),
                 }],
+                reverse_listen: None,
             },
             CancellationToken::new(),
         );
@@ -1301,6 +1585,9 @@ mod tests {
                 transport: TunnelTransport::Tcp,
                 auth_secret: "f".repeat(64),
                 pool_carriers: 2,
+                connect_mode: PeerLinkMode::Forward,
+                auth_secret_old: String::new(),
+                peer_client_id: String::new(),
             },
             shutdown.clone(),
         ));
@@ -1331,6 +1618,124 @@ mod tests {
                 "退役槽位不得残留已入槽载体"
             );
         }
+        shutdown.cancel();
+    }
+
+    async fn loopback_mux_pair() -> (Arc<Multiplexer>, BoxedIo, Arc<Multiplexer>, BoxedIo) {
+        let srv_cfg = rh_transport::ServerTransportConfig {
+            protocol: rh_transport::Protocol::Tcp,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            multiplex: true,
+            tls: rh_transport::TlsServerOptions::default(),
+            alpn: vec![rh_transport::DEFAULT_ALPN.to_string()],
+        };
+        let mut ln = rh_transport::listen(&srv_cfg, Arc::new(AtomicUsize::new(16)))
+            .await
+            .unwrap();
+        let addr = ln.local_addr;
+        let cli_cfg = ClientTransportConfig {
+            protocol: rh_transport::Protocol::Tcp,
+            server_addr: addr,
+            multiplex: true,
+            tls: TlsClientOptions::default(),
+            alpn: vec![rh_transport::DEFAULT_ALPN.to_string()],
+            connect_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let (srv_inc, cli_mux) =
+            tokio::try_join!(ln.accept(), rh_transport::connect(&cli_cfg)).unwrap();
+        let (srv_ctrl, cli_ctrl) =
+            tokio::try_join!(srv_inc.mux.accept(), cli_mux.open_stream()).unwrap();
+        (srv_inc.mux, srv_ctrl, cli_mux, cli_ctrl)
+    }
+
+    #[tokio::test]
+    async fn reverse_carrier_index_mod_bounds_and_rejects_stale_secret_overwrite() {
+        let shutdown = CancellationToken::new();
+        let sec_old = "1".repeat(64);
+        let sec_new = "2".repeat(64);
+        let route = RouteHandle::new(
+            "entry-rev".into(),
+            TunnelRouteSpec {
+                id: 77,
+                tunnel_id: 77,
+                enabled: true,
+                strategy: RouteStrategy::Fifo,
+                fail_timeout_s: 60,
+                max_fails: 1,
+                retries: 0,
+                use_compression: false,
+                bandwidth_limit: None,
+                peers: vec![PeerTarget {
+                    node_id: 501,
+                    addr: String::new(),
+                    transport: TunnelTransport::Tcp,
+                    auth_secret: sec_new.clone(),
+                    pool_carriers: 2,
+                    connect_mode: PeerLinkMode::Reverse,
+                    auth_secret_old: sec_old.clone(),
+                    peer_client_id: "exit-rev".into(),
+                }],
+                reverse_listen: None,
+            },
+            shutdown.clone(),
+        );
+
+        // 1. carrier_index = u16::MAX 应对 lanes.len()=2 取模落到 lane 1，不越界 panic
+        let (mux_new, ctrl_new, peer_new, _peer_ctrl_new) = loopback_mux_pair().await;
+        assert!(route.accept_reverse_carrier_sync(501, u16::MAX, mux_new, ctrl_new, 30, true));
+
+        // 2. 同一槽位若到达使用旧密钥的在途连接，不得覆盖已就绪的当前密钥健康载体
+        let (mux_stale, ctrl_stale, peer_stale, _peer_ctrl_stale) = loopback_mux_pair().await;
+        assert!(!route.accept_reverse_carrier_sync(
+            501,
+            u16::MAX,
+            mux_stale,
+            ctrl_stale,
+            30,
+            false
+        ));
+
+        // 3. 确认 lane 1 仍持有当前密钥载体
+        {
+            let slot = route.inner.read().await.slots[0].clone();
+            let active = slot.lanes[1].active.read().unwrap().clone().unwrap();
+            assert!(active.used_current_secret);
+            assert!(!active.is_dead());
+        }
+
+        // 4. 轮换密钥后（secret_gen 递增），新旧连接均按新代次裁决；新密钥连接可平滑替换
+        route
+            .update(TunnelRouteSpec {
+                id: 77,
+                tunnel_id: 77,
+                enabled: true,
+                strategy: RouteStrategy::Fifo,
+                fail_timeout_s: 60,
+                max_fails: 1,
+                retries: 0,
+                use_compression: false,
+                bandwidth_limit: None,
+                peers: vec![PeerTarget {
+                    node_id: 501,
+                    addr: String::new(),
+                    transport: TunnelTransport::Tcp,
+                    auth_secret: "3".repeat(64),
+                    pool_carriers: 2,
+                    connect_mode: PeerLinkMode::Reverse,
+                    auth_secret_old: sec_new,
+                    peer_client_id: "exit-rev".into(),
+                }],
+                reverse_listen: None,
+            })
+            .await;
+        let (mux_rot, ctrl_rot, peer_rot, _peer_ctrl_rot) = loopback_mux_pair().await;
+        assert!(route.accept_reverse_carrier_sync(501, 1, mux_rot, ctrl_rot, 30, true));
+
+        route.shutdown_all_now().await;
+        peer_new.shutdown_all();
+        peer_stale.shutdown_all();
+        peer_rot.shutdown_all();
         shutdown.cancel();
     }
 }

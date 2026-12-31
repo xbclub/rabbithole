@@ -21,12 +21,14 @@ pub use proxy::{
     ProxyTransport, StcpProxyConfig, SudpProxyConfig, TcpMuxProxyConfig, UdpProxyConfig,
 };
 pub use tunnel::{
-    ForwardProto, ForwardTrafficDelta, PeerAuth, PeerAuthAck, PeerCert, PeerChallenge, PeerHello,
-    PeerOpenStream, PeerPing, PeerPong, PeerTarget, ProbeHopResult, RelayListenerSpec,
-    RouteStrategy, StreamProto, TunnelDiagnose, TunnelForwardSpec, TunnelNodeRole,
-    TunnelProbeReport, TunnelRouteSpec, TunnelTrafficReport, TunnelTransport,
-    CAPABILITY_DIRECT_TUNNEL, DEFAULT_HOP_TTL, ENTITY_RELAY_LISTENER, ENTITY_TUNNEL_FORWARD,
-    ENTITY_TUNNEL_ROUTE, PEER_PROTOCOL_VERSION,
+    ForwardProto, ForwardTrafficDelta, NodeRelaySpec, PeerAuth, PeerAuthAck, PeerCert,
+    PeerChallenge, PeerHello, PeerLinkMode, PeerOpenStream, PeerPing, PeerPong, PeerTarget,
+    ProbeHopResult, RelayListenerSpec, ReverseDialSpec, ReverseListenConfig, RouteStrategy,
+    StreamProto, TunnelDiagnose, TunnelForwardSpec, TunnelNodeRole, TunnelProbeReport,
+    TunnelRouteSpec, TunnelTrafficReport, TunnelTransport, CAPABILITY_DIRECT_TUNNEL,
+    CAPABILITY_REVERSE_SHARED_RELAY, DEFAULT_HOP_TTL, ENTITY_NODE_RELAY, ENTITY_RELAY_LISTENER,
+    ENTITY_REVERSE_DIAL, ENTITY_TUNNEL_FORWARD, ENTITY_TUNNEL_ROUTE, NODE_RELAY_ENTITY_ID,
+    PEER_PROTOCOL_VERSION,
 };
 pub use visitor::{VisitorKind, VisitorSpec};
 

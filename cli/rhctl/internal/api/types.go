@@ -19,6 +19,11 @@ type CreateClientReq struct {
 	PortRange          *string `json:"port_range,omitempty"`
 	PortAllocMode      *string `json:"port_alloc_mode,omitempty"`
 	AllowPrivateEgress *bool   `json:"allow_private_egress,omitempty"`
+	RelayEnabled       *bool   `json:"relay_enabled,omitempty"`
+	RelayListenIP      *string `json:"relay_listen_ip,omitempty"`
+	RelayPort          *uint16 `json:"relay_port,omitempty"`
+	RelayProtocol      *string `json:"relay_protocol,omitempty"`
+	RelayExternalAddr  *string `json:"relay_external_addr,omitempty"`
 }
 
 // UpdateClientReq 对齐 api.rs UpdateClientReq:全部可选,nil = 不修改。
@@ -39,18 +44,24 @@ type UpdateClientReq struct {
 	PortRange          *string `json:"port_range,omitempty"`
 	PortAllocMode      *string `json:"port_alloc_mode,omitempty"`
 	AllowPrivateEgress *bool   `json:"allow_private_egress,omitempty"`
+	RelayEnabled       *bool   `json:"relay_enabled,omitempty"`
+	RelayListenIP      *string `json:"relay_listen_ip,omitempty"`
+	RelayPort          *uint16 `json:"relay_port,omitempty"`
+	RelayProtocol      *string `json:"relay_protocol,omitempty"`
+	RelayExternalAddr  *string `json:"relay_external_addr,omitempty"`
 }
 
 // TunnelNodeInput 对齐 api.rs direct_tunnel::TunnelNodeInput。
 type TunnelNodeInput struct {
-	ClientID   string `json:"client_id"`
-	Role       string `json:"role"`
-	HopIndex   int64  `json:"hop_index"`
-	ListenPort uint16 `json:"listen_port,omitempty"`
-	ConnectIP  string `json:"connect_ip,omitempty"`
-	Protocol   string `json:"protocol,omitempty"`
-	Strategy   string `json:"strategy,omitempty"`
-	Priority   int64  `json:"priority,omitempty"`
+	ClientID    string `json:"client_id"`
+	Role        string `json:"role"`
+	HopIndex    int64  `json:"hop_index"`
+	ListenPort  uint16 `json:"listen_port,omitempty"`
+	ConnectIP   string `json:"connect_ip,omitempty"`
+	Protocol    string `json:"protocol,omitempty"`
+	Strategy    string `json:"strategy,omitempty"`
+	Priority    int64  `json:"priority,omitempty"`
+	ConnectMode string `json:"connect_mode,omitempty"`
 }
 
 // UpsertDirectTunnelReq 对齐 api.rs direct_tunnel::UpsertTunnelReq。

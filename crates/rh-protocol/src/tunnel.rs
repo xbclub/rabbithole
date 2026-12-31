@@ -10,11 +10,19 @@ use serde::{Deserialize, Serialize};
 /// 客户端在 `Hello.capabilities` 中声明支持直连隧道的能力标识。
 pub const CAPABILITY_DIRECT_TUNNEL: &str = "direct_tunnel";
 
-/// 三类新增同步实体在 `SyncEntity` / `ServiceRemove.entity_type` / `ApplyResult.entity`
+/// 客户端在 `Hello.capabilities` 中声明支持按跳反向建链与节点级共享中继口（1B + 2B）的能力标识。
+pub const CAPABILITY_REVERSE_SHARED_RELAY: &str = "reverse_shared_relay";
+
+/// 五类直连隧道同步实体在 `SyncEntity` / `ServiceRemove.entity_type` / `ApplyResult.entity`
 /// 三处完全统一的字面量常量。
 pub const ENTITY_RELAY_LISTENER: &str = "relay_listener";
 pub const ENTITY_TUNNEL_ROUTE: &str = "tunnel_route";
 pub const ENTITY_TUNNEL_FORWARD: &str = "tunnel_forward";
+pub const ENTITY_NODE_RELAY: &str = "node_relay";
+pub const ENTITY_REVERSE_DIAL: &str = "reverse_dial";
+
+/// 节点级共享中继监听器的固定单实例实体 ID（每客户端至多 1 个）。
+pub const NODE_RELAY_ENTITY_ID: u64 = 1;
 
 /// 多跳转发最大跳数（亦为 `PeerOpenStream.hop_ttl` 默认初值与入站钳制上限）。
 pub const DEFAULT_HOP_TTL: u8 = 8;
@@ -23,7 +31,7 @@ pub const DEFAULT_HOP_TTL: u8 = 8;
 pub const PEER_PROTOCOL_VERSION: u8 = 1;
 
 /// 直连隧道传输载体（默认 `Tls`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TunnelTransport {
     #[default]
@@ -159,9 +167,35 @@ pub enum StreamProto {
     Udp,
 }
 
+/// 直连隧道单跳建链方向（`Forward` = 上游主动拨下游；`Reverse` = 下游主动反向拨上游）。
+/// 默认 `Forward`，保证与 `v0.10.x` 老客户端线格式完全兼容。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerLinkMode {
+    #[default]
+    Forward,
+    Reverse,
+}
+
 // ============ 控制面下发实体（S → C） ============
 
-/// 出口 / 中转客户端：监听上游加密多路复用载体。
+/// 节点级共享中继口配置（每客户端至多 1 个，固定 `id = NODE_RELAY_ENTITY_ID`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRelaySpec {
+    #[serde(default = "default_node_relay_id")]
+    pub id: u64,
+    pub enabled: bool,
+    pub listen_addr: String,
+    pub listen_port: u16,
+    #[serde(default)]
+    pub transport: TunnelTransport,
+}
+
+fn default_node_relay_id() -> u64 {
+    NODE_RELAY_ENTITY_ID
+}
+
+/// 出口 / 中转客户端：监听上游加密多路复用载体（或向本机共享中继口注册绑定）。
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayListenerSpec {
     pub id: u64,
@@ -179,6 +213,9 @@ pub struct RelayListenerSpec {
     pub allow_private_targets: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_route_id: Option<u64>,
+    /// 是否复用本节点共享中继口（true 时不单独 bind 端口，仅在 `RelayIngressHub` 注册绑定）。
+    #[serde(default)]
+    pub use_shared_relay: bool,
 }
 
 impl std::fmt::Debug for RelayListenerSpec {
@@ -209,8 +246,22 @@ impl std::fmt::Debug for RelayListenerSpec {
             )
             .field("allow_private_targets", &self.allow_private_targets)
             .field("next_route_id", &self.next_route_id)
+            .field("use_shared_relay", &self.use_shared_relay)
             .finish()
     }
+}
+
+/// 上游出向路由在存在反向下一跳时的接收监听端点配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReverseListenConfig {
+    #[serde(default)]
+    pub use_shared_relay: bool,
+    #[serde(default)]
+    pub listen_addr: String,
+    #[serde(default)]
+    pub listen_port: u16,
+    #[serde(default)]
+    pub transport: TunnelTransport,
 }
 
 /// 入口 / 中转客户端：指向下一跳的候选端点池与隧道级限速。
@@ -232,6 +283,9 @@ pub struct TunnelRouteSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bandwidth_limit: Option<String>,
     pub peers: Vec<PeerTarget>,
+    /// 当 `peers` 包含至少一个 `Reverse` 候选时，描述本端接收反向载体的监听端点配置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverse_listen: Option<ReverseListenConfig>,
 }
 
 fn default_fail_timeout_s() -> u64 {
@@ -242,17 +296,27 @@ fn default_max_fails() -> u32 {
     1
 }
 
-/// 下一跳候选端点。
+/// 下一跳候选端点（正向拨号目标或反向注册槽位）。
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerTarget {
     pub node_id: u64,
+    /// 正向模式为对端拨号地址 `"host:port"`；反向模式在 `TunnelRouteSpec.peers` 中为空串 `""`。
     pub addr: String,
     #[serde(default)]
     pub transport: TunnelTransport,
     pub auth_secret: String,
-    /// 保留字段：v0.10.0 仅支持 0/1（单载体），多载体池留作后续迭代。
+    /// 并发物理载体数（客户端按 `clamp(1, 4)` 归一化；TCP 系默认 2、QUIC/KCP 默认 1）。
     #[serde(default)]
     pub pool_carriers: u16,
+    /// 本候选的建链方向（默认 `Forward`）。
+    #[serde(default)]
+    pub connect_mode: PeerLinkMode,
+    /// 反向模式下上游监听方在 60s 密钥轮换宽限期内接受的旧密钥。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_secret_old: String,
+    /// 反向模式下允许注册到该槽位的下游 `client_id`（用于常量时间身份校验与诊断标识）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub peer_client_id: String,
 }
 
 impl std::fmt::Debug for PeerTarget {
@@ -269,9 +333,35 @@ impl std::fmt::Debug for PeerTarget {
                     "[REDACTED]"
                 },
             )
+            .field(
+                "auth_secret_old",
+                &if self.auth_secret_old.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
             .field("pool_carriers", &self.pool_carriers)
+            .field("connect_mode", &self.connect_mode)
+            .field("peer_client_id", &self.peer_client_id)
             .finish()
     }
+}
+
+/// NAT 出口 / 中转客户端：主动反向拨号上一跳监听端点并承接上游发起的业务流。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReverseDialSpec {
+    /// 对应 `direct_tunnel_nodes.id`（亦为反向握手 `PeerHello.node_id` 唯一身份值）。
+    pub id: u64,
+    pub tunnel_id: u64,
+    pub role: TunnelNodeRole,
+    pub enabled: bool,
+    #[serde(default)]
+    pub allow_private_targets: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_route_id: Option<u64>,
+    /// 上一跳（`hop - 1`）的全部可达监听端点（支持多入口 / 多上游中转）。
+    pub upstreams: Vec<PeerTarget>,
 }
 
 /// 入口客户端：业务端口监听 + 规则级限速与并发上限。
@@ -366,6 +456,13 @@ pub struct PeerHello {
     pub client_id: String,
     #[serde(default)]
     pub carrier_index: u16,
+    /// 建链模式（`Forward` = 上游拨下游；`Reverse` = 下游反向拨上游）。缺省 `Forward` 兼容 `v0.10.x`。
+    #[serde(default)]
+    pub mode: PeerLinkMode,
+    /// 目标绑定节点 ID：`Forward` 为下游监听节点 `id`（老客户端缺省 `0`）；
+    /// `Reverse` 恒为发起拨号的下游节点 `id`（`ReverseDialSpec.id`，严禁填上游 `node_id`）。
+    #[serde(default)]
+    pub node_id: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -479,6 +576,7 @@ mod tests {
             auth_secret_old: old_secret.into(),
             allow_private_targets: false,
             next_route_id: None,
+            use_shared_relay: false,
         };
         let dbg = format!("{rl:?}");
         assert!(!dbg.contains(secret));
@@ -490,10 +588,34 @@ mod tests {
             addr: "1.2.3.4:20000".into(),
             transport: TunnelTransport::Tls,
             auth_secret: secret.into(),
-            pool_carriers: 1,
+            pool_carriers: 2,
+            connect_mode: PeerLinkMode::Reverse,
+            auth_secret_old: old_secret.into(),
+            peer_client_id: "exit-nat".into(),
         };
         let pt_dbg = format!("{pt:?}");
         assert!(!pt_dbg.contains(secret));
+        assert!(!pt_dbg.contains(old_secret));
         assert!(pt_dbg.contains("[REDACTED]"));
+
+        let rd = ReverseDialSpec {
+            id: 9,
+            tunnel_id: 2,
+            role: TunnelNodeRole::Exit,
+            enabled: true,
+            allow_private_targets: true,
+            next_route_id: None,
+            upstreams: vec![pt],
+        };
+        let rd_dbg = format!("{rd:?}");
+        assert!(!rd_dbg.contains(secret));
+        assert!(!rd_dbg.contains(old_secret));
+        assert!(rd_dbg.contains("[REDACTED]"));
+
+        // 老版本 PeerHello 缺省 mode / node_id 反序列化兼容
+        let legacy = r#"{"tunnel_id":9,"version":1,"client_id":"c1","carrier_index":0}"#;
+        let parsed: PeerHello = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.mode, PeerLinkMode::Forward);
+        assert_eq!(parsed.node_id, 0);
     }
 }

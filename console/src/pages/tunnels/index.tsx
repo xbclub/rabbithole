@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   ChevronDown,
   Globe,
@@ -84,9 +85,11 @@ import { Switch } from '@/components/ui/switch';
 import { DirectForwardSheet } from '@/features/direct-tunnel/forward-sheet';
 import {
   MAX_MIDDLE_HOPS,
+  deriveHopDirectionPreview,
   formatBindEndpoint,
   formatNodeEndpointLabel,
   intersectEntryPortRanges,
+  joinConnectEndpoint,
   normalizeChain,
   splitConnectEndpoint,
   summarizeDiagnoseByEntry,
@@ -117,6 +120,12 @@ const STRATEGY_OPTIONS = [
   { value: 'best_rtt', label: '最低延迟' },
 ] as const;
 
+const CONNECT_MODE_OPTIONS = [
+  { value: 'auto', label: '自动推导 (auto)' },
+  { value: 'forward', label: '上游连本节点 (forward)' },
+  { value: 'reverse', label: '本节点反连上游 (reverse)' },
+] as const;
+
 let nodeSeq = 1;
 let hopGroupSeq = 100;
 
@@ -139,6 +148,7 @@ function makeFormNode(
     protocol: '',
     strategy: 'fifo',
     priority: 100,
+    connect_mode: role === 'entry' ? 'forward' : 'auto',
   };
 }
 
@@ -374,6 +384,12 @@ export default function DirectTunnelsPage({
       if (Boolean(n.protocol) || n.priority !== 100) {
         expanded[key] = true;
       }
+      const cm =
+        role === 'entry'
+          ? 'forward'
+          : n.connect_mode === 'reverse' || n.connect_mode === 'auto'
+            ? n.connect_mode
+            : 'forward';
       return {
         _key: key,
         hopGroup: group,
@@ -388,6 +404,7 @@ export default function DirectTunnelsPage({
         protocol: n.protocol,
         strategy: n.strategy,
         priority: n.priority,
+        connect_mode: cm,
       };
     });
     setExpandedNodes(expanded);
@@ -511,6 +528,107 @@ export default function DirectTunnelsPage({
   }, [middleNodes]);
 
   const showEntryStrategy = exitNodes.length > 1 || middleNodes.length > 1;
+
+  // 按跳层计算每个非入口节点的方向与共享中继口预览，并推导各跳是否需要反向监听
+  const hopPreviews = useMemo(() => {
+    const groupOrder: number[] = [];
+    for (const m of middleNodes) {
+      if (!groupOrder.includes(m.hopGroup)) groupOrder.push(m.hopGroup);
+    }
+    const tiers: TunnelFormNode[][] = [
+      entryNodes,
+      ...groupOrder.map((g) => middleNodes.filter((m) => m.hopGroup === g)),
+      exitNodes,
+    ];
+    const previewByKey = new Map<
+      string,
+      ReturnType<typeof deriveHopDirectionPreview> & {
+        hasReverseDownstream: boolean;
+        reverseDownstreamProto: string;
+        effectiveProto: string;
+      }
+    >();
+    const tierHasReverseDownstream = new Map<number, string>();
+
+    const connectIpOf = (n: TunnelFormNode): string => {
+      if (n.accessMode !== 'mapped') return '';
+      return joinConnectEndpoint(n.extHost, n.extPort).value;
+    };
+
+    for (let tIdx = 1; tIdx < tiers.length; tIdx++) {
+      const upstream = tiers[tIdx - 1].map((u) => ({
+        client: clientById.get(u.client_id),
+        connectIp: connectIpOf(u),
+      }));
+      for (const n of tiers[tIdx]) {
+        const effProto = (n.protocol || protocol || 'tls').toLowerCase();
+        const prev = deriveHopDirectionPreview({
+          connectMode: n.connect_mode,
+          downstreamClient: clientById.get(n.client_id),
+          downstreamConnectIp: connectIpOf(n),
+          upstreamNodes: upstream,
+          effectiveProtocol: effProto,
+          ipPreference: ipPref,
+        });
+        // 仅当下游明确为反向或 auto 推导为 reverse 时，才将上一跳标记为反向监听方（已推导为 forward 的 auto 不误标）
+        if (prev.direction === 'reverse' || n.connect_mode === 'reverse') {
+          tierHasReverseDownstream.set(tIdx - 1, effProto);
+        }
+        previewByKey.set(n._key, {
+          ...prev,
+          hasReverseDownstream: false,
+          reverseDownstreamProto: '',
+          effectiveProto: effProto,
+        });
+      }
+    }
+
+    for (let tIdx = 1; tIdx < tiers.length - 1; tIdx++) {
+      const revProto = tierHasReverseDownstream.get(tIdx) ?? '';
+      if (revProto) {
+        for (const n of tiers[tIdx]) {
+          const cur = previewByKey.get(n._key);
+          if (cur) {
+            cur.hasReverseDownstream = true;
+            cur.reverseDownstreamProto = revProto;
+          }
+        }
+      }
+    }
+
+    const hop1Nodes = tiers[1] ?? [];
+    const hop1AllowsReverse = hop1Nodes.some(
+      (n) => n.connect_mode === 'reverse' || n.connect_mode === 'auto',
+    );
+    // hop1Proto 优先取 hop 1 中确定反向（其次 auto）节点的有效协议，避免混向跳层误取正向首节点协议
+    const hop1RevNode =
+      hop1Nodes.find(
+        (n) => previewByKey.get(n._key)?.direction === 'reverse' || n.connect_mode === 'reverse',
+      ) ?? hop1Nodes.find((n) => n.connect_mode === 'auto');
+    const hop1Proto = (hop1RevNode?.protocol || protocol || 'tls').toLowerCase();
+    const hop1HasResolvedReverse = tierHasReverseDownstream.has(0);
+    const hasReverseExit = exitNodes.some((ex) => {
+      const p = previewByKey.get(ex._key);
+      return p?.direction === 'reverse' || ex.connect_mode === 'reverse';
+    });
+    const reverseExitNeedsPrivateHint =
+      hasReverseExit &&
+      (!allowPrivateTargets ||
+        exitNodes.some((ex) => {
+          const p = previewByKey.get(ex._key);
+          if (p?.direction !== 'reverse' && ex.connect_mode !== 'reverse') return false;
+          const c = clientById.get(ex.client_id);
+          return Boolean(c && !c.allow_private_egress);
+        }));
+
+    return {
+      previewByKey,
+      hop1AllowsReverse,
+      hop1HasResolvedReverse,
+      hop1Proto,
+      reverseExitNeedsPrivateHint,
+    };
+  }, [entryNodes, middleNodes, exitNodes, clientById, protocol, ipPref, allowPrivateTargets]);
 
   const entryPortCheck = useMemo(() => {
     if (entryNodes.length <= 1) return null;
@@ -719,6 +837,28 @@ export default function DirectTunnelsPage({
   function renderRelayNodeCard(node: TunnelFormNode, badgeLabel: string, removable: boolean) {
     const selectedClient = clientById.get(node.client_id);
     const advOpen = Boolean(expandedNodes[node._key]);
+    const preview = hopPreviews.previewByKey.get(node._key);
+    const effectiveDir = preview?.direction ?? 'forward';
+    const isForwardListener = effectiveDir === 'forward';
+    const isReverseListener = Boolean(preview?.hasReverseDownstream);
+    const effProto = (node.protocol || protocol || 'tls').toLowerCase();
+    const matchesFwdShared = Boolean(
+      isForwardListener &&
+        selectedClient?.relay_enabled &&
+        selectedClient.relay_port &&
+        selectedClient.relay_port > 0 &&
+        (selectedClient.relay_protocol || 'tls').toLowerCase() === effProto,
+    );
+    const matchesRevShared = Boolean(
+      isReverseListener &&
+        selectedClient?.relay_enabled &&
+        selectedClient.relay_port &&
+        selectedClient.relay_port > 0 &&
+        (selectedClient.relay_protocol || 'tls').toLowerCase() ===
+          (preview?.reverseDownstreamProto || effProto),
+    );
+    const needsDedicatedPort =
+      (isForwardListener && !matchesFwdShared) || (isReverseListener && !matchesRevShared);
     const localPortStr = node.listen_port && node.listen_port > 0 ? `:${node.listen_port}` : ':自动分配';
     const previewHost = node.extHost.trim().replace(/^\[+|\]+$/g, '');
     const previewHostFmt = previewHost.includes(':') ? `[${previewHost}]` : previewHost;
@@ -730,7 +870,7 @@ export default function DirectTunnelsPage({
         className="space-y-3 rounded-xl border border-border/80 bg-card/70 p-3.5 shadow-2xs"
       >
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Badge
               variant="outline"
               className={cn(
@@ -742,6 +882,22 @@ export default function DirectTunnelsPage({
             >
               {badgeLabel}
             </Badge>
+            {matchesFwdShared || matchesRevShared ? (
+              <Badge
+                variant="outline"
+                className="border-primary/35 bg-primary/10 text-[11px] font-medium text-primary"
+              >
+                复用节点共享中继口 :{selectedClient?.relay_port}
+              </Badge>
+            ) : null}
+            {effectiveDir === 'reverse' ? (
+              <Badge
+                variant="outline"
+                className="border-sky-500/35 bg-sky-500/10 text-[11px] font-medium text-sky-600 dark:text-sky-400"
+              >
+                反向回连上一跳
+              </Badge>
+            ) : null}
             {selectedClient ? (
               <span className="text-xs text-muted-foreground">
                 节点地址: <Mono>{clientIpHint(selectedClient)}</Mono>
@@ -776,7 +932,12 @@ export default function DirectTunnelsPage({
           </div>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-[1fr_140px]">
+        <div
+          className={cn(
+            'grid gap-3',
+            needsDedicatedPort ? 'sm:grid-cols-[1fr_170px_130px]' : 'sm:grid-cols-[1fr_190px]',
+          )}
+        >
           <div className="space-y-1.5">
             <Label className="text-xs">选择节点</Label>
             <Select
@@ -792,6 +953,7 @@ export default function DirectTunnelsPage({
                   return (
                     <SelectItem key={c.id} value={c.id} disabled={taken}>
                       {c.name}（{c.online ? '在线' : '离线'} · {clientIpHint(c)}
+                      {c.relay_enabled && c.relay_port ? ` · 共享:${c.relay_port}` : ''}
                       {taken ? ' · 已选' : ''}）
                     </SelectItem>
                   );
@@ -800,106 +962,186 @@ export default function DirectTunnelsPage({
             </Select>
           </div>
           <div className="space-y-1.5">
-            <Label className="text-xs">本机监听端口</Label>
-            <Input
-              type="number"
-              min={0}
-              max={65535}
-              value={node.listen_port && node.listen_port > 0 ? String(node.listen_port) : ''}
-              onChange={(e) => {
-                const raw = e.target.value.trim();
-                const parsed = raw === '' ? 0 : Number(raw);
+            <Label className="text-xs">建链方向</Label>
+            <Select
+              value={node.connect_mode || 'auto'}
+              onValueChange={(v) =>
                 updateFormNode(node._key, {
-                  listen_port: Number.isNaN(parsed) ? 0 : Math.max(0, Math.min(65535, parsed)),
-                });
-              }}
-              placeholder="留空自动分配"
-            />
+                  connect_mode:
+                    v === 'reverse' || v === 'forward' || v === 'auto' ? v : 'auto',
+                })
+              }
+            >
+              <SelectTrigger className="w-full" aria-label={`${badgeLabel} 建链方向`}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {CONNECT_MODE_OPTIONS.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
-        </div>
-
-        {/* 接入方式分段切换：直连节点自身 IP vs 经外部端口映射 / 自定义地址接入 */}
-        <div className="space-y-2 rounded-lg border border-border/70 bg-muted/25 p-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-medium text-muted-foreground">上游如何连接该节点</span>
-            <div className="inline-flex rounded-lg border border-border/80 bg-background/80 p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() =>
+          {needsDedicatedPort ? (
+            <div className="space-y-1.5">
+              <Label className="text-xs">本机监听端口</Label>
+              <Input
+                type="number"
+                min={0}
+                max={65535}
+                value={node.listen_port && node.listen_port > 0 ? String(node.listen_port) : ''}
+                onChange={(e) => {
+                  const raw = e.target.value.trim();
+                  const parsed = raw === '' ? 0 : Number(raw);
                   updateFormNode(node._key, {
-                    accessMode: 'direct',
-                    extHost: '',
-                    extPort: '',
-                    connect_ip: '',
-                  })
-                }
-                className={cn(
-                  'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
-                  node.accessMode === 'direct'
-                    ? 'bg-primary text-primary-foreground shadow-2xs'
-                    : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                直连节点自身 IP
-              </button>
-              <button
-                type="button"
-                onClick={() => updateFormNode(node._key, { accessMode: 'mapped' })}
-                className={cn(
-                  'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
-                  node.accessMode === 'mapped'
-                    ? 'bg-primary text-primary-foreground shadow-2xs'
-                    : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                经端口映射 / 自定义地址接入
-              </button>
+                    listen_port: Number.isNaN(parsed) ? 0 : Math.max(0, Math.min(65535, parsed)),
+                  });
+                }}
+                placeholder="留空自动分配"
+              />
             </div>
-          </div>
-
-          {node.accessMode === 'mapped' ? (
-            <div className="space-y-2 pt-1">
-              <div className="grid gap-2.5 sm:grid-cols-[1fr_140px]">
-                <div className="space-y-1">
-                  <Label className="text-xs">外部接入 IP / 域名</Label>
-                  <Input
-                    value={node.extHost}
-                    onChange={(e) => updateFormNode(node._key, { extHost: e.target.value })}
-                    placeholder="如 203.0.113.10 或 relay.example.com"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label className="text-xs">外部接入端口</Label>
-                  <Input
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={node.extPort}
-                    onChange={(e) => updateFormNode(node._key, { extPort: e.target.value })}
-                    placeholder="同本机可留空"
-                  />
-                </div>
-              </div>
-              <div className="flex items-start gap-1.5 rounded-md border border-primary/20 bg-primary/5 px-2.5 py-1.5 text-xs text-foreground">
-                <Globe className="mt-0.5 size-3.5 shrink-0 text-primary" />
-                <span>
-                  实时核对：上游将连接{' '}
-                  <Mono className="font-semibold text-primary">
-                    {previewHostFmt || '待填写外部地址'}
-                    {previewDialPort}
-                  </Mono>
-                  ，请确保外部转发/NAT 已将该端口映射至本机{' '}
-                  <Mono className="font-semibold">{localPortStr}</Mono>。
-                </span>
-              </div>
-            </div>
-          ) : (
-            <p className="text-xs text-muted-foreground">
-              上游将直连该节点自身 IP（<Mono>{clientIpHint(selectedClient)}</Mono>）的{' '}
-              <Mono>{localPortStr}</Mono> 端口。
-            </p>
-          )}
+          ) : null}
         </div>
+
+        {/* 建链方向与端点提示 / 映射地址区 */}
+        {effectiveDir === 'reverse' && !isReverseListener ? (
+          <div className="rounded-lg border border-sky-500/25 bg-sky-500/5 px-3 py-2 text-xs text-muted-foreground">
+            由本节点主动反向连接上一跳，无需配置本机公网 IP 或开放入站端口。
+          </div>
+        ) : effectiveDir === 'unresolved' ? (
+          <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+            <span>
+              当前本节点与上一跳均无显式公网/内网 IP 或外部映射地址：请为本节点或全部上一跳配置节点地址、开启共享中继口，或手动切换连接方向。
+            </span>
+          </div>
+        ) : (
+          <div className="space-y-2 rounded-lg border border-border/70 bg-muted/25 p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-muted-foreground">
+                {isForwardListener ? '上游如何连接该节点' : '下游如何反向连接该节点'}
+              </span>
+              <div className="inline-flex rounded-lg border border-border/80 bg-background/80 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateFormNode(node._key, {
+                      accessMode: 'direct',
+                      extHost: '',
+                      extPort: '',
+                      connect_ip: '',
+                    })
+                  }
+                  className={cn(
+                    'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                    node.accessMode === 'direct'
+                      ? 'bg-primary text-primary-foreground shadow-2xs'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  直连节点自身 IP
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateFormNode(node._key, { accessMode: 'mapped' })}
+                  className={cn(
+                    'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                    node.accessMode === 'mapped'
+                      ? 'bg-primary text-primary-foreground shadow-2xs'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  经端口映射 / 自定义地址接入
+                </button>
+              </div>
+            </div>
+
+            {node.accessMode === 'mapped' ? (
+              <div className="space-y-2 pt-1">
+                <div className="grid gap-2.5 sm:grid-cols-[1fr_140px]">
+                  <div className="space-y-1">
+                    <Label className="text-xs">外部接入 IP / 域名</Label>
+                    <Input
+                      value={node.extHost}
+                      onChange={(e) => updateFormNode(node._key, { extHost: e.target.value })}
+                      placeholder="如 203.0.113.10 或 relay.example.com"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">外部接入端口</Label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={node.extPort}
+                      onChange={(e) => updateFormNode(node._key, { extPort: e.target.value })}
+                      placeholder="同本机可留空"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-start gap-1.5 rounded-md border border-primary/20 bg-primary/5 px-2.5 py-1.5 text-xs text-foreground">
+                  <Globe className="mt-0.5 size-3.5 shrink-0 text-primary" />
+                  <span>
+                    实时核对：对端将连接{' '}
+                    <Mono className="font-semibold text-primary">
+                      {previewHostFmt || '待填写外部地址'}
+                      {matchesFwdShared || matchesRevShared
+                        ? (() => {
+                            const fallbackSharedPort =
+                              splitConnectEndpoint(selectedClient?.relay_external_addr ?? '').port ||
+                              String(selectedClient?.relay_port ?? '');
+                            return node.extPort.trim()
+                              ? `:${node.extPort.trim()}`
+                              : fallbackSharedPort
+                                ? `:${fallbackSharedPort}`
+                                : '';
+                          })()
+                        : previewDialPort}
+                    </Mono>
+                    ，请确保外部转发/NAT 已将该端口映射至本机{' '}
+                    <Mono className="font-semibold">
+                      {matchesFwdShared || matchesRevShared
+                        ? `:${selectedClient?.relay_port}`
+                        : localPortStr}
+                    </Mono>
+                    。
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                {matchesFwdShared || matchesRevShared ? (
+                  needsDedicatedPort ? (
+                    <>
+                      本节点一侧复用共享中继口{' '}
+                      <Mono>
+                        {selectedClient?.relay_external_addr ||
+                          `${clientIpHint(selectedClient)}:${selectedClient?.relay_port}`}
+                      </Mono>
+                      ，另一侧使用上方独享监听端口 <Mono>{localPortStr}</Mono>。
+                    </>
+                  ) : (
+                    <>
+                      将复用该节点共享中继口{' '}
+                      <Mono>
+                        {selectedClient?.relay_external_addr ||
+                          `${clientIpHint(selectedClient)}:${selectedClient?.relay_port}`}
+                      </Mono>
+                      （多隧道共口，零额外端口占用）。
+                    </>
+                  )
+                ) : (
+                  <>
+                    对端将直连该节点自身 IP（<Mono>{clientIpHint(selectedClient)}</Mono>）的{' '}
+                    <Mono>{localPortStr}</Mono> 端口。
+                  </>
+                )}
+              </p>
+            )}
+          </div>
+        )}
 
         {/* 单节点折叠设置：节点协议覆盖 + 优先级 */}
         {advOpen ? (
@@ -957,90 +1199,138 @@ export default function DirectTunnelsPage({
 
     return (
       <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-muted/30 px-3 py-2 text-xs">
-        {tiers.map(([hop, list], idx) => (
-          <div key={hop} className="flex flex-wrap items-center gap-2">
-            {idx > 0 ? (
-              <div className="flex items-center gap-1 text-primary">
-                <span className="rh-mono rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase">
-                  {t.protocol}
-                </span>
-                <ArrowRight className="size-3.5" />
-              </div>
-            ) : null}
-            <div
-              className={cn(
-                'flex flex-wrap items-center gap-1.5',
-                hop === 0 && list.length > 1
-                  ? 'rounded-lg border border-primary/25 bg-primary/5 px-2 py-1'
-                  : '',
-              )}
-            >
-              {hop === 0 && list.length > 1 ? (
-                <span className="text-[10px] font-semibold text-primary">
-                  入口 ×{list.length}
-                </span>
-              ) : null}
-              {list.map((n) => {
-                const ep = formatNodeEndpointLabel(n);
-                const roleTag = n.role === 'entry' ? '入口' : n.role === 'middle' ? '中转' : '出口';
-                const nodeErr = n.runtime_status === 'bind_error' || n.runtime_status === 'error';
-                return (
+        {tiers.map(([hop, list], idx) => {
+          const hasReverse = list.some((n) => n.resolved_connect_mode === 'reverse');
+          const allReverse = list.length > 0 && list.every((n) => n.resolved_connect_mode === 'reverse');
+          const hopProto = list[0]?.protocol || t.protocol;
+          const nextTierHasReverse = (tiers[idx + 1]?.[1] ?? []).some(
+            (dn) => dn.resolved_connect_mode === 'reverse',
+          );
+          return (
+            <div key={hop} className="flex flex-wrap items-center gap-2">
+              {idx > 0 ? (
+                <div
+                  className={cn(
+                    'flex items-center gap-1',
+                    hasReverse ? 'text-sky-600 dark:text-sky-400' : 'text-primary',
+                  )}
+                  title={
+                    allReverse
+                      ? '下游节点主动反向连接上一跳'
+                      : hasReverse
+                        ? '该跳混合正向与反向节点'
+                        : '上一跳主动连接下游节点'
+                  }
+                >
+                  {allReverse ? <ArrowLeft className="size-3.5" /> : null}
                   <span
-                    key={n.id}
-                    title={n.runtime_message || undefined}
                     className={cn(
-                      'inline-flex flex-wrap items-center gap-1.5 rounded-lg border bg-background px-2 py-1',
-                      nodeErr ? 'border-destructive/50' : 'border-border/80',
+                      'rh-mono rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase',
+                      hasReverse ? 'bg-sky-500/15' : 'bg-primary/10',
                     )}
                   >
-                    <span
-                      className={cn(
-                        'size-1.5 rounded-full',
-                        nodeErr
-                          ? 'bg-destructive'
-                          : n.client_online
-                            ? 'bg-emerald-500'
-                            : 'bg-muted-foreground/40',
-                      )}
-                    />
-                    <span className="text-[10px] font-medium text-muted-foreground">{roleTag}</span>
-                    {n.role !== 'entry' && ep.mapped ? (
-                      <>
-                        <Mono className="font-semibold text-primary">{ep.dialText}</Mono>
-                        <ArrowRight className="size-3 text-muted-foreground" />
-                        <span className="font-medium text-foreground">{n.client_name}</span>
-                        <Mono className="text-muted-foreground">{ep.localPortText}</Mono>
-                      </>
-                    ) : (
-                      <>
-                        <span className="font-medium text-foreground">{n.client_name}</span>
-                        {n.role !== 'entry' ? (
-                          <Mono className="text-muted-foreground">{ep.localPortText}</Mono>
-                        ) : null}
-                      </>
-                    )}
-                    {nodeErr ? (
-                      <Badge variant="destructive" className="px-1 py-0 text-[10px]">
-                        {n.runtime_status}
-                      </Badge>
-                    ) : !n.client_online ? (
-                      <Badge
-                        variant="outline"
-                        className="px-1 py-0 text-[10px] text-muted-foreground"
-                      >
-                        离线
-                      </Badge>
-                    ) : !n.supports_direct_tunnel ? (
-                      <Badge variant="destructive" className="px-1 py-0 text-[10px]">
-                        版本过旧
-                      </Badge>
-                    ) : null}
+                    {hopProto}
+                    {allReverse ? ' · 反向' : hasReverse ? ' · 混向' : ''}
                   </span>
-                );
-              })}
+                  {!allReverse ? <ArrowRight className="size-3.5" /> : null}
+                </div>
+              ) : null}
+              <div
+                className={cn(
+                  'flex flex-wrap items-center gap-1.5',
+                  hop === 0 && list.length > 1
+                    ? 'rounded-lg border border-primary/25 bg-primary/5 px-2 py-1'
+                    : '',
+                )}
+              >
+                {hop === 0 && list.length > 1 ? (
+                  <span className="text-[10px] font-semibold text-primary">
+                    入口 ×{list.length}
+                  </span>
+                ) : null}
+                {list.map((n) => {
+                  const ep = formatNodeEndpointLabel(n);
+                  const roleTag = n.role === 'entry' ? '入口' : n.role === 'middle' ? '中转' : '出口';
+                  const nodeErr = n.runtime_status === 'bind_error' || n.runtime_status === 'error';
+                  const usesShared = Boolean(n.use_shared_relay || n.reverse_use_shared_relay);
+                  const sharedPort = n.shared_relay_port || n.effective_relay_port || 0;
+                  const isRevNode = n.resolved_connect_mode === 'reverse';
+                  const isDedicatedListener =
+                    (n.role === 'entry' && nextTierHasReverse && !n.reverse_use_shared_relay) ||
+                    (n.role !== 'entry' && !isRevNode && !n.use_shared_relay);
+                  const needsV2 = isRevNode || usesShared || nextTierHasReverse;
+                  const oldClient =
+                    n.client_online &&
+                    (!n.supports_direct_tunnel ||
+                      (needsV2 && n.supports_reverse_shared_relay === false));
+                  return (
+                    <span
+                      key={n.id}
+                      title={n.runtime_message || n.effective_dial_addr || undefined}
+                      className={cn(
+                        'inline-flex flex-wrap items-center gap-1.5 rounded-lg border bg-background px-2 py-1',
+                        nodeErr || oldClient ? 'border-destructive/50' : 'border-border/80',
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'size-1.5 rounded-full',
+                          nodeErr || oldClient
+                            ? 'bg-destructive'
+                            : n.client_online
+                              ? 'bg-emerald-500'
+                              : 'bg-muted-foreground/40',
+                        )}
+                      />
+                      <span className="text-[10px] font-medium text-muted-foreground">
+                        {roleTag}
+                      </span>
+                      {isDedicatedListener && ep.mapped ? (
+                        <>
+                          <Mono className="font-semibold text-primary">{ep.dialText}</Mono>
+                          <ArrowRight className="size-3 text-muted-foreground" />
+                          <span className="font-medium text-foreground">{n.client_name}</span>
+                          <Mono className="text-muted-foreground">{ep.localPortText}</Mono>
+                        </>
+                      ) : (
+                        <>
+                          <span className="font-medium text-foreground">{n.client_name}</span>
+                          {n.listen_port > 0 ? (
+                            <Mono className="text-muted-foreground">:{n.listen_port}</Mono>
+                          ) : null}
+                        </>
+                      )}
+                      {usesShared ? (
+                        <Badge
+                          variant="outline"
+                          className="border-primary/35 bg-primary/10 px-1 py-0 text-[10px] text-primary"
+                        >
+                          共享口{sharedPort > 0 ? ` :${sharedPort}` : ''}
+                        </Badge>
+                      ) : null}
+                      {!n.client_online ? (
+                        <Badge
+                          variant="outline"
+                          className="px-1 py-0 text-[10px] text-muted-foreground"
+                        >
+                          离线
+                        </Badge>
+                      ) : oldClient ? (
+                        <Badge variant="destructive" className="px-1 py-0 text-[10px]">
+                          版本过旧
+                        </Badge>
+                      ) : nodeErr ? (
+                        <Badge variant="destructive" className="px-1 py-0 text-[10px]">
+                          {n.runtime_status}
+                        </Badge>
+                      ) : null}
+                    </span>
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
     );
   }
@@ -1320,30 +1610,100 @@ export default function DirectTunnelsPage({
 
             {/* 顶部实时拓扑预览条 */}
             <div className="mt-2 flex flex-wrap items-center gap-1.5 rounded-xl border border-primary/20 bg-background/90 px-3 py-2 text-xs">
-              <span className="inline-flex items-center gap-1 rounded-md bg-primary/10 px-2 py-0.5 font-medium text-primary">
-                <Server className="size-3" />
-                {clientById.get(entryNodes[0]?.client_id ?? '')?.name ?? '待选入口'}
-                {entryNodes.length > 1 ? ` +${entryNodes.length - 1}入口` : ''}
-              </span>
+              {(() => {
+                const firstEntryCli = clientById.get(entryNodes[0]?.client_id ?? '');
+                const entrySharedPort =
+                  hopPreviews.hop1HasResolvedReverse &&
+                  firstEntryCli?.relay_enabled &&
+                  firstEntryCli.relay_port &&
+                  (firstEntryCli.relay_protocol || 'tls').toLowerCase() === hopPreviews.hop1Proto
+                    ? firstEntryCli.relay_port
+                    : 0;
+                return (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-primary/10 px-2 py-0.5 font-medium text-primary">
+                    <Server className="size-3" />
+                    {firstEntryCli?.name ?? '待选入口'}
+                    {entrySharedPort > 0 ? ` · 共享口:${entrySharedPort}` : ''}
+                    {entryNodes.length > 1 ? ` +${entryNodes.length - 1}入口` : ''}
+                  </span>
+                );
+              })()}
               {middleNodes.map((m) => {
-                const cName = clientById.get(m.client_id)?.name ?? '待选中转';
+                const mCli = clientById.get(m.client_id);
+                const cName = mCli?.name ?? '待选中转';
                 const tag = middleDisplayInfo.info.get(m._key)?.label ?? '中转';
                 const mapped = m.accessMode === 'mapped' && m.extHost.trim();
+                const mPrev = hopPreviews.previewByKey.get(m._key);
+                const mRev = mPrev?.direction === 'reverse';
+                const mSharedPort =
+                  mCli?.relay_enabled &&
+                  mCli.relay_port &&
+                  ((mPrev?.direction === 'forward' &&
+                    (mCli.relay_protocol || 'tls').toLowerCase() ===
+                      (m.protocol || protocol || 'tls').toLowerCase()) ||
+                    (mPrev?.hasReverseDownstream &&
+                      (mCli.relay_protocol || 'tls').toLowerCase() ===
+                        (mPrev.reverseDownstreamProto || protocol || 'tls').toLowerCase()))
+                    ? mCli.relay_port
+                    : 0;
                 return (
                   <span key={m._key} className="inline-flex items-center gap-1.5">
-                    <ArrowRight className="size-3 text-muted-foreground" />
+                    {mRev ? (
+                      <span className="inline-flex items-center gap-0.5 text-[10px] font-medium text-sky-600 dark:text-sky-400">
+                        <ArrowLeft className="size-3" />
+                        反向
+                      </span>
+                    ) : (
+                      <ArrowRight className="size-3 text-muted-foreground" />
+                    )}
                     <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-2 py-0.5 font-medium text-amber-600 dark:text-amber-400">
                       {tag}: {cName}
+                      {mSharedPort > 0 ? ` · 共享口:${mSharedPort}` : ''}
                       {mapped ? ` (映射)` : ''}
                     </span>
                   </span>
                 );
               })}
-              <ArrowRight className="size-3 text-muted-foreground" />
-              <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-600 dark:text-emerald-400">
-                {clientById.get(exitNodes[0]?.client_id ?? '')?.name ?? '待选出口'}
-                {exitNodes.length > 1 ? ` +${exitNodes.length - 1}备` : ''}
-              </span>
+              {(() => {
+                const exitDirs = exitNodes.map(
+                  (ex) => hopPreviews.previewByKey.get(ex._key)?.direction ?? 'forward',
+                );
+                const allExitRev = exitDirs.length > 0 && exitDirs.every((d) => d === 'reverse');
+                const anyExitRev = exitDirs.some((d) => d === 'reverse');
+                if (allExitRev) {
+                  return (
+                    <span className="inline-flex items-center gap-0.5 text-[10px] font-medium text-sky-600 dark:text-sky-400">
+                      <ArrowLeft className="size-3" />
+                      反向
+                    </span>
+                  );
+                }
+                if (anyExitRev) {
+                  return (
+                    <span className="inline-flex items-center gap-0.5 text-[10px] font-medium text-sky-600 dark:text-sky-400">
+                      混向
+                      <ArrowRight className="size-3" />
+                    </span>
+                  );
+                }
+                return <ArrowRight className="size-3 text-muted-foreground" />;
+              })()}
+              {(() => {
+                const firstExit = exitNodes[0];
+                const firstExitCli = clientById.get(firstExit?.client_id ?? '');
+                const firstExitPrev = firstExit ? hopPreviews.previewByKey.get(firstExit._key) : undefined;
+                const exitSharedPort =
+                  firstExitPrev?.direction === 'forward' && firstExitPrev.listenerUsesSharedRelay
+                    ? firstExitPrev.listenerSharedPort
+                    : 0;
+                return (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-600 dark:text-emerald-400">
+                    {firstExitCli?.name ?? '待选出口'}
+                    {exitSharedPort > 0 ? ` · 共享口:${exitSharedPort}` : ''}
+                    {exitNodes.length > 1 ? ` +${exitNodes.length - 1}备` : ''}
+                  </span>
+                );
+              })()}
               <span className="ml-auto rh-mono rounded bg-muted px-1.5 py-0.5 text-[10px] uppercase text-muted-foreground">
                 {protocol}
               </span>
@@ -1459,6 +1819,7 @@ export default function DirectTunnelsPage({
                                 return (
                                   <SelectItem key={c.id} value={c.id} disabled={taken}>
                                     {c.name}（{c.online ? '在线' : '离线'}
+                                    {c.relay_enabled && c.relay_port ? ` · 共享:${c.relay_port}` : ''}
                                     {taken ? ' · 已选' : ''}）
                                   </SelectItem>
                                 );
@@ -1487,6 +1848,168 @@ export default function DirectTunnelsPage({
                           </div>
                         ) : null}
                       </div>
+                      {hopPreviews.hop1AllowsReverse ? (
+                        (() => {
+                          const entryMatchesShared = Boolean(
+                            selectedClient?.relay_enabled &&
+                              selectedClient.relay_port &&
+                              selectedClient.relay_port > 0 &&
+                              (selectedClient.relay_protocol || 'tls').toLowerCase() ===
+                                hopPreviews.hop1Proto,
+                          );
+                          if (entryMatchesShared) {
+                            const hasLegacyMappedOverride =
+                              en.accessMode === 'mapped' && Boolean(en.extHost.trim() || en.extPort.trim());
+                            return (
+                              <div className="space-y-2 rounded-lg border border-primary/25 bg-primary/5 px-2.5 py-2 text-xs text-foreground">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <Badge
+                                    variant="outline"
+                                    className="border-primary/35 bg-primary/10 text-[11px] text-primary"
+                                  >
+                                    复用节点共享中继口 :{selectedClient?.relay_port}
+                                  </Badge>
+                                  <span className="text-muted-foreground">
+                                    若下一跳采用反向回连，将自动复用该入口共享中继口，无需单独开放端口。
+                                  </span>
+                                </div>
+                                {hasLegacyMappedOverride ? (
+                                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
+                                    <span>
+                                      当前存在自定义外部地址覆盖：
+                                      <Mono>
+                                        {en.extHost.trim()}
+                                        {en.extPort.trim() ? `:${en.extPort.trim()}` : ''}
+                                      </Mono>
+                                    </span>
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="sm"
+                                      className="h-6 px-2 text-xs"
+                                      onClick={() =>
+                                        updateFormNode(en._key, {
+                                          accessMode: 'direct',
+                                          extHost: '',
+                                          extPort: '',
+                                          connect_ip: '',
+                                        })
+                                      }
+                                    >
+                                      清除覆盖
+                                    </Button>
+                                  </div>
+                                ) : null}
+                              </div>
+                            );
+                          }
+                          return (
+                            <div className="space-y-2 rounded-lg border border-border/70 bg-muted/20 p-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-xs font-medium text-muted-foreground">
+                                  反向回连监听配置（下一跳反向连接本入口时生效）
+                                </span>
+                                <div className="inline-flex rounded-lg border border-border/80 bg-background/80 p-0.5 text-xs">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      updateFormNode(en._key, {
+                                        accessMode: 'direct',
+                                        extHost: '',
+                                        extPort: '',
+                                        connect_ip: '',
+                                      })
+                                    }
+                                    className={cn(
+                                      'rounded-md px-2 py-0.5 text-xs font-medium transition-colors',
+                                      en.accessMode === 'direct'
+                                        ? 'bg-primary text-primary-foreground'
+                                        : 'text-muted-foreground hover:text-foreground',
+                                    )}
+                                  >
+                                    节点自身 IP
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => updateFormNode(en._key, { accessMode: 'mapped' })}
+                                    className={cn(
+                                      'rounded-md px-2 py-0.5 text-xs font-medium transition-colors',
+                                      en.accessMode === 'mapped'
+                                        ? 'bg-primary text-primary-foreground'
+                                        : 'text-muted-foreground hover:text-foreground',
+                                    )}
+                                  >
+                                    外部映射地址
+                                  </button>
+                                </div>
+                              </div>
+                              <div
+                                className={cn(
+                                  'grid gap-2.5',
+                                  en.accessMode === 'mapped'
+                                    ? 'sm:grid-cols-[130px_1fr_120px]'
+                                    : 'sm:grid-cols-[160px_1fr]',
+                                )}
+                              >
+                                <div className="space-y-1">
+                                  <Label className="text-xs">反向独享端口</Label>
+                                  <Input
+                                    type="number"
+                                    min={0}
+                                    max={65535}
+                                    value={
+                                      en.listen_port && en.listen_port > 0
+                                        ? String(en.listen_port)
+                                        : ''
+                                    }
+                                    onChange={(e) => {
+                                      const raw = e.target.value.trim();
+                                      const parsed = raw === '' ? 0 : Number(raw);
+                                      updateFormNode(en._key, {
+                                        listen_port: Number.isNaN(parsed)
+                                          ? 0
+                                          : Math.max(0, Math.min(65535, parsed)),
+                                      });
+                                    }}
+                                    placeholder="留空自动分配"
+                                  />
+                                </div>
+                                {en.accessMode === 'mapped' ? (
+                                  <>
+                                    <div className="space-y-1">
+                                      <Label className="text-xs">外部接入 IP / 域名</Label>
+                                      <Input
+                                        value={en.extHost}
+                                        onChange={(e) =>
+                                          updateFormNode(en._key, { extHost: e.target.value })
+                                        }
+                                        placeholder="如 203.0.113.10"
+                                      />
+                                    </div>
+                                    <div className="space-y-1">
+                                      <Label className="text-xs">外部映射端口</Label>
+                                      <Input
+                                        type="number"
+                                        min={1}
+                                        max={65535}
+                                        value={en.extPort}
+                                        onChange={(e) =>
+                                          updateFormNode(en._key, { extPort: e.target.value })
+                                        }
+                                        placeholder="同本机留空"
+                                      />
+                                    </div>
+                                  </>
+                                ) : (
+                                  <p className="self-end pb-1.5 text-xs text-muted-foreground">
+                                    提示：也可在「边缘节点管理」为该入口开启节点共享中继口，多条隧道共用单端口。
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })()
+                      ) : null}
                     </div>
                   );
                 })}
@@ -1572,6 +2095,14 @@ export default function DirectTunnelsPage({
                   ),
                 )}
               </div>
+              {hopPreviews.reverseExitNeedsPrivateHint ? (
+                <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                  <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                  <span>
+                    检测到反向出口：如需通过该出口访问目标内网或回环服务，请同时开启下方「隧道高级配置 → 允许访问私网目标」以及对应出口节点的「允许出口访问私网目标」权限。
+                  </span>
+                </div>
+              ) : null}
             </section>
 
             {/* 底部折叠：隧道高级配置 */}
@@ -1783,13 +2314,20 @@ export default function DirectTunnelsPage({
                           />
                         </div>
                         {n.results?.map((h, hi) => {
+                          const isReverseProbe = h.addr.startsWith('reverse:');
                           const nextNode = n.role !== 'exit' ? nodeById.get(h.node_id) : undefined;
                           const segLabel =
                             n.role === 'exit'
                               ? `${n.client_name} → 目标`
                               : nextNode
-                                ? `${n.client_name} → ${nextNode.client_name}`
+                                ? isReverseProbe
+                                  ? `${n.client_name} ◀── ${nextNode.client_name}`
+                                  : `${n.client_name} → ${nextNode.client_name}`
                                 : `${n.client_name} → 下一跳`;
+                          const errLabel =
+                            h.error && h.error.includes('reverse peer not connected')
+                              ? '下游反向隧道未连接'
+                              : h.error ?? 'unreachable';
                           return (
                             <div
                               key={hi}
@@ -1797,6 +2335,14 @@ export default function DirectTunnelsPage({
                             >
                               <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                                 <span className="font-medium text-foreground">{segLabel}</span>
+                                {isReverseProbe ? (
+                                  <Badge
+                                    variant="outline"
+                                    className="border-sky-500/35 bg-sky-500/10 px-1 py-0 text-[10px] text-sky-600 dark:text-sky-400"
+                                  >
+                                    反向
+                                  </Badge>
+                                ) : null}
                                 <Mono className="text-[11px]">{h.addr}</Mono>
                               </div>
                               <div className="flex shrink-0 items-center gap-2">
@@ -1812,9 +2358,7 @@ export default function DirectTunnelsPage({
                                     ) : null}
                                   </>
                                 ) : (
-                                  <span className="text-destructive">
-                                    FAIL · {h.error ?? 'unreachable'}
-                                  </span>
+                                  <span className="text-destructive">FAIL · {errLabel}</span>
                                 )}
                               </div>
                             </div>

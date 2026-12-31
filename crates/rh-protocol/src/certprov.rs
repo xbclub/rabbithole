@@ -35,6 +35,9 @@ const INFO: &[u8] = b"rabbithole/tls-cert-provisioning/v1";
 /// 直连隧道 PEER_CERT 独立域标签:与控制面密文完全域分离,跨用途不可复用。
 pub const PEER_CERT_INFO: &[u8] = b"rabbithole/peer-tls-cert-provisioning/v1";
 
+/// 直连隧道反向建链（Reverse）PEER_CERT 独立域标签：密钥级 + AAD 双重与正向及控制面域分离。
+pub const PEER_REVERSE_CERT_INFO: &[u8] = b"rabbithole/peer-reverse-tls-cert-provisioning/v1";
+
 /// 派生凭据(两端一致):32 字节 AEAD 密钥。
 ///
 /// 用 HKDF-SHA256,以 `secret` 为输入密钥材料、域标签 `info` 为盐与展开上下文,
@@ -164,6 +167,50 @@ pub fn open_peer_cert(
     open_cert_with_info(PEER_CERT_INFO, &aad, secret, sealed)
 }
 
+/// 构造反向建链 `PEER_CERT` 的 AEAD AAD：`PEER_REVERSE_CERT_INFO || tunnel_id(be64) || node_id(be64) || challenge_nonce`。
+fn build_reverse_peer_cert_aad(tunnel_id: u64, node_id: u64, challenge_nonce: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(PEER_REVERSE_CERT_INFO.len() + 16 + challenge_nonce.len());
+    aad.extend_from_slice(PEER_REVERSE_CERT_INFO);
+    aad.extend_from_slice(&tunnel_id.to_be_bytes());
+    aad.extend_from_slice(&node_id.to_be_bytes());
+    aad.extend_from_slice(challenge_nonce.as_bytes());
+    aad
+}
+
+/// 直连隧道反向建链监听侧（上游）：用命中的 `auth_secret` 派生独立子密钥加密叶子证书 DER，
+/// AAD 绑定 `PEER_REVERSE_CERT_INFO || tunnel_id(be64) || node_id(be64) || challenge_nonce`。
+/// 空密钥、空 challenge 或 `node_id == 0` 一律拒绝（返回 `None`）。
+pub fn seal_reverse_peer_cert(
+    secret: &[u8],
+    tunnel_id: u64,
+    node_id: u64,
+    challenge_nonce: &str,
+    nonce: [u8; 12],
+    cert_der: &[u8],
+) -> Option<SealedCert> {
+    if secret.is_empty() || challenge_nonce.is_empty() || node_id == 0 {
+        return None;
+    }
+    let aad = build_reverse_peer_cert_aad(tunnel_id, node_id, challenge_nonce);
+    seal_cert_with_info(PEER_REVERSE_CERT_INFO, &aad, secret, nonce, cert_der)
+}
+
+/// 直连隧道反向建链拨号侧（下游）：解密上游 `PEER_CERT` 并校验 `tunnel_id`、`node_id` 与本次 `challenge_nonce`。
+/// 空密钥、空 challenge 或 `node_id == 0` 一律拒绝（返回 `None`）。
+pub fn open_reverse_peer_cert(
+    secret: &[u8],
+    tunnel_id: u64,
+    node_id: u64,
+    challenge_nonce: &str,
+    sealed: &SealedCert,
+) -> Option<Vec<u8>> {
+    if secret.is_empty() || challenge_nonce.is_empty() || node_id == 0 {
+        return None;
+    }
+    let aad = build_reverse_peer_cert_aad(tunnel_id, node_id, challenge_nonce);
+    open_cert_with_info(PEER_REVERSE_CERT_INFO, &aad, secret, sealed)
+}
+
 /// 生成一次连接用的随机 nonce(12 字节)。
 ///
 /// 用系统 CSPRNG;`ring::rand::SystemRandom` 不可用时返回 None,
@@ -260,5 +307,32 @@ mod tests {
         assert!(seal_peer_cert(SECRET, 42, "", nonce, CERT).is_none());
         assert!(open_peer_cert(b"", 42, "ch-nonce-1", &sealed).is_none());
         assert!(open_peer_cert(SECRET, 42, "", &sealed).is_none());
+    }
+
+    #[test]
+    fn reverse_peer_cert_roundtrip_and_three_way_domain_separation() {
+        let nonce = [11u8; 12];
+        let rev_sealed = seal_reverse_peer_cert(SECRET, 42, 7, "ch-nonce-rev", nonce, CERT)
+            .expect("reverse seal");
+        assert_eq!(
+            open_reverse_peer_cert(SECRET, 42, 7, "ch-nonce-rev", &rev_sealed).unwrap(),
+            CERT
+        );
+        // 绑定 tunnel_id、node_id 与 challenge_nonce：换任一参数必须解不开
+        assert!(open_reverse_peer_cert(SECRET, 43, 7, "ch-nonce-rev", &rev_sealed).is_none());
+        assert!(open_reverse_peer_cert(SECRET, 42, 8, "ch-nonce-rev", &rev_sealed).is_none());
+        assert!(open_reverse_peer_cert(SECRET, 42, 7, "ch-nonce-other", &rev_sealed).is_none());
+        // 三域严格隔离：Reverse <-> Forward <-> Control 均不可互相解开
+        assert!(open_cert(SECRET, &rev_sealed).is_none());
+        assert!(open_peer_cert(SECRET, 42, "ch-nonce-rev", &rev_sealed).is_none());
+        let fwd_sealed = seal_peer_cert(SECRET, 42, "ch-nonce-rev", nonce, CERT).unwrap();
+        assert!(open_reverse_peer_cert(SECRET, 42, 7, "ch-nonce-rev", &fwd_sealed).is_none());
+        let ctrl_sealed = seal_cert(SECRET, nonce, CERT).unwrap();
+        assert!(open_reverse_peer_cert(SECRET, 42, 7, "ch-nonce-rev", &ctrl_sealed).is_none());
+        // 空密钥、空 challenge 或 node_id == 0 必须拒绝
+        assert!(seal_reverse_peer_cert(b"", 42, 7, "ch-nonce-rev", nonce, CERT).is_none());
+        assert!(seal_reverse_peer_cert(SECRET, 42, 0, "ch-nonce-rev", nonce, CERT).is_none());
+        assert!(seal_reverse_peer_cert(SECRET, 42, 7, "", nonce, CERT).is_none());
+        assert!(open_reverse_peer_cert(SECRET, 42, 0, "ch-nonce-rev", &rev_sealed).is_none());
     }
 }

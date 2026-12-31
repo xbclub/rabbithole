@@ -67,8 +67,7 @@ pub async fn handle_diagnose(runtime: Arc<TunnelRuntime>, diag: TunnelDiagnose) 
         results.extend(route.probe_peers(timeout).await);
     }
 
-    if let Some((listener_id, allow_private)) =
-        runtime.lookup_exit_listener_by_tunnel(diag.tunnel_id).await
+    if let Some((listener_id, allow_private)) = runtime.lookup_exit_by_tunnel(diag.tunnel_id).await
     {
         let targets: Vec<String> = if !diag.target_addrs.is_empty() {
             diag.target_addrs

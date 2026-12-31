@@ -1021,8 +1021,18 @@ struct ClientListRow {
     port_range: String,
     port_alloc_mode: String,
     allow_private_egress: bool,
+    // 节点级共享中继口配置与实时状态
+    relay_enabled: bool,
+    relay_listen_ip: String,
+    relay_port: u16,
+    relay_port_auto: bool,
+    relay_protocol: String,
+    relay_external_addr: String,
+    relay_status: String,
+    relay_message: String,
     // 在线会话能力快照（供控制台提示老版本客户端）
     supports_direct_tunnel: bool,
+    supports_reverse_shared_relay: bool,
     reported_ips: Vec<String>,
 }
 
@@ -1031,6 +1041,7 @@ async fn list_clients(State(state): State<Arc<AppState>>) -> Response {
         Ok(r) => r,
         Err(e) => return err(500, &format!("{e}")),
     };
+    let relay_statuses = crate::direct_tunnel::snapshot_client_relay_statuses(&state, &rows).await;
     // F1 分客户端聚合:其名下全部规则运行时之和(重名规则口径与 visitor 归因一致)
     let per_client: std::collections::HashMap<String, (u64, u64, i64)> = state
         .proxies
@@ -1056,6 +1067,10 @@ async fn list_clients(State(state): State<Arc<AppState>>) -> Response {
         .map(|c| {
             let sess = state.sessions.get(&c.id);
             let meter = per_client.get(&c.id).copied().unwrap_or((0, 0, 0));
+            let (relay_status, relay_message) = relay_statuses
+                .get(&c.id)
+                .cloned()
+                .unwrap_or_else(|| ("stopped".to_string(), String::new()));
             ClientListRow {
                 id: c.id,
                 name: c.name,
@@ -1085,9 +1100,20 @@ async fn list_clients(State(state): State<Arc<AppState>>) -> Response {
                 port_range: c.port_range,
                 port_alloc_mode: c.port_alloc_mode,
                 allow_private_egress: c.allow_private_egress,
+                relay_enabled: c.relay_enabled,
+                relay_listen_ip: c.relay_listen_ip,
+                relay_port: c.relay_port,
+                relay_port_auto: c.relay_port_auto,
+                relay_protocol: c.relay_protocol,
+                relay_external_addr: c.relay_external_addr,
+                relay_status,
+                relay_message,
                 supports_direct_tunnel: sess
                     .as_ref()
                     .is_some_and(|s| s.has_capability("direct_tunnel")),
+                supports_reverse_shared_relay: sess.as_ref().is_some_and(|s| {
+                    s.has_capability(rh_protocol::CAPABILITY_REVERSE_SHARED_RELAY)
+                }),
                 reported_ips: sess
                     .as_ref()
                     .map(|s| s.reported_ips.clone())
@@ -1127,8 +1153,20 @@ struct CreateClientReq {
     port_alloc_mode: Option<String>,
     #[serde(default)]
     allow_private_egress: Option<bool>,
+    /// 节点级共享中继口配置（均为可选）。
+    #[serde(default)]
+    relay_enabled: Option<bool>,
+    #[serde(default)]
+    relay_listen_ip: Option<String>,
+    #[serde(default)]
+    relay_port: Option<u16>,
+    #[serde(default)]
+    relay_protocol: Option<String>,
+    #[serde(default)]
+    relay_external_addr: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_client_network(
     public_ipv4: Option<&str>,
     public_ipv6: Option<&str>,
@@ -1136,6 +1174,9 @@ fn validate_client_network(
     listen_ip: Option<&str>,
     port_range: Option<&str>,
     port_alloc_mode: Option<&str>,
+    relay_listen_ip: Option<&str>,
+    relay_protocol: Option<&str>,
+    relay_external_addr: Option<&str>,
 ) -> Option<String> {
     if let Some(s) = public_ipv4.map(str::trim).filter(|s| !s.is_empty()) {
         if s.parse::<std::net::Ipv4Addr>().is_err() {
@@ -1165,6 +1206,21 @@ fn validate_client_network(
     if let Some(m) = port_alloc_mode.map(str::trim) {
         if !matches!(m, "sequential" | "random") {
             return Some(format!("port_alloc_mode 须为 sequential 或 random: {m}"));
+        }
+    }
+    if let Some(s) = relay_listen_ip.map(str::trim).filter(|s| !s.is_empty()) {
+        if rh_core::net::parse_bind_ip(s).is_none() {
+            return Some(format!("relay_listen_ip 非法: {s}"));
+        }
+    }
+    if let Some(p) = relay_protocol.map(str::trim).filter(|s| !s.is_empty()) {
+        if rh_protocol::TunnelTransport::parse(p).is_none() {
+            return Some(format!("relay_protocol 非法: {p}"));
+        }
+    }
+    if let Some(addr) = relay_external_addr.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(e) = crate::direct_tunnel::parse_connect_endpoint(addr) {
+            return Some(format!("relay_external_addr 非法: {e}"));
         }
     }
     None
@@ -1204,9 +1260,41 @@ async fn create_client(
         req.listen_ip.as_deref(),
         req.port_range.as_deref(),
         req.port_alloc_mode.as_deref(),
+        req.relay_listen_ip.as_deref(),
+        req.relay_protocol.as_deref(),
+        req.relay_external_addr.as_deref(),
     ) {
         return err(1002, &msg);
     }
+    let relay_enabled = req.relay_enabled.unwrap_or(false);
+    let relay_proto = req
+        .relay_protocol
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "tls".to_string());
+    let (resolved_relay_port, resolved_relay_auto) = if relay_enabled {
+        let _port_g = state.direct_tunnels.lock_port_alloc().await;
+        match crate::direct_tunnel::allocate_client_relay_port(
+            &state,
+            None,
+            req.listen_ip.as_deref().unwrap_or("0.0.0.0"),
+            req.relay_listen_ip.as_deref().unwrap_or(""),
+            req.port_range.as_deref().unwrap_or(""),
+            req.port_alloc_mode.as_deref().unwrap_or("sequential"),
+            &relay_proto,
+            req.relay_port.unwrap_or(0),
+            0,
+            false,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(msg) => return err(1002, &msg),
+        }
+    } else {
+        (req.relay_port.unwrap_or(0), false)
+    };
     let id = uuid::Uuid::new_v4().to_string();
     let secret = crate::control::hmac_hex(
         uuid::Uuid::new_v4().as_bytes(),
@@ -1243,6 +1331,11 @@ async fn create_client(
         || req.port_range.is_some()
         || req.port_alloc_mode.is_some()
         || req.allow_private_egress.is_some()
+        || req.relay_enabled.is_some()
+        || req.relay_listen_ip.is_some()
+        || req.relay_port.is_some()
+        || req.relay_protocol.is_some()
+        || req.relay_external_addr.is_some()
     {
         if let Err(e) = state
             .db
@@ -1256,6 +1349,21 @@ async fn create_client(
                     port_range: req.port_range.as_deref().map(|s| s.trim().to_string()),
                     port_alloc_mode: req.port_alloc_mode.as_deref().map(|s| s.trim().to_string()),
                     allow_private_egress: req.allow_private_egress,
+                    relay_enabled: req.relay_enabled,
+                    relay_listen_ip: req.relay_listen_ip.as_deref().map(|s| s.trim().to_string()),
+                    relay_port: (relay_enabled || req.relay_port.is_some())
+                        .then_some(resolved_relay_port),
+                    relay_port_auto: (relay_enabled || req.relay_port.is_some())
+                        .then_some(resolved_relay_auto),
+                    relay_protocol: req
+                        .relay_protocol
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty()),
+                    relay_external_addr: req
+                        .relay_external_addr
+                        .as_deref()
+                        .map(|s| s.trim().to_string()),
                 },
             )
             .await
@@ -1306,6 +1414,16 @@ struct UpdateClientReq {
     port_alloc_mode: Option<String>,
     #[serde(default)]
     allow_private_egress: Option<bool>,
+    #[serde(default)]
+    relay_enabled: Option<bool>,
+    #[serde(default)]
+    relay_listen_ip: Option<String>,
+    #[serde(default)]
+    relay_port: Option<u16>,
+    #[serde(default)]
+    relay_protocol: Option<String>,
+    #[serde(default)]
+    relay_external_addr: Option<String>,
 }
 
 async fn update_client(
@@ -1319,13 +1437,19 @@ async fn update_client(
             return err(1002, "名称长度须为 1-64 字符");
         }
     }
+    let has_relay_update = req.relay_enabled.is_some()
+        || req.relay_listen_ip.is_some()
+        || req.relay_port.is_some()
+        || req.relay_protocol.is_some()
+        || req.relay_external_addr.is_some();
     let has_network_update = req.public_ipv4.is_some()
         || req.public_ipv6.is_some()
         || req.intranet_ip.is_some()
         || req.listen_ip.is_some()
         || req.port_range.is_some()
         || req.port_alloc_mode.is_some()
-        || req.allow_private_egress.is_some();
+        || req.allow_private_egress.is_some()
+        || has_relay_update;
     if has_network_update {
         if let Some(msg) = validate_client_network(
             req.public_ipv4.as_deref(),
@@ -1334,12 +1458,19 @@ async fn update_client(
             req.listen_ip.as_deref(),
             req.port_range.as_deref(),
             req.port_alloc_mode.as_deref(),
+            req.relay_listen_ip.as_deref(),
+            req.relay_protocol.as_deref(),
+            req.relay_external_addr.as_deref(),
         ) {
             return err(1002, &msg);
         }
     }
-    // 若改动 listen_ip 或 port_range，严格按全局锁序先取 port_alloc_lock 再取 client serial_lock
-    let _port_g = if req.listen_ip.is_some() || req.port_range.is_some() {
+    // 若改动 listen_ip / port_range / port_alloc_mode 或任意共享中继口字段，严格按全局锁序先取 port_alloc_lock 再取 client serial_lock
+    let _port_g = if req.listen_ip.is_some()
+        || req.port_range.is_some()
+        || req.port_alloc_mode.is_some()
+        || has_relay_update
+    {
         Some(state.direct_tunnels.lock_port_alloc().await)
     } else {
         None
@@ -1367,29 +1498,100 @@ async fn update_client(
             return err(1002, &msg);
         }
     }
+    let next_listen_ip = req.listen_ip.as_deref().unwrap_or(&_c.listen_ip).trim();
+    let next_port_range = req.port_range.as_deref().unwrap_or(&_c.port_range).trim();
+    let next_alloc_mode = req
+        .port_alloc_mode
+        .as_deref()
+        .unwrap_or(&_c.port_alloc_mode)
+        .trim();
+    let next_pub_v4 = req.public_ipv4.as_deref().unwrap_or(&_c.public_ipv4).trim();
+    let next_pub_v6 = req.public_ipv6.as_deref().unwrap_or(&_c.public_ipv6).trim();
+    let next_intra = req.intranet_ip.as_deref().unwrap_or(&_c.intranet_ip).trim();
+    let next_relay_enabled = req.relay_enabled.unwrap_or(_c.relay_enabled);
+    let next_relay_listen_ip = req
+        .relay_listen_ip
+        .as_deref()
+        .unwrap_or(&_c.relay_listen_ip)
+        .trim();
+    let next_relay_proto = req
+        .relay_protocol
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| _c.relay_protocol.clone());
+    let next_relay_ext = req
+        .relay_external_addr
+        .as_deref()
+        .unwrap_or(&_c.relay_external_addr)
+        .trim();
+
+    // 先校验共享中继依赖隧道（fail-closed 返回 4108 及受影响隧道名），避免被端口冲突/范围错误掩盖
+    if has_relay_update {
+        if let Err(msg) = crate::direct_tunnel::check_shared_relay_dependents_compat(
+            &state,
+            &_c,
+            next_relay_enabled,
+            &next_relay_proto,
+        )
+        .await
+        {
+            return err(4108, &msg);
+        }
+    }
+
+    let (resolved_relay_port, resolved_relay_auto) = if next_relay_enabled
+        && (has_relay_update || req.listen_ip.is_some() || req.port_range.is_some())
+    {
+        match crate::direct_tunnel::allocate_client_relay_port(
+            &state,
+            Some(&id),
+            next_listen_ip,
+            next_relay_listen_ip,
+            next_port_range,
+            next_alloc_mode,
+            &next_relay_proto,
+            req.relay_port.unwrap_or(_c.relay_port),
+            _c.relay_port,
+            _c.relay_port_auto,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(msg) => return err(1002, &msg),
+        }
+    } else if !next_relay_enabled {
+        (req.relay_port.unwrap_or(_c.relay_port), false)
+    } else {
+        (_c.relay_port, _c.relay_port_auto)
+    };
+
     if req.listen_ip.is_some()
         || req.port_range.is_some()
         || req.public_ipv4.is_some()
         || req.public_ipv6.is_some()
         || req.intranet_ip.is_some()
+        || has_relay_update
     {
-        let next_listen_ip = req.listen_ip.as_deref().unwrap_or(&_c.listen_ip);
-        let next_port_range = req.port_range.as_deref().unwrap_or(&_c.port_range);
-        let next_pub_v4 = req.public_ipv4.as_deref().unwrap_or(&_c.public_ipv4);
-        let next_pub_v6 = req.public_ipv6.as_deref().unwrap_or(&_c.public_ipv6);
-        let next_intra = req.intranet_ip.as_deref().unwrap_or(&_c.intranet_ip);
-        if let Err(msg) = crate::direct_tunnel::validate_client_network_compatibility(
+        if let Err(msg) = crate::direct_tunnel::validate_client_network_compatibility_ex(
             &state,
             &_c,
-            next_listen_ip,
-            next_port_range,
-            next_pub_v4,
-            next_pub_v6,
-            next_intra,
+            &crate::direct_tunnel::ClientNetworkCandidate {
+                listen_ip: next_listen_ip,
+                port_range: next_port_range,
+                public_ipv4: next_pub_v4,
+                public_ipv6: next_pub_v6,
+                intranet_ip: next_intra,
+                relay_enabled: next_relay_enabled,
+                relay_listen_ip: next_relay_listen_ip,
+                relay_port: resolved_relay_port,
+                relay_protocol: &next_relay_proto,
+                relay_external_addr: next_relay_ext,
+            },
         )
         .await
         {
-            return err(1002, &msg);
+            return err(4108, &msg);
         }
     }
     if req.name.is_some() || req.remark.is_some() {
@@ -1431,6 +1633,8 @@ async fn update_client(
             .await;
     }
     if has_network_update {
+        let write_relay_port = has_relay_update
+            || (next_relay_enabled && (req.listen_ip.is_some() || req.port_range.is_some()));
         if let Err(e) = state
             .db
             .update_client_network(
@@ -1443,6 +1647,19 @@ async fn update_client(
                     port_range: req.port_range.as_deref().map(|s| s.trim().to_string()),
                     port_alloc_mode: req.port_alloc_mode.as_deref().map(|s| s.trim().to_string()),
                     allow_private_egress: req.allow_private_egress,
+                    relay_enabled: req.relay_enabled,
+                    relay_listen_ip: req.relay_listen_ip.as_deref().map(|s| s.trim().to_string()),
+                    relay_port: write_relay_port.then_some(resolved_relay_port),
+                    relay_port_auto: write_relay_port.then_some(resolved_relay_auto),
+                    relay_protocol: req
+                        .relay_protocol
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty()),
+                    relay_external_addr: req
+                        .relay_external_addr
+                        .as_deref()
+                        .map(|s| s.trim().to_string()),
                 },
             )
             .await
@@ -1464,7 +1681,8 @@ async fn update_client(
         || req.public_ipv6.is_some()
         || req.intranet_ip.is_some()
         || req.listen_ip.is_some()
-        || req.allow_private_egress.is_some();
+        || req.allow_private_egress.is_some()
+        || has_relay_update;
     if let Some(enabled) = req.enabled {
         if let Err(e) = state.db.set_client_enabled(&id, enabled).await {
             return err(500, &format!("{e}"));
@@ -4371,7 +4589,16 @@ mod tests {
             port_range: String::new(),
             port_alloc_mode: "sequential".into(),
             allow_private_egress: false,
+            relay_enabled: false,
+            relay_listen_ip: String::new(),
+            relay_port: 0,
+            relay_port_auto: false,
+            relay_protocol: "tls".into(),
+            relay_external_addr: String::new(),
+            relay_status: "stopped".into(),
+            relay_message: String::new(),
             supports_direct_tunnel: true,
+            supports_reverse_shared_relay: true,
             reported_ips: vec![],
         };
         assert_eq!(
@@ -4404,7 +4631,16 @@ mod tests {
                 "port_range": "",
                 "port_alloc_mode": "sequential",
                 "allow_private_egress": false,
+                "relay_enabled": false,
+                "relay_listen_ip": "",
+                "relay_port": 0,
+                "relay_port_auto": false,
+                "relay_protocol": "tls",
+                "relay_external_addr": "",
+                "relay_status": "stopped",
+                "relay_message": "",
                 "supports_direct_tunnel": true,
+                "supports_reverse_shared_relay": true,
                 "reported_ips": [],
             })
         );
