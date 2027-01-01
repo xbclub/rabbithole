@@ -185,6 +185,7 @@ export default function DirectTunnelsPage({
   const clients = useMemo(() => clientsQ.data ?? [], [clientsQ.data]);
   const allForwards = useMemo(() => forwardsQ.data ?? [], [forwardsQ.data]);
   const clientById = useMemo(() => new Map(clients.map((c) => [c.id, c])), [clients]);
+  const tunnelById = useMemo(() => new Map(tunnels.map((t) => [t.id, t])), [tunnels]);
 
   const forwardsByTunnel = useMemo(() => {
     const map = new Map<number, DirectForwardRow[]>();
@@ -663,6 +664,14 @@ export default function DirectTunnelsPage({
   function renderForwardRow(f: DirectForwardRow, showTunnelBadge: boolean) {
     const entryStatuses = f.entry_statuses ?? [];
     const isMultiEntry = entryStatuses.length > 1;
+    const prefExitIds = f.preferred_exit_client_ids ?? [];
+    const tunnelNodes = tunnelById.get(f.tunnel_id)?.nodes ?? [];
+    const prefExitLabels = prefExitIds.map(
+      (cid) =>
+        tunnelNodes.find((n) => n.client_id === cid)?.client_name ||
+        clientById.get(cid)?.name ||
+        cid,
+    );
 
     return (
       <div
@@ -680,6 +689,15 @@ export default function DirectTunnelsPage({
             <Badge variant="secondary" className="rh-mono text-[10px] uppercase">
               {f.protocol}
             </Badge>
+            {prefExitLabels.length > 0 ? (
+              <Badge
+                variant="outline"
+                className="inline-block max-w-56 truncate border-primary/35 bg-primary/5 text-[10px] text-primary"
+                title={`优先出口顺序：${prefExitLabels.join(' → ')}（全不可用自动故障转移）`}
+              >
+                优先出口: {prefExitLabels.join(' → ')}
+              </Badge>
+            ) : null}
             <StatusBadge
               signal={tunnelStatusSignal(f.runtime_status)}
               text={f.runtime_status}
@@ -2292,26 +2310,41 @@ export default function DirectTunnelsPage({
                   <div className="space-y-2 rounded-lg border border-border/80 bg-muted/20 p-3 text-xs">
                     {entrySummaries.length > 0 ? (
                       <div className="space-y-1.5">
-                        {entrySummaries.map((es) => (
-                          <div
-                            key={es.clientId}
-                            className={cn(
-                              'flex items-center justify-between rounded-md border px-2.5 py-1.5',
-                              es.ok
-                                ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                                : 'border-destructive/30 bg-destructive/10 text-destructive',
-                            )}
-                          >
-                            <span className="font-medium">
-                              {entrySummaries.length > 1
-                                ? `入口 ${es.clientName} → 目标（常驻池）`
-                                : '预计端到端业务往返延迟（常驻池）'}
-                            </span>
-                            <Mono className="font-semibold">
-                              {es.ok && es.totalRttMs !== null ? `≈ ${es.totalRttMs}ms` : '链路异常'}
-                            </Mono>
-                          </div>
-                        ))}
+                        {entrySummaries.map((es) => {
+                          const routeLabel =
+                            entrySummaries.length > 1
+                              ? es.exitClientName
+                                ? `入口 ${es.clientName} → ${es.exitClientName} → 目标（常驻池）`
+                                : `入口 ${es.clientName} → 目标（常驻池）`
+                              : es.exitClientName
+                                ? `预计端到端业务往返延迟（经 ${es.exitClientName}）`
+                                : '预计端到端业务往返延迟（常驻池）';
+                          return (
+                            <div
+                              key={es.clientId}
+                              className={cn(
+                                'flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5',
+                                !es.ok
+                                  ? 'border-destructive/30 bg-destructive/10 text-destructive'
+                                  : es.preferredFallback
+                                    ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                    : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+                              )}
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-medium">{routeLabel}</span>
+                                {es.ok && es.preferredFallback ? (
+                                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium">
+                                    优先出口不可用，已回落备出口
+                                  </span>
+                                ) : null}
+                              </div>
+                              <Mono className="font-semibold">
+                                {es.ok && es.totalRttMs !== null ? `≈ ${es.totalRttMs}ms` : '链路异常'}
+                              </Mono>
+                            </div>
+                          );
+                        })}
                       </div>
                     ) : null}
 

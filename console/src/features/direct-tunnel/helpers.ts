@@ -599,20 +599,28 @@ export interface EntryDiagnoseSummary {
   clientName: string;
   ok: boolean;
   totalRttMs: number | null;
+  exitNodeId?: number;
+  exitClientName?: string;
+  preferredFallback?: boolean;
 }
 
-/**
- * 按每个入口节点（`role === 'entry'`）独立估算端到端业务往返延迟（常驻池）：
- * - 下游跳层（`hop_index >= 1`）按层分组，每层取全部成功探测（`ok && typeof rtt_ms === 'number'`）的最小 RTT，
- *   不依赖 `node.status === 'ok'`，避免主备双出口单边宕机误判整条路径不可达；
- * - 每个入口节点独立取自身成功探测最小 RTT，与全部下游层最小 RTT 求和。
- */
-export function summarizeDiagnoseByEntry(diag: TunnelDiagnoseResult): EntryDiagnoseSummary[] {
+function resolveDiagnoseNodeId(node: TunnelDiagnoseResult['nodes'][number]): number | undefined {
+  if (typeof node.node_id === 'number' && node.node_id > 0) {
+    return node.node_id;
+  }
+  if (node.role === 'exit') {
+    for (const r of node.results ?? []) {
+      if (typeof r.node_id === 'number' && r.node_id > 0) {
+        return r.node_id;
+      }
+    }
+  }
+  return undefined;
+}
+
+function summarizeDiagnoseLegacyByHop(diag: TunnelDiagnoseResult): EntryDiagnoseSummary[] {
   const nodes = diag.nodes ?? [];
   const entries = nodes.filter((n) => n.role === 'entry');
-  if (entries.length === 0) return [];
-
-  // 收集全部下游跳层（hop_index >= 1）的最小成功 RTT
   const downstreamHops = new Map<number, number | null>();
   for (const n of nodes) {
     if (n.role === 'entry') continue;
@@ -625,7 +633,10 @@ export function summarizeDiagnoseByEntry(diag: TunnelDiagnoseResult): EntryDiagn
     if (okRtts.length > 0) {
       const best = Math.min(...okRtts);
       const prev = downstreamHops.get(n.hop_index);
-      downstreamHops.set(n.hop_index, prev === null || prev === undefined ? best : Math.min(prev, best));
+      downstreamHops.set(
+        n.hop_index,
+        prev === null || prev === undefined ? best : Math.min(prev, best),
+      );
     }
   }
 
@@ -656,6 +667,142 @@ export function summarizeDiagnoseByEntry(diag: TunnelDiagnoseResult): EntryDiagn
       clientName: en.client_name,
       ok: true,
       totalRttMs: Math.min(...okRtts) + downstreamSum,
+    };
+  });
+}
+
+/**
+ * 按每个入口节点（`role === 'entry'`）沿真实拓扑有向边估算端到端业务往返延迟（常驻池）：
+ * - 通过 `node_id` 构建真实有向无环图（DAG），自底向上按节点数组下标求解各入口到各可达出口的最短真实路径，
+ *   杜绝跨不同出口拼凑不存在的延迟（如将 A->出口2 与 出口1->目标 错误相加）；
+ * - 若诊断响应携带 `preferred_exit_node_ids`，按顺位选用首个完整可达的优先出口路径；
+ *   若全部优先出口均不可达但存在其他可达出口，自动回落最短备出口路径并标记 `preferredFallback: true`；
+ * - 兼容老服务端 3+ 跳缺少 `middle.node_id` 的响应，自动安全回落旧按层求最小逻辑零回归。
+ */
+export function summarizeDiagnoseByEntry(diag: TunnelDiagnoseResult): EntryDiagnoseSummary[] {
+  const nodes = diag.nodes ?? [];
+  const entriesWithIdx = nodes
+    .map((node, index) => ({ node, index }))
+    .filter((item) => item.node.role === 'entry');
+  if (entriesWithIdx.length === 0) return [];
+
+  // 老服务端 3+ 跳响应缺少 middle.node_id 时回落旧逻辑，避免将健康链路误判为异常
+  const hasLegacyMiddleWithoutId = nodes.some(
+    (n) => n.role === 'middle' && resolveDiagnoseNodeId(n) === undefined,
+  );
+  if (hasLegacyMiddleWithoutId) {
+    return summarizeDiagnoseLegacyByHop(diag);
+  }
+
+  const nodeIndexById = new Map<number, number>();
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (n.role === 'entry') continue;
+    const nid = resolveDiagnoseNodeId(n);
+    if (nid !== undefined) {
+      nodeIndexById.set(nid, i);
+    }
+  }
+
+  type ExitReach = { totalRttMs: number; exitClientName: string };
+  const bestToExit: Array<Map<number, ExitReach>> = nodes.map(() => new Map());
+
+  // 1. 出口节点底座：对全部成功探测目标取最小 RTT
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (n.role !== 'exit') continue;
+    const exitId = resolveDiagnoseNodeId(n);
+    if (exitId === undefined) continue;
+    const okRtts = (n.results ?? [])
+      .filter((r) => r.ok && typeof r.rtt_ms === 'number')
+      .map((r) => r.rtt_ms as number);
+    if (okRtts.length > 0) {
+      bestToExit[i].set(exitId, {
+        totalRttMs: Math.min(...okRtts),
+        exitClientName: n.client_name,
+      });
+    }
+  }
+
+  // 2. 非出口节点按 hop_index 降序自底向上转移（严格要求下游 hop_index > 当前 hop_index）
+  const nonExitIndices = nodes
+    .map((n, i) => ({ hop: n.hop_index, role: n.role, index: i }))
+    .filter((item) => item.role !== 'exit')
+    .sort((a, b) => b.hop - a.hop);
+
+  for (const { index: uIdx } of nonExitIndices) {
+    const u = nodes[uIdx];
+    const targetMap = bestToExit[uIdx];
+    for (const r of u.results ?? []) {
+      if (!r.ok || typeof r.rtt_ms !== 'number' || typeof r.node_id !== 'number' || r.node_id <= 0) {
+        continue;
+      }
+      const vIdx = nodeIndexById.get(r.node_id);
+      if (vIdx === undefined || nodes[vIdx].hop_index <= u.hop_index) {
+        continue;
+      }
+      for (const [exitId, tail] of bestToExit[vIdx]) {
+        const cand = r.rtt_ms + tail.totalRttMs;
+        const prev = targetMap.get(exitId);
+        if (prev === undefined || cand < prev.totalRttMs) {
+          targetMap.set(exitId, {
+            totalRttMs: cand,
+            exitClientName: tail.exitClientName,
+          });
+        }
+      }
+    }
+  }
+
+  const preferredExitIds = (diag.preferred_exit_node_ids ?? []).filter(
+    (id) => typeof id === 'number' && id > 0,
+  );
+
+  return entriesWithIdx.map(({ node: en, index: enIdx }) => {
+    const reach = bestToExit[enIdx];
+    if (reach.size === 0) {
+      return {
+        clientId: en.client_id,
+        clientName: en.client_name,
+        ok: false,
+        totalRttMs: null,
+      };
+    }
+
+    if (preferredExitIds.length > 0) {
+      for (const prefId of preferredExitIds) {
+        const hit = reach.get(prefId);
+        if (hit !== undefined) {
+          return {
+            clientId: en.client_id,
+            clientName: en.client_name,
+            ok: true,
+            totalRttMs: hit.totalRttMs,
+            exitNodeId: prefId,
+            exitClientName: hit.exitClientName,
+            preferredFallback: false,
+          };
+        }
+      }
+    }
+
+    let bestExitId: number | undefined;
+    let bestReach: ExitReach | undefined;
+    for (const [exitId, info] of reach) {
+      if (bestReach === undefined || info.totalRttMs < bestReach.totalRttMs) {
+        bestExitId = exitId;
+        bestReach = info;
+      }
+    }
+
+    return {
+      clientId: en.client_id,
+      clientName: en.client_name,
+      ok: true,
+      totalRttMs: bestReach!.totalRttMs,
+      exitNodeId: bestExitId,
+      exitClientName: bestReach!.exitClientName,
+      preferredFallback: preferredExitIds.length > 0,
     };
   });
 }

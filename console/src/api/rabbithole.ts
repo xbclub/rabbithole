@@ -335,6 +335,7 @@ export interface DirectForwardRow {
   runtime_message: string;
   entry_statuses?: ForwardEntryStatusView[];
   remark: string;
+  preferred_exit_client_ids?: string[];
   created_at: number;
   updated_at: number;
 }
@@ -353,6 +354,7 @@ export interface UpsertDirectForwardPayload {
   bandwidth_limit: string;
   max_conns: number;
   remark: string;
+  preferred_exit_client_ids?: string[];
 }
 
 export interface TunnelDiagnoseResult {
@@ -363,7 +365,9 @@ export interface TunnelDiagnoseResult {
   request_id: number;
   target_addr: null | string;
   target_addrs?: string[];
+  preferred_exit_node_ids?: number[];
   nodes: Array<{
+    node_id?: number;
     client_id: string;
     client_name: string;
     role: string;

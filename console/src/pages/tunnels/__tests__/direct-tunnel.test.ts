@@ -310,8 +310,270 @@ describe('Direct Tunnel 路由与辅助函数', () => {
       ],
     });
     expect(res).toEqual([
-      { clientId: 'en-a', clientName: 'entry-a', ok: true, totalRttMs: 37 },
+      {
+        clientId: 'en-a',
+        clientName: 'entry-a',
+        ok: true,
+        totalRttMs: 37,
+        exitNodeId: 11,
+        exitClientName: 'exit-1',
+        preferredFallback: false,
+      },
       { clientId: 'en-b', clientName: 'entry-b', ok: false, totalRttMs: null },
+    ]);
+  });
+
+  it('summarizeDiagnoseByEntry 按真实拓扑边求端到端延迟，不跨出口拼凑且联动优先出口与回落', () => {
+    // 复现真实双出口场景：bj4 -> bgw(44ms) + bgw->目标(138ms) = 182ms；
+    // bj4 -> hk-local(43ms) + hk-local->目标(164ms) = 207ms；绝不可拼成 43+138=181ms
+    const baseDiag = {
+      tunnel_id: 2,
+      request_id: 20,
+      target_addr: '203.0.113.10:443',
+      nodes: [
+        {
+          node_id: 1,
+          client_id: 'bj4',
+          client_name: '腾讯云-北京4',
+          role: 'entry',
+          hop_index: 0,
+          status: 'ok',
+          message: '探测正常',
+          results: [
+            { node_id: 21, addr: '10.0.0.21:30001', ok: true, rtt_ms: 44 },
+            { node_id: 22, addr: '10.0.0.22:30002', ok: true, rtt_ms: 43 },
+          ],
+        },
+        {
+          node_id: 21,
+          client_id: 'bgw',
+          client_name: '野草云-bgw',
+          role: 'exit',
+          hop_index: 1,
+          status: 'ok',
+          message: '探测正常',
+          results: [
+            { node_id: 21, addr: '203.0.113.10:443', ok: false, error: 'timeout' },
+            { node_id: 21, addr: '203.0.113.11:443', ok: true, rtt_ms: 138 },
+            { node_id: 21, addr: '203.0.113.12:443', ok: true, rtt_ms: 160 },
+          ],
+        },
+        {
+          node_id: 22,
+          client_id: 'hk-local',
+          client_name: '野草云-hk-local',
+          role: 'exit',
+          hop_index: 1,
+          status: 'ok',
+          message: '探测正常',
+          results: [{ node_id: 22, addr: '203.0.113.10:443', ok: true, rtt_ms: 164 }],
+        },
+      ],
+    };
+
+    // 1. 无优先出口：取真实最短路径 44+138=182ms（经 bgw），不拼成 181ms
+    expect(summarizeDiagnoseByEntry(baseDiag)).toEqual([
+      {
+        clientId: 'bj4',
+        clientName: '腾讯云-北京4',
+        ok: true,
+        totalRttMs: 182,
+        exitNodeId: 21,
+        exitClientName: '野草云-bgw',
+        preferredFallback: false,
+      },
+    ]);
+
+    // 2. 指定优先出口 hk-local(22)：按优先出口路径展示 43+164=207ms
+    expect(
+      summarizeDiagnoseByEntry({
+        ...baseDiag,
+        preferred_exit_node_ids: [22],
+      }),
+    ).toEqual([
+      {
+        clientId: 'bj4',
+        clientName: '腾讯云-北京4',
+        ok: true,
+        totalRttMs: 207,
+        exitNodeId: 22,
+        exitClientName: '野草云-hk-local',
+        preferredFallback: false,
+      },
+    ]);
+
+    // 3. 优先出口 hk-local(22) 到目标不通时，自动回落 bgw(21) 并标记 preferredFallback: true
+    expect(
+      summarizeDiagnoseByEntry({
+        ...baseDiag,
+        preferred_exit_node_ids: [22],
+        nodes: baseDiag.nodes.map((n) =>
+          n.node_id === 22
+            ? {
+                ...n,
+                status: 'failed',
+                results: [{ node_id: 22, addr: '203.0.113.10:443', ok: false, error: 'refused' }],
+              }
+            : n,
+        ),
+      }),
+    ).toEqual([
+      {
+        clientId: 'bj4',
+        clientName: '腾讯云-北京4',
+        ok: true,
+        totalRttMs: 182,
+        exitNodeId: 21,
+        exitClientName: '野草云-bgw',
+        preferredFallback: true,
+      },
+    ]);
+
+    // 4. 全部出口不可达时 ok: false，不得输出 preferredFallback: true
+    expect(
+      summarizeDiagnoseByEntry({
+        ...baseDiag,
+        preferred_exit_node_ids: [22],
+        nodes: baseDiag.nodes.map((n) =>
+          n.role === 'exit'
+            ? {
+                ...n,
+                status: 'failed',
+                results: [{ node_id: 0, addr: '', ok: false, error: 'no exit listener' }],
+              }
+            : n,
+        ),
+      }),
+    ).toEqual([
+      {
+        clientId: 'bj4',
+        clientName: '腾讯云-北京4',
+        ok: false,
+        totalRttMs: null,
+      },
+    ]);
+  });
+
+  it('summarizeDiagnoseByEntry 支持 3 跳 DAG 与老服务端缺 node_id 兼容回落', () => {
+    // 3 跳 DAG：en -> mid1(10ms) -> ex1(50ms) -> target(100ms) = 160ms;
+    // en -> mid2(20ms) -> ex2(10ms) -> target(40ms) = 70ms（不跨 mid1+ex2 拼出 10+10+40=60ms）
+    const res3Hop = summarizeDiagnoseByEntry({
+      tunnel_id: 3,
+      request_id: 30,
+      target_addr: '1.1.1.1:443',
+      nodes: [
+        {
+          node_id: 1,
+          client_id: 'en',
+          client_name: 'entry',
+          role: 'entry',
+          hop_index: 0,
+          status: 'ok',
+          message: 'ok',
+          results: [
+            { node_id: 10, addr: 'm1:1', ok: true, rtt_ms: 10 },
+            { node_id: 11, addr: 'm2:1', ok: true, rtt_ms: 20 },
+          ],
+        },
+        {
+          node_id: 10,
+          client_id: 'm1',
+          client_name: 'mid-1',
+          role: 'middle',
+          hop_index: 1,
+          status: 'ok',
+          message: 'ok',
+          results: [
+            { node_id: 20, addr: 'e1:1', ok: true, rtt_ms: 50 },
+            { node_id: 21, addr: 'e2:1', ok: false, error: 'timeout' },
+          ],
+        },
+        {
+          node_id: 11,
+          client_id: 'm2',
+          client_name: 'mid-2',
+          role: 'middle',
+          hop_index: 1,
+          status: 'ok',
+          message: 'ok',
+          results: [{ node_id: 21, addr: 'e2:1', ok: true, rtt_ms: 10 }],
+        },
+        {
+          node_id: 20,
+          client_id: 'e1',
+          client_name: 'exit-1',
+          role: 'exit',
+          hop_index: 2,
+          status: 'ok',
+          message: 'ok',
+          results: [{ node_id: 20, addr: '1.1.1.1:443', ok: true, rtt_ms: 100 }],
+        },
+        {
+          node_id: 21,
+          client_id: 'e2',
+          client_name: 'exit-2',
+          role: 'exit',
+          hop_index: 2,
+          status: 'ok',
+          message: 'ok',
+          results: [{ node_id: 21, addr: '1.1.1.1:443', ok: true, rtt_ms: 40 }],
+        },
+      ],
+    });
+    expect(res3Hop).toEqual([
+      {
+        clientId: 'en',
+        clientName: 'entry',
+        ok: true,
+        totalRttMs: 70,
+        exitNodeId: 21,
+        exitClientName: 'exit-2',
+        preferredFallback: false,
+      },
+    ]);
+
+    // 老服务端 3 跳响应缺少 middle.node_id：安全回落按层最小逻辑，绝不误报链路异常
+    const legacy3Hop = summarizeDiagnoseByEntry({
+      tunnel_id: 4,
+      request_id: 40,
+      target_addr: '1.1.1.1:443',
+      nodes: [
+        {
+          client_id: 'en',
+          client_name: 'entry',
+          role: 'entry',
+          hop_index: 0,
+          status: 'ok',
+          message: 'ok',
+          results: [{ node_id: 10, addr: 'm1:1', ok: true, rtt_ms: 10 }],
+        },
+        {
+          client_id: 'm1',
+          client_name: 'mid-1',
+          role: 'middle',
+          hop_index: 1,
+          status: 'ok',
+          message: 'ok',
+          results: [{ node_id: 20, addr: 'e1:1', ok: true, rtt_ms: 15 }],
+        },
+        {
+          client_id: 'e1',
+          client_name: 'exit-1',
+          role: 'exit',
+          hop_index: 2,
+          status: 'ok',
+          message: 'ok',
+          results: [{ node_id: 20, addr: '1.1.1.1:443', ok: true, rtt_ms: 30 }],
+        },
+      ],
+    });
+    expect(legacy3Hop).toEqual([
+      {
+        clientId: 'en',
+        clientName: 'entry',
+        ok: true,
+        totalRttMs: 55,
+      },
     ]);
   });
 

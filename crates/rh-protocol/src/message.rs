@@ -605,6 +605,7 @@ mod tests {
                     proxy_proto_out: ProxyProto::V2,
                     bandwidth_limit: Some("20MB".into()),
                     max_conns: 128,
+                    preferred_exit_node_ids: vec![10],
                 })),
                 SyncEntity::ReverseDial(Box::new(crate::ReverseDialSpec {
                     id: 3,

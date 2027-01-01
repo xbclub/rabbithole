@@ -80,6 +80,10 @@ impl Db {
                 "0007_direct_tunnel_reverse_shared_relay",
                 include_str!("../../../migrations/0007_direct_tunnel_reverse_shared_relay.sql"),
             ),
+            (
+                "0008_direct_forward_preferred_exits",
+                include_str!("../../../migrations/0008_direct_forward_preferred_exits.sql"),
+            ),
         ];
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)",
@@ -1467,6 +1471,56 @@ impl Db {
                 .await?;
             }
         }
+        // 3. 事务内联动清理该隧道下所有转发规则中已不属于新 exit 集合的 preferred_exit_client_ids
+        let desired_exits: std::collections::HashSet<&str> = nodes
+            .iter()
+            .filter(|n| n.role == "exit")
+            .map(|n| n.client_id.as_str())
+            .collect();
+        let fwd_rows = sqlx::query(
+            "SELECT id, preferred_exit_client_ids FROM direct_tunnel_forwards WHERE tunnel_id = ?1",
+        )
+        .bind(tunnel_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for fr in fwd_rows {
+            let fid: i64 = fr.get(0);
+            let raw_pref: String = fr.get(1);
+            let (filtered, needs_update) = match serde_json::from_str::<Vec<String>>(&raw_pref) {
+                Ok(cur_pref) => {
+                    if cur_pref.is_empty() {
+                        continue;
+                    }
+                    let next: Vec<String> = cur_pref
+                        .iter()
+                        .filter(|cid| desired_exits.contains(cid.as_str()))
+                        .cloned()
+                        .collect();
+                    let changed = next.len() != cur_pref.len();
+                    (next, changed)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        tunnel_id,
+                        forward_id = fid,
+                        error = %e,
+                        "corrupted preferred_exit_client_ids JSON in direct_tunnel_forwards; repairing to []"
+                    );
+                    (Vec::new(), true)
+                }
+            };
+            if needs_update {
+                let next_json = serde_json::to_string(&filtered)?;
+                sqlx::query(
+                    "UPDATE direct_tunnel_forwards SET preferred_exit_client_ids = ?2, updated_at = ?3 WHERE id = ?1",
+                )
+                .bind(fid)
+                .bind(&next_json)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         let revs = Self::bump_clients_in_tx(&mut tx, bump_clients).await?;
         tx.commit().await?;
         Ok((true, revs))
@@ -1667,12 +1721,13 @@ impl Db {
     ) -> Result<(i64, Vec<(String, i64)>)> {
         let now = now_ms();
         let addrs_json = serde_json::to_string(&f.remote_addrs)?;
+        let pref_exits_json = serde_json::to_string(&f.preferred_exit_client_ids)?;
         let mut tx = self.pool.begin().await?;
         let r = sqlx::query(
-            "INSERT INTO direct_tunnel_forwards (tunnel_id, name, enabled, protocol, listen_ip, listen_port, port_auto, remote_addrs, target_strategy, proxy_proto_in, proxy_proto_out, bandwidth_limit, max_conns, bytes_in, bytes_out, runtime_status, runtime_message, remark, created_at, updated_at) \
+            "INSERT INTO direct_tunnel_forwards (tunnel_id, name, enabled, protocol, listen_ip, listen_port, port_auto, remote_addrs, target_strategy, proxy_proto_in, proxy_proto_out, bandwidth_limit, max_conns, bytes_in, bytes_out, runtime_status, runtime_message, remark, created_at, updated_at, preferred_exit_client_ids) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, \
              CASE WHEN ?3 = 1 AND EXISTS(SELECT 1 FROM direct_tunnels WHERE id = ?1 AND enabled = 1) THEN 'pending' ELSE 'stopped' END, \
-             '', ?14, ?15, ?15)",
+             '', ?14, ?15, ?15, ?16)",
         )
         .bind(f.tunnel_id)
         .bind(&f.name)
@@ -1689,6 +1744,7 @@ impl Db {
         .bind(f.max_conns as i64)
         .bind(&f.remark)
         .bind(now)
+        .bind(&pref_exits_json)
         .execute(&mut *tx)
         .await?;
         let fid = r.last_insert_rowid();
@@ -1705,11 +1761,12 @@ impl Db {
     ) -> Result<(bool, Vec<(String, i64)>)> {
         let now = now_ms();
         let addrs_json = serde_json::to_string(&f.remote_addrs)?;
+        let pref_exits_json = serde_json::to_string(&f.preferred_exit_client_ids)?;
         let mut tx = self.pool.begin().await?;
         let r = sqlx::query(
             "UPDATE direct_tunnel_forwards SET tunnel_id=?2, name=?3, enabled=?4, protocol=?5, listen_ip=?6, listen_port=?7, port_auto=?8, remote_addrs=?9, target_strategy=?10, proxy_proto_in=?11, proxy_proto_out=?12, bandwidth_limit=?13, max_conns=?14, \
              runtime_status=CASE WHEN ?4 = 1 AND EXISTS(SELECT 1 FROM direct_tunnels WHERE id = ?2 AND enabled = 1) THEN 'pending' ELSE 'stopped' END, \
-             runtime_message='', remark=?15, updated_at=?16 WHERE id=?1",
+             runtime_message='', remark=?15, updated_at=?16, preferred_exit_client_ids=?17 WHERE id=?1",
         )
         .bind(id)
         .bind(f.tunnel_id)
@@ -1727,6 +1784,7 @@ impl Db {
         .bind(f.max_conns as i64)
         .bind(&f.remark)
         .bind(now)
+        .bind(&pref_exits_json)
         .execute(&mut *tx)
         .await?;
         if r.rows_affected() == 0 {
@@ -1740,7 +1798,7 @@ impl Db {
 
     pub async fn get_direct_forward(&self, id: i64) -> Result<Option<DirectTunnelForwardRow>> {
         let row = sqlx::query(
-            "SELECT id, tunnel_id, name, enabled, protocol, listen_ip, listen_port, port_auto, remote_addrs, target_strategy, proxy_proto_in, proxy_proto_out, bandwidth_limit, max_conns, bytes_in, bytes_out, runtime_status, runtime_message, remark, created_at, updated_at \
+            "SELECT id, tunnel_id, name, enabled, protocol, listen_ip, listen_port, port_auto, remote_addrs, target_strategy, proxy_proto_in, proxy_proto_out, bandwidth_limit, max_conns, bytes_in, bytes_out, runtime_status, runtime_message, remark, created_at, updated_at, preferred_exit_client_ids \
              FROM direct_tunnel_forwards WHERE id = ?1",
         )
         .bind(id)
@@ -1755,7 +1813,7 @@ impl Db {
     ) -> Result<Vec<DirectTunnelForwardRow>> {
         let rows = if let Some(tid) = tunnel_id {
             sqlx::query(
-                "SELECT id, tunnel_id, name, enabled, protocol, listen_ip, listen_port, port_auto, remote_addrs, target_strategy, proxy_proto_in, proxy_proto_out, bandwidth_limit, max_conns, bytes_in, bytes_out, runtime_status, runtime_message, remark, created_at, updated_at \
+                "SELECT id, tunnel_id, name, enabled, protocol, listen_ip, listen_port, port_auto, remote_addrs, target_strategy, proxy_proto_in, proxy_proto_out, bandwidth_limit, max_conns, bytes_in, bytes_out, runtime_status, runtime_message, remark, created_at, updated_at, preferred_exit_client_ids \
                  FROM direct_tunnel_forwards WHERE tunnel_id = ?1 ORDER BY created_at, id",
             )
             .bind(tid)
@@ -1763,7 +1821,7 @@ impl Db {
             .await?
         } else {
             sqlx::query(
-                "SELECT id, tunnel_id, name, enabled, protocol, listen_ip, listen_port, port_auto, remote_addrs, target_strategy, proxy_proto_in, proxy_proto_out, bandwidth_limit, max_conns, bytes_in, bytes_out, runtime_status, runtime_message, remark, created_at, updated_at \
+                "SELECT id, tunnel_id, name, enabled, protocol, listen_ip, listen_port, port_auto, remote_addrs, target_strategy, proxy_proto_in, proxy_proto_out, bandwidth_limit, max_conns, bytes_in, bytes_out, runtime_status, runtime_message, remark, created_at, updated_at, preferred_exit_client_ids \
                  FROM direct_tunnel_forwards ORDER BY created_at, id",
             )
             .fetch_all(&self.pool)
@@ -2303,14 +2361,26 @@ pub struct DirectTunnelForwardRow {
     pub remark: String,
     pub created_at: i64,
     pub updated_at: i64,
+    pub preferred_exit_client_ids: Vec<String>,
 }
 
 impl DirectTunnelForwardRow {
     fn from_row(r: &SqliteRow) -> Self {
+        let id: i64 = r.get(0);
         let raw_addrs: String = r.get(8);
         let remote_addrs: Vec<String> = serde_json::from_str(&raw_addrs).unwrap_or_default();
+        let raw_pref: String = r.get(21);
+        let preferred_exit_client_ids: Vec<String> = serde_json::from_str(&raw_pref)
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    forward_id = id,
+                    error = %e,
+                    "failed to parse preferred_exit_client_ids JSON; defaulting to []"
+                );
+                Vec::new()
+            });
         Self {
-            id: r.get(0),
+            id,
             tunnel_id: r.get(1),
             name: r.get(2),
             enabled: r.get::<i64, _>(3) != 0,
@@ -2331,6 +2401,7 @@ impl DirectTunnelForwardRow {
             remark: r.get(18),
             created_at: r.get(19),
             updated_at: r.get(20),
+            preferred_exit_client_ids,
         }
     }
 }
@@ -2420,6 +2491,7 @@ pub struct NewDirectTunnelForward {
     pub bandwidth_limit: String,
     pub max_conns: u32,
     pub remark: String,
+    pub preferred_exit_client_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -2759,6 +2831,7 @@ mod tests {
                     bandwidth_limit: "10MB".into(),
                     max_conns: 100,
                     remark: String::new(),
+                    preferred_exit_client_ids: Vec::new(),
                 },
                 &["c-entry".into()],
             )
@@ -2917,6 +2990,7 @@ mod tests {
                     bandwidth_limit: String::new(),
                     max_conns: 0,
                     remark: String::new(),
+                    preferred_exit_client_ids: Vec::new(),
                 },
                 &["c-entry".into()],
             )
@@ -3006,5 +3080,200 @@ mod tests {
         assert!(entry_u.reverse_use_shared_relay);
         assert_eq!(exit_u.connect_mode, "auto");
         assert_eq!(exit_u.resolved_connect_mode, "reverse");
+    }
+
+    #[tokio::test]
+    async fn direct_tunnel_preferred_exits_crud_and_tx_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pref_exits.db");
+        let db = Db::open(db_path.to_str().unwrap()).await.unwrap();
+        db.create_client("c-en", "entry", "s-en", "").await.unwrap();
+        db.create_client("c-mid", "mid", "s-mid", "").await.unwrap();
+        db.create_client("c-ex1", "exit-1", "s-ex1", "")
+            .await
+            .unwrap();
+        db.create_client("c-ex2", "exit-2", "s-ex2", "")
+            .await
+            .unwrap();
+
+        let mk_node = |cid: &str, role: &str, hop: i64, port: u16| NewDirectTunnelNode {
+            client_id: cid.into(),
+            role: role.into(),
+            hop_index: hop,
+            listen_port: port,
+            port_auto: false,
+            connect_ip: String::new(),
+            protocol: String::new(),
+            strategy: "fifo".into(),
+            auth_secret: if role == "entry" {
+                String::new()
+            } else {
+                "a".repeat(64)
+            },
+            auth_secret_old: String::new(),
+            auth_version: 1,
+            priority: 100,
+            connect_mode: "forward".into(),
+            resolved_connect_mode: "forward".into(),
+            use_shared_relay: false,
+            reverse_use_shared_relay: false,
+        };
+        let tun = NewDirectTunnel {
+            name: "dt-pref".into(),
+            enabled: true,
+            protocol: "tls".into(),
+            ip_preference: "auto".into(),
+            use_compression: false,
+            allow_private_targets: false,
+            bandwidth_limit: String::new(),
+            remark: String::new(),
+        };
+        let (tid, _) = db
+            .create_direct_tunnel_with_nodes(
+                &tun,
+                &[
+                    mk_node("c-en", "entry", 0, 0),
+                    mk_node("c-ex1", "exit", 1, 31001),
+                    mk_node("c-ex2", "exit", 1, 31002),
+                ],
+                &["c-en".into(), "c-ex1".into(), "c-ex2".into()],
+            )
+            .await
+            .unwrap();
+
+        let (fid, _) = db
+            .create_direct_forward(
+                &NewDirectTunnelForward {
+                    tunnel_id: tid,
+                    name: "f-pref".into(),
+                    enabled: true,
+                    protocol: "tcp".into(),
+                    listen_ip: String::new(),
+                    listen_port: 26001,
+                    port_auto: false,
+                    remote_addrs: vec!["1.1.1.1:443".into()],
+                    target_strategy: "fifo".into(),
+                    proxy_proto_in: "none".into(),
+                    proxy_proto_out: "none".into(),
+                    bandwidth_limit: String::new(),
+                    max_conns: 0,
+                    remark: String::new(),
+                    preferred_exit_client_ids: vec!["c-ex2".into(), "c-ex1".into()],
+                },
+                &["c-en".into()],
+            )
+            .await
+            .unwrap();
+        let row = db.get_direct_forward(fid).await.unwrap().unwrap();
+        assert_eq!(row.preferred_exit_client_ids, vec!["c-ex2", "c-ex1"]);
+        let all_fwds = db.list_direct_forwards(None).await.unwrap();
+        assert_eq!(all_fwds.len(), 1);
+        assert_eq!(
+            all_fwds[0].preferred_exit_client_ids,
+            vec!["c-ex2", "c-ex1"]
+        );
+
+        // 1. 插入 middle 跳使 exit hop_index 从 1 变 2：出口 client_id 仍在 exit 集合中，preferred_exit_client_ids 完整保留
+        let (ok, _) = db
+            .update_direct_tunnel_with_nodes(
+                tid,
+                &tun,
+                &[
+                    mk_node("c-en", "entry", 0, 0),
+                    mk_node("c-mid", "middle", 1, 31000),
+                    mk_node("c-ex1", "exit", 2, 31001),
+                    mk_node("c-ex2", "exit", 2, 31002),
+                ],
+                &[
+                    "c-en".into(),
+                    "c-mid".into(),
+                    "c-ex1".into(),
+                    "c-ex2".into(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(ok);
+        let row_after_mid = db.get_direct_forward(fid).await.unwrap().unwrap();
+        assert_eq!(
+            row_after_mid.preferred_exit_client_ids,
+            vec!["c-ex2", "c-ex1"]
+        );
+
+        // 2. 移除 c-ex2 且将 c-ex1 保留为 exit：事务自动裁剪掉 c-ex2，仅剩 c-ex1
+        let (ok, _) = db
+            .update_direct_tunnel_with_nodes(
+                tid,
+                &tun,
+                &[
+                    mk_node("c-en", "entry", 0, 0),
+                    mk_node("c-mid", "middle", 1, 31000),
+                    mk_node("c-ex1", "exit", 2, 31001),
+                ],
+                &[
+                    "c-en".into(),
+                    "c-mid".into(),
+                    "c-ex1".into(),
+                    "c-ex2".into(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(ok);
+        let row_pruned = db.get_direct_forward(fid).await.unwrap().unwrap();
+        assert_eq!(row_pruned.preferred_exit_client_ids, vec!["c-ex1"]);
+
+        // 3. 将 c-ex1 改为 middle、c-ex2 重新设为 exit：原 exit c-ex1 不再是 exit，自动裁剪清空
+        let (ok, _) = db
+            .update_direct_tunnel_with_nodes(
+                tid,
+                &tun,
+                &[
+                    mk_node("c-en", "entry", 0, 0),
+                    mk_node("c-ex1", "middle", 1, 31001),
+                    mk_node("c-ex2", "exit", 2, 31002),
+                ],
+                &[
+                    "c-en".into(),
+                    "c-ex1".into(),
+                    "c-ex2".into(),
+                    "c-mid".into(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(ok);
+        let row_role_changed = db.get_direct_forward(fid).await.unwrap().unwrap();
+        assert!(row_role_changed.preferred_exit_client_ids.is_empty());
+
+        // 4. 损坏的 preferred_exit_client_ids JSON 在 update_direct_tunnel_with_nodes 事务内原地修复为 []
+        sqlx::query(
+            "UPDATE direct_tunnel_forwards SET preferred_exit_client_ids = '{bad' WHERE id = ?1",
+        )
+        .bind(fid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let (ok, _) = db
+            .update_direct_tunnel_with_nodes(
+                tid,
+                &tun,
+                &[
+                    mk_node("c-en", "entry", 0, 0),
+                    mk_node("c-ex2", "exit", 1, 31002),
+                ],
+                &["c-en".into(), "c-ex2".into()],
+            )
+            .await
+            .unwrap();
+        assert!(ok);
+        let raw_after: String = sqlx::query_scalar(
+            "SELECT preferred_exit_client_ids FROM direct_tunnel_forwards WHERE id = ?1",
+        )
+        .bind(fid)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(raw_after, "[]");
     }
 }

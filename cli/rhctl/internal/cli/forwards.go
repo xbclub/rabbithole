@@ -58,22 +58,27 @@ func newForwardsListCmd() *cobra.Command {
 				}
 				return output(raw, func() error {
 					var rows []struct {
-						ID            int64    `json:"id"`
-						TunnelID      int64    `json:"tunnel_id"`
-						Name          string   `json:"name"`
-						Protocol      string   `json:"protocol"`
-						ListenPort    uint16   `json:"listen_port"`
-						RemoteAddrs   []string `json:"remote_addrs"`
-						Enabled       bool     `json:"enabled"`
-						RuntimeStatus string   `json:"runtime_status"`
-						BytesIn       uint64   `json:"bytes_in"`
-						BytesOut      uint64   `json:"bytes_out"`
+						ID                     int64    `json:"id"`
+						TunnelID               int64    `json:"tunnel_id"`
+						Name                   string   `json:"name"`
+						Protocol               string   `json:"protocol"`
+						ListenPort             uint16   `json:"listen_port"`
+						RemoteAddrs            []string `json:"remote_addrs"`
+						PreferredExitClientIDs []string `json:"preferred_exit_client_ids"`
+						Enabled                bool     `json:"enabled"`
+						RuntimeStatus          string   `json:"runtime_status"`
+						BytesIn                uint64   `json:"bytes_in"`
+						BytesOut               uint64   `json:"bytes_out"`
 					}
 					if err := json.Unmarshal(raw, &rows); err != nil {
 						return fmt.Errorf("响应解码失败: %w", err)
 					}
 					out := make([][]string, 0, len(rows))
 					for _, r := range rows {
+						exits := "-"
+						if len(r.PreferredExitClientIDs) > 0 {
+							exits = strings.Join(r.PreferredExitClientIDs, ",")
+						}
 						out = append(out, []string{
 							strconv.FormatInt(r.ID, 10),
 							strconv.FormatInt(r.TunnelID, 10),
@@ -81,13 +86,14 @@ func newForwardsListCmd() *cobra.Command {
 							r.Protocol,
 							strconv.Itoa(int(r.ListenPort)),
 							strings.Join(r.RemoteAddrs, ","),
+							exits,
 							boolStr(r.Enabled),
 							r.RuntimeStatus,
 							fmt.Sprintf("%d/%d", r.BytesIn, r.BytesOut),
 						})
 					}
 					return WriteTable(os.Stdout,
-						[]string{"id", "tunnel", "name", "proto", "port", "targets", "enabled", "status", "in/out"}, out)
+						[]string{"id", "tunnel", "name", "proto", "port", "targets", "preferred_exits", "enabled", "status", "in/out"}, out)
 				})
 			})
 		},
@@ -96,12 +102,33 @@ func newForwardsListCmd() *cobra.Command {
 	return cmd
 }
 
+func normalizePreferredExits(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, s := range raw {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
 func newForwardsCreateCmd() *cobra.Command {
 	var tunnelID int64
 	var name, proto, listenIP, strategy, ppIn, ppOut, bw, remark string
 	var listenPort uint16
 	var maxConns uint32
 	var remoteAddrs []string
+	var preferredExits []string
 	var disabled bool
 	cmd := &cobra.Command{
 		Use:   "create",
@@ -112,19 +139,20 @@ func newForwardsCreateCmd() *cobra.Command {
 				return fmt.Errorf("必须提供 --tunnel、--name 与至少一个 --target")
 			}
 			req := api.UpsertDirectForwardReq{
-				TunnelID:       tunnelID,
-				Name:           name,
-				Enabled:        !disabled,
-				Protocol:       proto,
-				ListenIP:       listenIP,
-				ListenPort:     listenPort,
-				RemoteAddrs:    remoteAddrs,
-				TargetStrategy: strategy,
-				ProxyProtoIn:   ppIn,
-				ProxyProtoOut:  ppOut,
-				BandwidthLimit: bw,
-				MaxConns:       maxConns,
-				Remark:         remark,
+				TunnelID:               tunnelID,
+				Name:                   name,
+				Enabled:                !disabled,
+				Protocol:               proto,
+				ListenIP:               listenIP,
+				ListenPort:             listenPort,
+				RemoteAddrs:            remoteAddrs,
+				TargetStrategy:         strategy,
+				ProxyProtoIn:           ppIn,
+				ProxyProtoOut:          ppOut,
+				BandwidthLimit:         bw,
+				MaxConns:               maxConns,
+				Remark:                 remark,
+				PreferredExitClientIDs: normalizePreferredExits(preferredExits),
 			}
 			return withClient(func(c *api.Client) error {
 				var raw json.RawMessage
@@ -162,6 +190,7 @@ func newForwardsCreateCmd() *cobra.Command {
 	f.Uint32Var(&maxConns, "max-conns", 0, "最大并发连接数(0=不限)")
 	f.BoolVar(&disabled, "disabled", false, "创建为停用状态")
 	f.StringVar(&remark, "remark", "", "备注")
+	f.StringSliceVar(&preferredExits, "preferred-exits", nil, "优先出口节点 client_id 有序列表(可重复或逗号分隔)")
 	return cmd
 }
 

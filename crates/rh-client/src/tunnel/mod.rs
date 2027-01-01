@@ -1157,11 +1157,19 @@ impl TunnelRuntime {
             return;
         }
         // spec 完全相同则跳过重启，实现重连 ServiceSync 零中断收敛；
-        // 若规则自身字段变化（含限速/目标/端口），先经退出闩锁等待旧监听器释放端口后重建。
+        // 若仅 preferred_exit_node_ids 变化，原地原子热更新优先出口而不中断存量 TCP/UDP 连接；
+        // 若规则其余字段变化（含限速/目标/端口），先经退出闩锁等待旧监听器释放端口后重建。
         {
-            let g = self.forwards.lock().await;
-            if let Some(existing) = g.get(&id) {
+            let mut g = self.forwards.lock().await;
+            if let Some(existing) = g.get_mut(&id) {
                 if existing.spec == spec {
+                    drop(g);
+                    self.send_apply_ok(revision, ENTITY_TUNNEL_FORWARD, id)
+                        .await;
+                    return;
+                }
+                if is_only_preferred_exits_changed(&existing.spec, &spec) {
+                    existing.update_preferred_exits(spec.preferred_exit_node_ids);
                     drop(g);
                     self.send_apply_ok(revision, ENTITY_TUNNEL_FORWARD, id)
                         .await;
@@ -1194,6 +1202,15 @@ impl TunnelRuntime {
             }
         }
     }
+}
+
+fn is_only_preferred_exits_changed(old: &TunnelForwardSpec, new: &TunnelForwardSpec) -> bool {
+    if old == new {
+        return false;
+    }
+    let mut normalized = new.clone();
+    normalized.preferred_exit_node_ids = old.preferred_exit_node_ids.clone();
+    *old == normalized
 }
 
 #[cfg(test)]
@@ -1319,6 +1336,7 @@ mod tests {
                     proxy_proto_out: ProxyProto::None,
                     bandwidth_limit: None,
                     max_conns: 0,
+                    preferred_exit_node_ids: Vec::new(),
                 }],
             )
             .await;
@@ -1376,6 +1394,7 @@ mod tests {
                 proxy_proto_out: ProxyProto::None,
                 bandwidth_limit: None,
                 max_conns: 0,
+                preferred_exit_node_ids: Vec::new(),
             },
         );
         // 同步通过一次 teardown_all 作为队列屏障，确认旧 epoch 操作已被丢弃
@@ -1510,6 +1529,7 @@ mod tests {
                     proxy_proto_out: ProxyProto::None,
                     bandwidth_limit: None,
                     max_conns: 0,
+                    preferred_exit_node_ids: Vec::new(),
                 }],
             )
             .await;
@@ -1561,6 +1581,7 @@ mod tests {
                     proxy_proto_out: ProxyProto::None,
                     bandwidth_limit: None,
                     max_conns: 0,
+                    preferred_exit_node_ids: Vec::new(),
                 },
             )
             .await;
@@ -1830,6 +1851,201 @@ mod tests {
             "expected apply_result for node_relay and route"
         );
 
+        rt.teardown_all("done").await;
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn forward_hot_update_preferred_exits_keeps_existing_conn_alive_and_switches_new_conns() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let shutdown = CancellationToken::new();
+        let sec = "7".repeat(64);
+
+        // 启动两个模拟出口：每个出口收到 TCP 业务流后持续将读到的字节前拼 "1:" 或 "2:" 回写，支持长连接验证
+        async fn spawn_prefix_echo_exit(
+            tunnel_id: u64,
+            sec: String,
+            prefix: u8,
+            cancel: CancellationToken,
+        ) -> u16 {
+            let srv_cfg = rh_transport::ServerTransportConfig {
+                protocol: rh_transport::Protocol::Tcp,
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                multiplex: true,
+                tls: rh_transport::TlsServerOptions::default(),
+                alpn: vec![rh_transport::DEFAULT_ALPN.to_string()],
+            };
+            let mut ln =
+                rh_transport::listen(&srv_cfg, Arc::new(std::sync::atomic::AtomicUsize::new(32)))
+                    .await
+                    .unwrap();
+            let port = ln.local_addr.port();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        res = ln.accept() => {
+                            let Ok(inc) = res else { break };
+                            let s = sec.clone();
+                            let c = cancel.child_token();
+                            tokio::spawn(async move {
+                                let Ok(mut ctrl) = inc.mux.accept().await else { return };
+                                if crate::tunnel::auth::server_handshake(
+                                    &mut ctrl, tunnel_id, TunnelTransport::Tcp, &s, "", None
+                                ).await.is_err() { return; }
+                                tokio::spawn(crate::tunnel::auth::run_server_keepalive(ctrl, c.clone()));
+                                loop {
+                                    tokio::select! {
+                                        _ = c.cancelled() => break,
+                                        st = inc.mux.accept() => {
+                                            let Ok(mut st) = st else { break };
+                                            tokio::spawn(async move {
+                                                let mut buf = bytes::BytesMut::with_capacity(256);
+                                                let Ok((FrameType::PEER_OPEN_STREAM, _)) = frame::read_frame(&mut st, &mut buf).await else { return };
+                                                if !buf.is_empty() {
+                                                    let mut out = Vec::with_capacity(buf.len() + 1);
+                                                    out.push(prefix);
+                                                    out.extend_from_slice(&buf);
+                                                    buf.clear();
+                                                    if st.write_all(&out).await.is_err() || st.flush().await.is_err() {
+                                                        return;
+                                                    }
+                                                }
+                                                let mut rbuf = [0u8; 64];
+                                                while let Ok(n) = st.read(&mut rbuf).await {
+                                                    if n == 0 { break; }
+                                                    let mut out = Vec::with_capacity(n + 1);
+                                                    out.push(prefix);
+                                                    out.extend_from_slice(&rbuf[..n]);
+                                                    if st.write_all(&out).await.is_err() || st.flush().await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+            port
+        }
+
+        let ex1_port = spawn_prefix_echo_exit(66, sec.clone(), b'1', shutdown.clone()).await;
+        let ex2_port = spawn_prefix_echo_exit(66, sec.clone(), b'2', shutdown.clone()).await;
+        let fwd_port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let rt = TunnelRuntime::new("entry-hot".into(), shutdown.clone());
+        let _ = rt.attach_control_tx(tx).await;
+        let base_fwd = TunnelForwardSpec {
+            id: 6601,
+            tunnel_id: 66,
+            route_id: 660,
+            name: "hot-pref".into(),
+            enabled: true,
+            protocol: ForwardProto::Tcp,
+            bind_addr: "127.0.0.1".into(),
+            bind_port: fwd_port,
+            remote_addrs: vec!["1.1.1.1:443".into()],
+            target_strategy: RouteStrategy::Fifo,
+            proxy_proto_in: ProxyProto::None,
+            proxy_proto_out: ProxyProto::None,
+            bandwidth_limit: None,
+            max_conns: 0,
+            preferred_exit_node_ids: vec![601],
+        };
+        rt.apply_sync_full(
+            1,
+            None,
+            vec![],
+            vec![TunnelRouteSpec {
+                id: 660,
+                tunnel_id: 66,
+                enabled: true,
+                strategy: RouteStrategy::Fifo,
+                fail_timeout_s: 60,
+                max_fails: 1,
+                retries: 1,
+                use_compression: false,
+                bandwidth_limit: None,
+                peers: vec![
+                    PeerTarget {
+                        node_id: 601,
+                        addr: format!("127.0.0.1:{ex1_port}"),
+                        transport: TunnelTransport::Tcp,
+                        auth_secret: sec.clone(),
+                        pool_carriers: 1,
+                        connect_mode: rh_protocol::PeerLinkMode::Forward,
+                        auth_secret_old: String::new(),
+                        peer_client_id: String::new(),
+                    },
+                    PeerTarget {
+                        node_id: 602,
+                        addr: format!("127.0.0.1:{ex2_port}"),
+                        transport: TunnelTransport::Tcp,
+                        auth_secret: sec,
+                        pool_carriers: 1,
+                        connect_mode: rh_protocol::PeerLinkMode::Forward,
+                        auth_secret_old: String::new(),
+                        peer_client_id: String::new(),
+                    },
+                ],
+                reverse_listen: None,
+            }],
+            vec![],
+            vec![base_fwd.clone()],
+        )
+        .await;
+        while rx.try_recv().is_ok() {}
+
+        // 1. 建立存量长连接 conn1，应命中首选出口 601（前缀 '1'）
+        let mut conn1 = TcpStream::connect(format!("127.0.0.1:{fwd_port}"))
+            .await
+            .unwrap();
+        conn1.write_all(b"aa").await.unwrap();
+        let mut buf = [0u8; 3];
+        conn1.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"1aa");
+
+        // 2. 热更新仅修改 preferred_exit_node_ids 为 [602]
+        let mut upd_fwd = base_fwd;
+        upd_fwd.preferred_exit_node_ids = vec![602];
+        rt.upsert_forward(2, upd_fwd).await;
+        let apply_raw = rx.recv().await.unwrap();
+        let mut ab = bytes::BytesMut::from(apply_raw.as_ref());
+        let (aty, apayload) = frame::decode_frame(&mut ab).unwrap().unwrap();
+        assert_eq!(aty, FrameType::APPLY_RESULT);
+        match serde_json::from_slice::<ClientMessage>(&apayload).unwrap() {
+            ClientMessage::ApplyResult(r) => assert!(r.ok, "热更新 preferred_exits 应成功: {r:?}"),
+            other => panic!("unexpected msg: {other:?}"),
+        }
+
+        // 3. 验证存量长连接 conn1 毫发无损，仍继续走出口 601
+        conn1.write_all(b"bb").await.unwrap();
+        conn1.read_exact(&mut buf).await.unwrap();
+        assert_eq!(
+            &buf, b"1bb",
+            "仅修改 preferred_exit_node_ids 不得中断存量连接"
+        );
+
+        // 4. 验证新建连接 conn2 立即切换至新优先出口 602（前缀 '2'）
+        let mut conn2 = TcpStream::connect(format!("127.0.0.1:{fwd_port}"))
+            .await
+            .unwrap();
+        conn2.write_all(b"cc").await.unwrap();
+        conn2.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"2cc", "热更新后的新建连接应立即走新优先出口 602");
+
+        drop(conn1);
+        drop(conn2);
         rt.teardown_all("done").await;
         shutdown.cancel();
     }

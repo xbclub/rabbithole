@@ -1,5 +1,14 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, ArrowRight, ChevronDown, Loader2, Waypoints } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  ChevronDown,
+  Loader2,
+  Waypoints,
+  X,
+} from 'lucide-react';
 import { useMemo, useState } from 'react';
 
 import { createDirectForward, updateDirectForward } from '@/api/rabbithole';
@@ -114,6 +123,9 @@ function DirectForwardSheetBody({
   const [maxConns, setMaxConns] = useState<number>(editing?.max_conns ?? 0);
   const [enabled] = useState(editing ? editing.enabled : true);
   const [remark, setRemark] = useState(editing?.remark ?? '');
+  const [preferredExitClientIds, setPreferredExitClientIds] = useState<string[]>(
+    editing?.preferred_exit_client_ids ?? [],
+  );
   const [advancedOpen, setAdvancedOpen] = useState(() =>
     Boolean(
       editing &&
@@ -173,6 +185,7 @@ function DirectForwardSheetBody({
       bandwidth_limit: bandwidthLimit.trim(),
       max_conns: maxConns,
       remark: remark.trim(),
+      preferred_exit_client_ids: preferredExitClientIds,
     });
   }
 
@@ -182,6 +195,30 @@ function DirectForwardSheetBody({
     () => (selectedTunnel?.nodes ?? []).filter((n) => n.role === 'entry'),
     [selectedTunnel],
   );
+  const tunnelExits = useMemo(
+    () => (selectedTunnel?.nodes ?? []).filter((n) => n.role === 'exit'),
+    [selectedTunnel],
+  );
+  const tunnelExitByClientId = useMemo(
+    () => new Map(tunnelExits.map((n) => [n.client_id, n])),
+    [tunnelExits],
+  );
+  const availablePreferredExits = useMemo(
+    () => tunnelExits.filter((n) => !preferredExitClientIds.includes(n.client_id)),
+    [tunnelExits, preferredExitClientIds],
+  );
+  const showPreferredExits = tunnelExits.length >= 2 || preferredExitClientIds.length > 0;
+
+  function movePreferredExit(index: number, delta: -1 | 1) {
+    const target = index + delta;
+    if (target < 0 || target >= preferredExitClientIds.length) return;
+    setPreferredExitClientIds((prev) => {
+      const next = [...prev];
+      const [item] = next.splice(index, 1);
+      next.splice(target, 0, item);
+      return next;
+    });
+  }
   const isMultiEntry = tunnelEntries.length > 1;
   const entryPortIntersection = useMemo(() => {
     if (!isMultiEntry) return null;
@@ -272,7 +309,10 @@ function DirectForwardSheetBody({
               <Label>所属直连隧道</Label>
               <Select
                 value={tunnelId ? String(tunnelId) : undefined}
-                onValueChange={(v) => setTunnelId(Number(v))}
+                onValueChange={(v) => {
+                  setTunnelId(Number(v));
+                  setPreferredExitClientIds([]);
+                }}
               >
                 <SelectTrigger className="w-full" aria-label="所属直连隧道">
                   <SelectValue placeholder="选择直连隧道…" />
@@ -356,6 +396,123 @@ function DirectForwardSheetBody({
               placeholder={'198.51.100.10:443\n198.51.100.11:443'}
             />
           </div>
+
+          {showPreferredExits ? (
+            <div className="space-y-2.5 rounded-lg border border-border/70 bg-background/70 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <Label className="text-xs font-semibold text-foreground">
+                    规则级出口优先级（可选）
+                  </Label>
+                  <p className="text-[11px] text-muted-foreground">
+                    按顺序优先走指定出口，全部不可用时自动故障转移至其余健康出口；热更新仅影响新建连接。
+                  </p>
+                </div>
+                {preferredExitClientIds.length > 0 ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 px-2 text-xs text-muted-foreground"
+                    onClick={() => setPreferredExitClientIds([])}
+                  >
+                    恢复隧道默认策略
+                  </Button>
+                ) : null}
+              </div>
+
+              {preferredExitClientIds.length > 0 ? (
+                <div className="space-y-1.5">
+                  {preferredExitClientIds.map((cid, idx) => {
+                    const node = tunnelExitByClientId.get(cid);
+                    const label = node?.client_name ?? clientById.get(cid)?.name ?? cid;
+                    const isStale = !node;
+                    return (
+                      <div
+                        key={cid}
+                        className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/30 px-2.5 py-1.5 text-xs"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="rh-mono inline-flex size-5 shrink-0 items-center justify-center rounded bg-primary/10 text-[11px] font-semibold text-primary">
+                            {idx + 1}
+                          </span>
+                          <span className="truncate font-medium text-foreground">{label}</span>
+                          {isStale ? (
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
+                              已不在当前隧道出口中
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="size-6"
+                            aria-label={`上移 ${label}`}
+                            disabled={idx === 0}
+                            onClick={() => movePreferredExit(idx, -1)}
+                          >
+                            <ArrowUp className="size-3.5" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="size-6"
+                            aria-label={`下移 ${label}`}
+                            disabled={idx === preferredExitClientIds.length - 1}
+                            onClick={() => movePreferredExit(idx, 1)}
+                          >
+                            <ArrowDown className="size-3.5" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="size-6 text-muted-foreground hover:text-destructive"
+                            aria-label={`移除 ${label}`}
+                            onClick={() =>
+                              setPreferredExitClientIds((prev) => prev.filter((x) => x !== cid))
+                            }
+                          >
+                            <X className="size-3.5" />
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  当前跟随隧道默认选路策略（不限定特定出口）。
+                </p>
+              )}
+
+              {tunnelExits.length >= 2 && availablePreferredExits.length > 0 ? (
+                <Select
+                  value=""
+                  onValueChange={(cid) => {
+                    if (!cid) return;
+                    setPreferredExitClientIds((prev) =>
+                      prev.includes(cid) ? prev : [...prev, cid],
+                    );
+                  }}
+                >
+                  <SelectTrigger className="w-full" aria-label="添加优先出口">
+                    <SelectValue placeholder="添加优先出口节点…" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {availablePreferredExits.map((ex) => (
+                      <SelectItem key={ex.client_id} value={ex.client_id}>
+                        {ex.client_name}（{ex.client_id}）
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : null}
+            </div>
+          ) : null}
         </section>
 
         <Collapsible

@@ -587,26 +587,41 @@ async fn write_and_flush_bounded(
 }
 
 /// 带即时 1-RTT 探测队列的 0 号控制流唯一写者保活循环（供正向载体与反向载体共用，零并发写者撕帧）。
+///
+/// - `carrier_dead`：载体已标记退役（如 `retire_gracefully` 排空期）时，仍可继续监控控制流活性，
+///   但绝不再向共享 `ewma_rtt_us` / `last_pong_ms` 回写过期延迟。
+/// - `rtt_lock`：与 `PeerSlot` 共享的叶级同步锁（永不跨 `.await`），串行化 PONG 更新与失活清零。
+#[allow(clippy::too_many_arguments)]
 pub async fn run_client_keepalive_with_probe(
     mut ctrl: BoxedIo,
     heartbeat_s: u32,
     ewma_rtt_us: Arc<AtomicU64>,
     last_pong_ms: Arc<AtomicU64>,
     mut probe_rx: Option<mpsc::Receiver<oneshot::Sender<Result<u64, String>>>>,
+    carrier_dead: Option<Arc<std::sync::atomic::AtomicBool>>,
+    rtt_lock: Option<Arc<std::sync::Mutex<usize>>>,
     cancel: CancellationToken,
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(heartbeat_s.max(1) as u64));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut buf = BytesMut::with_capacity(256);
     let mut last_pong = Instant::now();
-    last_pong_ms.store(now_ms().max(0) as u64, Ordering::Relaxed);
+    if !carrier_dead
+        .as_ref()
+        .is_some_and(|d| d.load(Ordering::Acquire))
+    {
+        last_pong_ms.store(now_ms().max(0) as u64, Ordering::Relaxed);
+    }
 
+    #[allow(clippy::too_many_arguments)]
     async fn do_ping_once(
         ctrl: &mut BoxedIo,
         buf: &mut BytesMut,
         ewma_rtt_us: &Arc<AtomicU64>,
         last_pong_ms: &Arc<AtomicU64>,
         last_pong: &mut Instant,
+        carrier_dead: Option<&Arc<std::sync::atomic::AtomicBool>>,
+        rtt_lock: Option<&Arc<std::sync::Mutex<usize>>>,
         cancel: &CancellationToken,
     ) -> Result<u64, String> {
         let sent_at = Instant::now();
@@ -625,16 +640,24 @@ pub async fn run_client_keepalive_with_probe(
         match read_res {
             Ok(Ok((FrameType::PEER_PONG, _))) => {
                 *last_pong = Instant::now();
-                last_pong_ms.store(now_ms().max(0) as u64, Ordering::Relaxed);
                 let elapsed = sent_at.elapsed();
                 let sample_us = elapsed.as_micros().max(1) as u64;
-                let prev = ewma_rtt_us.load(Ordering::Relaxed);
-                let next = if prev == 0 {
-                    sample_us
-                } else {
-                    (prev * 3 + sample_us) / 4
-                };
-                ewma_rtt_us.store(next.max(1), Ordering::Relaxed);
+                {
+                    let _g = rtt_lock.map(|l| l.lock().unwrap());
+                    if cancel.is_cancelled() {
+                        return Err("cancelled".into());
+                    }
+                    if !carrier_dead.is_some_and(|d| d.load(Ordering::Acquire)) {
+                        last_pong_ms.store(now_ms().max(0) as u64, Ordering::Relaxed);
+                        let prev = ewma_rtt_us.load(Ordering::Acquire);
+                        let next = if prev == 0 {
+                            sample_us
+                        } else {
+                            (prev * 3 + sample_us) / 4
+                        };
+                        ewma_rtt_us.store(next.max(1), Ordering::Release);
+                    }
+                }
                 Ok(elapsed.as_millis() as u64)
             }
             Ok(Ok((other, _))) => Err(format!("expected PEER_PONG, got {other:?}")),
@@ -659,7 +682,7 @@ pub async fn run_client_keepalive_with_probe(
                 if resp_tx.is_closed() {
                     continue;
                 }
-                match do_ping_once(&mut ctrl, &mut buf, &ewma_rtt_us, &last_pong_ms, &mut last_pong, &cancel).await {
+                match do_ping_once(&mut ctrl, &mut buf, &ewma_rtt_us, &last_pong_ms, &mut last_pong, carrier_dead.as_ref(), rtt_lock.as_ref(), &cancel).await {
                     Ok(rtt_ms) => {
                         let _ = resp_tx.send(Ok(rtt_ms));
                     }
@@ -673,7 +696,7 @@ pub async fn run_client_keepalive_with_probe(
                 if last_pong.elapsed() > PEER_HEARTBEAT_DEAD {
                     return;
                 }
-                if do_ping_once(&mut ctrl, &mut buf, &ewma_rtt_us, &last_pong_ms, &mut last_pong, &cancel).await.is_err() {
+                if do_ping_once(&mut ctrl, &mut buf, &ewma_rtt_us, &last_pong_ms, &mut last_pong, carrier_dead.as_ref(), rtt_lock.as_ref(), &cancel).await.is_err() {
                     return;
                 }
             }
@@ -1024,7 +1047,17 @@ mod tests {
                     let _ = probe_tx_out.try_send(ptx);
                     let rtt = Arc::new(AtomicU64::new(0));
                     let lp = Arc::new(AtomicU64::new(0));
-                    run_client_keepalive_with_probe(ctrl, 15, rtt, lp, Some(prx), cancel).await;
+                    run_client_keepalive_with_probe(
+                        ctrl,
+                        15,
+                        rtt,
+                        lp,
+                        Some(prx),
+                        None,
+                        None,
+                        cancel,
+                    )
+                    .await;
                     inc.mux.shutdown_all();
                 });
             }

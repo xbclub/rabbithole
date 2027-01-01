@@ -246,9 +246,16 @@ pub struct ForwardHandle {
     pub counters: Arc<ForwardCounters>,
     pub cancel: CancellationToken,
     pub exit: watch::Receiver<()>,
+    preferred_exits: Arc<std::sync::RwLock<Vec<u64>>>,
 }
 
 impl ForwardHandle {
+    /// 零中断热更新规则级优先出口列表（仅影响新建 TCP 连接 / 新 UDP 会话，不中断存量连接）。
+    pub fn update_preferred_exits(&mut self, exits: Vec<u64>) {
+        *self.preferred_exits.write().unwrap() = exits.clone();
+        self.spec.preferred_exit_node_ids = exits;
+    }
+
     pub async fn stop_and_wait(&self) {
         self.cancel.cancel();
         let mut rx = self.exit.clone();
@@ -297,6 +304,7 @@ pub async fn start_forward(
     let cancel = parent_shutdown.child_token();
     let (exit_tx, exit_rx) = watch::channel(());
     let target_cursor = Arc::new(AtomicUsize::new(0));
+    let preferred_exits = Arc::new(std::sync::RwLock::new(spec.preferred_exit_node_ids.clone()));
 
     let spec_arc = Arc::new(spec.clone());
     info!(
@@ -310,16 +318,20 @@ pub async fn start_forward(
 
     let cancel_bg = cancel.clone();
     let counters_bg = counters.clone();
+    let pref_bg = preferred_exits.clone();
     tokio::spawn(async move {
         // _exit_latch 在全部监听循环退出且 TcpListener / 独占 UdpSocket drop 后才 drop，杜绝重绑 EADDRINUSE
         let _exit_latch = exit_tx;
         let tcp_sem = shared_sem.clone();
         let udp_sem = shared_sem;
+        let tcp_pref = pref_bg.clone();
+        let udp_pref = pref_bg;
         let tcp_fut = async {
             if let Some(ln) = tcp_listener {
                 run_tcp_accept_loop(
                     ln,
                     spec_arc.clone(),
+                    tcp_pref,
                     route_lookup.clone(),
                     rule_bucket.clone(),
                     tcp_sem,
@@ -335,6 +347,7 @@ pub async fn start_forward(
                 run_udp_loop(
                     sock,
                     spec_arc.clone(),
+                    udp_pref,
                     route_lookup.clone(),
                     rule_bucket.clone(),
                     udp_sem,
@@ -353,6 +366,7 @@ pub async fn start_forward(
         counters,
         cancel,
         exit: exit_rx,
+        preferred_exits,
     })
 }
 
@@ -378,6 +392,7 @@ fn select_target(spec: &TunnelForwardSpec, cursor: &AtomicUsize) -> String {
 async fn run_tcp_accept_loop(
     ln: TcpListener,
     spec: Arc<TunnelForwardSpec>,
+    preferred_exits: Arc<std::sync::RwLock<Vec<u64>>>,
     route_lookup: RouteLookup,
     rule_bucket: Option<Arc<TokenBucket>>,
     sem: Option<Arc<Semaphore>>,
@@ -410,6 +425,7 @@ async fn run_tcp_accept_loop(
                     None => None,
                 };
                 let spec2 = spec.clone();
+                let pref2 = preferred_exits.clone();
                 let lookup2 = route_lookup.clone();
                 let rb2 = rule_bucket.clone();
                 let cnt2 = counters.clone();
@@ -418,7 +434,7 @@ async fn run_tcp_accept_loop(
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _active = ActiveConnGuard::enter(cnt2.clone());
-                    if let Err(e) = handle_tcp_conn(stream, peer, &spec2, &lookup2, rb2, cnt2, &cur2, c2).await {
+                    if let Err(e) = handle_tcp_conn(stream, peer, &spec2, &pref2, &lookup2, rb2, cnt2, &cur2, c2).await {
                         debug!(forward_id = spec2.id, peer = %peer, error = %e, "forward tcp conn ended");
                     }
                 });
@@ -432,6 +448,7 @@ async fn handle_tcp_conn(
     mut user_tcp: TcpStream,
     peer: SocketAddr,
     spec: &TunnelForwardSpec,
+    preferred_exits: &std::sync::RwLock<Vec<u64>>,
     route_lookup: &RouteLookup,
     rule_bucket: Option<Arc<TokenBucket>>,
     counters: Arc<ForwardCounters>,
@@ -502,6 +519,7 @@ async fn handle_tcp_conn(
         },
         proxy_proto_out: spec.proxy_proto_out,
         hop_ttl: DEFAULT_HOP_TTL,
+        preferred_exit_node_ids: preferred_exits.read().unwrap().clone(),
     };
     let (tunnel_stream, _lease) = route.open_stream_with_retry(&open).await?;
     let tunnel_stream = if use_comp {
@@ -660,6 +678,7 @@ struct UdpSession {
 async fn run_udp_loop(
     sock: UdpSocket,
     spec: Arc<TunnelForwardSpec>,
+    preferred_exits: Arc<std::sync::RwLock<Vec<u64>>>,
     route_lookup: RouteLookup,
     rule_bucket: Option<Arc<TokenBucket>>,
     shared_sem: Option<Arc<Semaphore>>,
@@ -724,6 +743,7 @@ async fn run_udp_loop(
 
                     let rtx = reply_tx.clone();
                     let spec2 = spec.clone();
+                    let pref2 = preferred_exits.clone();
                     let lookup2 = route_lookup.clone();
                     let rb2 = rule_bucket.clone();
                     let cnt2 = counters.clone();
@@ -738,6 +758,7 @@ async fn run_udp_loop(
                             rtx,
                             &mut rx,
                             &spec2,
+                            &pref2,
                             &lookup2,
                             rb2,
                             cnt2,
@@ -762,6 +783,7 @@ async fn run_single_udp_session(
     reply_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     rx: &mut mpsc::Receiver<Vec<u8>>,
     spec: &TunnelForwardSpec,
+    preferred_exits: &std::sync::RwLock<Vec<u64>>,
     route_lookup: &RouteLookup,
     rule_bucket: Option<Arc<TokenBucket>>,
     counters: Arc<ForwardCounters>,
@@ -783,6 +805,7 @@ async fn run_single_udp_session(
         flags: 0,
         proxy_proto_out: ProxyProto::None,
         hop_ttl: DEFAULT_HOP_TTL,
+        preferred_exit_node_ids: preferred_exits.read().unwrap().clone(),
     };
     let stream_res = tokio::select! {
         _ = cancel.cancelled() => return,
@@ -1012,6 +1035,7 @@ mod tests {
                 proxy_proto_out: ProxyProto::None,
                 bandwidth_limit: Some("5MB".into()),
                 max_conns: 16,
+                preferred_exit_node_ids: Vec::new(),
             },
             lookup.clone(),
             shutdown.clone(),
@@ -1056,6 +1080,7 @@ mod tests {
                 proxy_proto_out: ProxyProto::None,
                 bandwidth_limit: None,
                 max_conns: 16,
+                preferred_exit_node_ids: Vec::new(),
             },
             lookup,
             shutdown.clone(),

@@ -328,6 +328,8 @@ pub struct UpsertForwardReq {
     pub max_conns: u32,
     #[serde(default)]
     pub remark: String,
+    #[serde(default)]
+    pub preferred_exit_client_ids: Vec<String>,
 }
 
 fn default_forward_proto() -> String {
@@ -423,12 +425,14 @@ pub struct DirectTunnelForwardView {
     pub runtime_message: String,
     pub entry_statuses: Vec<ForwardEntryStatusView>,
     pub remark: String,
+    pub preferred_exit_client_ids: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DiagnoseNodeReport {
+    pub node_id: i64,
     pub client_id: String,
     pub client_name: String,
     pub role: String,
@@ -451,6 +455,8 @@ pub struct TunnelDiagnoseResponse {
     pub target_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferred_exit_node_ids: Vec<u64>,
     pub nodes: Vec<DiagnoseNodeReport>,
 }
 
@@ -965,6 +971,7 @@ pub async fn list_forward_views(
             runtime_message: f.runtime_message,
             entry_statuses,
             remark: f.remark,
+            preferred_exit_client_ids: f.preferred_exit_client_ids,
             created_at: f.created_at,
             updated_at: f.updated_at,
         });
@@ -1036,6 +1043,7 @@ pub async fn get_forward_view(
         runtime_message: f.runtime_message,
         entry_statuses,
         remark: f.remark,
+        preferred_exit_client_ids: f.preferred_exit_client_ids,
         created_at: f.created_at,
         updated_at: f.updated_at,
     }))
@@ -2532,6 +2540,10 @@ fn compile_tunnel_specs(
                 proxy_proto_out: parse_proxy_proto(&f.proxy_proto_out).unwrap_or(ProxyProto::None),
                 bandwidth_limit: (!f.bandwidth_limit.is_empty()).then(|| f.bandwidth_limit.clone()),
                 max_conns: f.max_conns,
+                preferred_exit_node_ids: resolve_preferred_exit_node_ids(
+                    &f.preferred_exit_client_ids,
+                    nodes,
+                ),
             };
             entry.forwards.push(spec);
         }
@@ -3720,6 +3732,7 @@ async fn diagnose_tunnel_inner(
             pre_reports.insert(
                 n.client_id.clone(),
                 DiagnoseNodeReport {
+                    node_id: n.id,
                     client_id: n.client_id.clone(),
                     client_name: name,
                     role: n.role.clone(),
@@ -3735,6 +3748,7 @@ async fn diagnose_tunnel_inner(
             pre_reports.insert(
                 n.client_id.clone(),
                 DiagnoseNodeReport {
+                    node_id: n.id,
                     client_id: n.client_id.clone(),
                     client_name: name,
                     role: n.role.clone(),
@@ -3754,6 +3768,7 @@ async fn diagnose_tunnel_inner(
             pre_reports.insert(
                 n.client_id.clone(),
                 DiagnoseNodeReport {
+                    node_id: n.id,
                     client_id: n.client_id.clone(),
                     client_name: name,
                     role: n.role.clone(),
@@ -3802,6 +3817,7 @@ async fn diagnose_tunnel_inner(
             pre_reports.insert(
                 n.client_id.clone(),
                 DiagnoseNodeReport {
+                    node_id: n.id,
                     client_id: n.client_id.clone(),
                     client_name: name,
                     role: n.role.clone(),
@@ -3826,6 +3842,7 @@ async fn diagnose_tunnel_inner(
                 Ok(Ok(report)) => {
                     let all_ok = report.results.iter().all(|r| r.ok);
                     DiagnoseNodeReport {
+                        node_id: n.id,
                         client_id: n.client_id,
                         client_name: name,
                         role: n.role,
@@ -3846,6 +3863,7 @@ async fn diagnose_tunnel_inner(
                         .await
                         .remove(&(req_id, n.client_id.clone()));
                     DiagnoseNodeReport {
+                        node_id: n.id,
                         client_id: n.client_id,
                         client_name: name,
                         role: n.role,
@@ -3870,6 +3888,9 @@ async fn diagnose_tunnel_inner(
             ordered.push(rep);
         }
     }
+    let preferred_exit_node_ids = forward
+        .map(|f| resolve_preferred_exit_node_ids(&f.preferred_exit_client_ids, &nodes))
+        .unwrap_or_default();
     Ok(TunnelDiagnoseResponse {
         tunnel_id,
         forward_id: forward.map(|f| f.id),
@@ -3878,6 +3899,7 @@ async fn diagnose_tunnel_inner(
         request_id,
         target_addr: primary_target,
         target_addrs: clean_targets,
+        preferred_exit_node_ids,
         nodes: ordered,
     })
 }
@@ -4037,10 +4059,69 @@ async fn allocate_or_check_forward_port(
     Ok((port, true))
 }
 
+fn normalize_preferred_exits(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut seen: HashSet<&str> = HashSet::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn validate_preferred_exits(
+    exits: &[String],
+    tunnel_nodes: &[DirectTunnelNodeRow],
+) -> Result<(), (i32, String)> {
+    if exits.is_empty() {
+        return Ok(());
+    }
+    let valid_exits: HashSet<&str> = tunnel_nodes
+        .iter()
+        .filter(|n| n.role == "exit")
+        .map(|n| n.client_id.as_str())
+        .collect();
+    for cid in exits {
+        if !valid_exits.contains(cid.as_str()) {
+            return Err((4202, format!("优先出口节点 {cid} 不属于目标隧道的出口节点")));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_preferred_exit_node_ids(
+    preferred_cids: &[String],
+    tunnel_nodes: &[DirectTunnelNodeRow],
+) -> Vec<u64> {
+    if preferred_cids.is_empty() {
+        return Vec::new();
+    }
+    let exit_id_by_cid: HashMap<&str, u64> = tunnel_nodes
+        .iter()
+        .filter(|n| n.role == "exit" && n.id > 0)
+        .map(|n| (n.client_id.as_str(), n.id as u64))
+        .collect();
+    let mut out = Vec::with_capacity(preferred_cids.len());
+    let mut seen: HashSet<u64> = HashSet::new();
+    for cid in preferred_cids {
+        if let Some(&nid) = exit_id_by_cid.get(cid.as_str()) {
+            if seen.insert(nid) {
+                out.push(nid);
+            }
+        }
+    }
+    out
+}
+
 async fn load_entry_clients(
     state: &AppState,
     tunnel_id: i64,
-) -> Result<(DirectTunnelRow, Vec<ClientRow>), (i32, String)> {
+) -> Result<(DirectTunnelRow, Vec<DirectTunnelNodeRow>, Vec<ClientRow>), (i32, String)> {
     let Some(tunnel) = state
         .db
         .get_direct_tunnel(tunnel_id)
@@ -4065,25 +4146,22 @@ async fn load_entry_clients(
             entries.push(c);
         }
     }
-    Ok((tunnel, entries))
+    Ok((tunnel, nodes, entries))
 }
 
 async fn push_single_forward(
     state: &Arc<AppState>,
     tunnel: &DirectTunnelRow,
+    tunnel_nodes: &[DirectTunnelNodeRow],
     forward: &DirectTunnelForwardRow,
     entry_clients: &[ClientRow],
     revs: &[(String, i64)],
 ) {
-    let hop1_has_reverse = state
-        .db
-        .list_direct_tunnel_nodes(tunnel.id)
-        .await
-        .map(|ns| {
-            ns.iter()
-                .any(|n| n.hop_index == 1 && n.resolved_connect_mode == "reverse")
-        })
-        .unwrap_or(true);
+    let hop1_has_reverse = tunnel_nodes
+        .iter()
+        .any(|n| n.hop_index == 1 && n.resolved_connect_mode == "reverse");
+    let preferred_exit_node_ids =
+        resolve_preferred_exit_node_ids(&forward.preferred_exit_client_ids, tunnel_nodes);
     for cli in entry_clients {
         let rev = rev_for(revs, &cli.id);
         let enabled = tunnel.enabled && forward.enabled && cli.enabled;
@@ -4113,6 +4191,7 @@ async fn push_single_forward(
                 bandwidth_limit: (!forward.bandwidth_limit.is_empty())
                     .then(|| forward.bandwidth_limit.clone()),
                 max_conns: forward.max_conns,
+                preferred_exit_node_ids: preferred_exit_node_ids.clone(),
             };
             send_update_capable(
                 state,
@@ -4139,10 +4218,12 @@ pub async fn create_forward(
     req: UpsertForwardReq,
 ) -> Result<DirectTunnelForwardView, (i32, String)> {
     validate_forward_fields(&req)?;
+    let preferred_exits = normalize_preferred_exits(&req.preferred_exit_client_ids);
     let _tun_g = state.direct_tunnels.lock_tunnels(&[req.tunnel_id]).await;
     let _port_g = state.direct_tunnels.lock_port_alloc().await;
 
-    let (tunnel, entries) = load_entry_clients(state, req.tunnel_id).await?;
+    let (tunnel, tnodes, entries) = load_entry_clients(state, req.tunnel_id).await?;
+    validate_preferred_exits(&preferred_exits, &tnodes)?;
     let entry_cids: Vec<String> = entries.iter().map(|c| c.id.clone()).collect();
     let _cli_g = lock_clients(state, &entry_cids).await;
 
@@ -4178,6 +4259,7 @@ pub async fn create_forward(
         bandwidth_limit: req.bandwidth_limit.trim().to_string(),
         max_conns: req.max_conns,
         remark: req.remark.trim().to_string(),
+        preferred_exit_client_ids: preferred_exits,
     };
     let (fid, revs) = state
         .db
@@ -4192,11 +4274,9 @@ pub async fn create_forward(
 
     if let Ok(Some(row)) = state.db.get_direct_forward(fid).await {
         if tunnel.enabled && row.enabled && entries.iter().any(|c| !c.enabled) {
-            if let Ok(tnodes) = state.db.list_direct_tunnel_nodes(row.tunnel_id).await {
-                aggregate_forward_status(state, row.id, &tnodes).await;
-            }
+            aggregate_forward_status(state, row.id, &tnodes).await;
         }
-        push_single_forward(state, &tunnel, &row, &entries, &revs).await;
+        push_single_forward(state, &tunnel, &tnodes, &row, &entries, &revs).await;
     }
     state
         .events
@@ -4254,10 +4334,11 @@ pub async fn update_forward(
     req: UpsertForwardReq,
 ) -> Result<DirectTunnelForwardView, (i32, String)> {
     validate_forward_fields(&req)?;
+    let preferred_exits = normalize_preferred_exits(&req.preferred_exit_client_ids);
     let (old_row, _tun_g) = lock_forward_tunnels(state, id, Some(req.tunnel_id)).await?;
     let _port_g = state.direct_tunnels.lock_port_alloc().await;
 
-    let (_, old_entries) = load_entry_clients(state, old_row.tunnel_id)
+    let (_, _, old_entries) = load_entry_clients(state, old_row.tunnel_id)
         .await
         .unwrap_or_else(|_| {
             (
@@ -4277,9 +4358,11 @@ pub async fn update_forward(
                     updated_at: 0,
                 },
                 Vec::new(),
+                Vec::new(),
             )
         });
-    let (tunnel, new_entries) = load_entry_clients(state, req.tunnel_id).await?;
+    let (tunnel, new_tnodes, new_entries) = load_entry_clients(state, req.tunnel_id).await?;
+    validate_preferred_exits(&preferred_exits, &new_tnodes)?;
     let mut all_cids: Vec<String> = new_entries.iter().map(|c| c.id.clone()).collect();
     for c in &old_entries {
         all_cids.push(c.id.clone());
@@ -4326,6 +4409,7 @@ pub async fn update_forward(
         bandwidth_limit: req.bandwidth_limit.trim().to_string(),
         max_conns: req.max_conns,
         remark: req.remark.trim().to_string(),
+        preferred_exit_client_ids: preferred_exits,
     };
     let (ok, revs) = state
         .db
@@ -4370,11 +4454,9 @@ pub async fn update_forward(
     }
     if let Ok(Some(row)) = state.db.get_direct_forward(id).await {
         if tunnel.enabled && row.enabled && new_entries.iter().any(|c| !c.enabled) {
-            if let Ok(tnodes) = state.db.list_direct_tunnel_nodes(row.tunnel_id).await {
-                aggregate_forward_status(state, row.id, &tnodes).await;
-            }
+            aggregate_forward_status(state, row.id, &new_tnodes).await;
         }
-        push_single_forward(state, &tunnel, &row, &new_entries, &revs).await;
+        push_single_forward(state, &tunnel, &new_tnodes, &row, &new_entries, &revs).await;
     }
     get_forward_view(state, id)
         .await
@@ -4388,7 +4470,7 @@ pub async fn set_forward_enabled(
     enabled: bool,
 ) -> Result<(), (i32, String)> {
     let (fwd, _tun_g) = lock_forward_tunnels(state, id, None).await?;
-    let (tunnel, entries) = load_entry_clients(state, fwd.tunnel_id).await?;
+    let (tunnel, tnodes, entries) = load_entry_clients(state, fwd.tunnel_id).await?;
     let cids: Vec<String> = entries.iter().map(|c| c.id.clone()).collect();
     let _cli_g = lock_clients(state, &cids).await;
 
@@ -4416,11 +4498,9 @@ pub async fn set_forward_enabled(
 
     if let Ok(Some(row)) = state.db.get_direct_forward(id).await {
         if tunnel.enabled && row.enabled && entries.iter().any(|c| !c.enabled) {
-            if let Ok(tnodes) = state.db.list_direct_tunnel_nodes(row.tunnel_id).await {
-                aggregate_forward_status(state, row.id, &tnodes).await;
-            }
+            aggregate_forward_status(state, row.id, &tnodes).await;
         }
-        push_single_forward(state, &tunnel, &row, &entries, &revs).await;
+        push_single_forward(state, &tunnel, &tnodes, &row, &entries, &revs).await;
     }
     Ok(())
 }
@@ -4433,7 +4513,7 @@ pub async fn reallocate_forward_port(
     let (fwd, _tun_g) = lock_forward_tunnels(state, id, None).await?;
     let _port_g = state.direct_tunnels.lock_port_alloc().await;
 
-    let (tunnel, entries) = load_entry_clients(state, fwd.tunnel_id).await?;
+    let (tunnel, tnodes, entries) = load_entry_clients(state, fwd.tunnel_id).await?;
     let cids: Vec<String> = entries.iter().map(|c| c.id.clone()).collect();
     let _cli_g = lock_clients(state, &cids).await;
 
@@ -4473,11 +4553,9 @@ pub async fn reallocate_forward_port(
 
     if let Ok(Some(row)) = state.db.get_direct_forward(id).await {
         if tunnel.enabled && row.enabled && entries.iter().any(|c| !c.enabled) {
-            if let Ok(tnodes) = state.db.list_direct_tunnel_nodes(row.tunnel_id).await {
-                aggregate_forward_status(state, row.id, &tnodes).await;
-            }
+            aggregate_forward_status(state, row.id, &tnodes).await;
         }
-        push_single_forward(state, &tunnel, &row, &entries, &revs).await;
+        push_single_forward(state, &tunnel, &tnodes, &row, &entries, &revs).await;
     }
     get_forward_view(state, id)
         .await
@@ -4487,7 +4565,7 @@ pub async fn reallocate_forward_port(
 
 pub async fn delete_forward(state: &Arc<AppState>, id: i64) -> Result<(), (i32, String)> {
     let (fwd, _tun_g) = lock_forward_tunnels(state, id, None).await?;
-    let (_, entries) = load_entry_clients(state, fwd.tunnel_id)
+    let (_, _, entries) = load_entry_clients(state, fwd.tunnel_id)
         .await
         .unwrap_or_else(|_| {
             (
@@ -4506,6 +4584,7 @@ pub async fn delete_forward(state: &Arc<AppState>, id: i64) -> Result<(), (i32, 
                     created_at: 0,
                     updated_at: 0,
                 },
+                Vec::new(),
                 Vec::new(),
             )
         });
@@ -5830,6 +5909,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 100,
                 remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await
@@ -5854,6 +5934,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 0,
                 remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await;
@@ -5876,6 +5957,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 0,
                 remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await
@@ -6029,6 +6111,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 0,
                 remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await
@@ -6394,6 +6477,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 0,
                 remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await
@@ -6418,6 +6502,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 0,
                 remark: "edited".into(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await
@@ -6755,6 +6840,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 0,
                 remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await
@@ -6843,6 +6929,14 @@ mod tests {
             ]
         );
         assert_eq!(res.nodes.len(), 2);
+        let db_nodes = state.db.list_direct_tunnel_nodes(t.id).await.unwrap();
+        for nd in &res.nodes {
+            let expected = db_nodes
+                .iter()
+                .find(|n| n.client_id == nd.client_id)
+                .unwrap();
+            assert_eq!(nd.node_id, expected.id);
+        }
         assert_eq!(res.nodes[0].results[0].rtt_ms, Some(8));
         assert_eq!(res.nodes[0].results[0].handshake_ms, Some(32));
         assert_eq!(res.nodes[1].results.len(), 2);
@@ -6950,6 +7044,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 0,
                 remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await
@@ -7218,6 +7313,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 0,
                 remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await
@@ -7339,6 +7435,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 0,
                 remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await
@@ -7359,6 +7456,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 0,
                 remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await
@@ -7487,6 +7585,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 0,
                 remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await
@@ -7513,6 +7612,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 0,
                 remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await
@@ -8089,6 +8189,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 0,
                 remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await
@@ -8651,6 +8752,7 @@ mod tests {
                 bandwidth_limit: String::new(),
                 max_conns: 0,
                 remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
             },
         )
         .await
@@ -8763,5 +8865,547 @@ mod tests {
                 )),
             "共享口未启用时迟到的失败回执不得写入 node_statuses"
         );
+    }
+
+    #[tokio::test]
+    async fn preferred_exits_validation_compile_remap_prune_and_diagnose() {
+        let state = test_state().await;
+        for (cid, name, ip) in [
+            ("c-en", "entry", "198.51.100.1"),
+            ("c-mid", "middle", "198.51.100.2"),
+            ("c-ex1", "exit-1", "198.51.100.11"),
+            ("c-ex2", "exit-2", "198.51.100.12"),
+            ("c-other", "other-exit", "198.51.100.99"),
+        ] {
+            state
+                .db
+                .create_client(cid, name, &format!("sec-{cid}"), "")
+                .await
+                .unwrap();
+            state
+                .db
+                .update_client_network(
+                    cid,
+                    &crate::db::ClientNetworkUpdate {
+                        public_ipv4: Some(ip.into()),
+                        port_range: Some("20000-21000".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        // 在线注册 entry 会话用于捕获 push_single_forward 与 push_tunnel_rollout 下发内容
+        let (tx_en, mut rx_en) = tokio::sync::mpsc::channel(32);
+        let sess_en = Session::new_with_meta(
+            "c-en".into(),
+            "s-en-1".into(),
+            1,
+            tokio_util::sync::CancellationToken::new(),
+            tx_en,
+            vec![
+                "direct_tunnel".into(),
+                CAPABILITY_REVERSE_SHARED_RELAY.into(),
+            ],
+            vec![],
+        );
+        state.sessions.register(sess_en.clone());
+
+        let mk_node_in = |cid: &str, role: &str, hop: i64| TunnelNodeInput {
+            client_id: cid.into(),
+            role: role.into(),
+            hop_index: hop,
+            listen_port: 0,
+            connect_ip: String::new(),
+            protocol: String::new(),
+            strategy: "fifo".into(),
+            priority: 100,
+            connect_mode: "forward".into(),
+        };
+
+        let tun = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-pref-exits".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    mk_node_in("c-en", "entry", 0),
+                    mk_node_in("c-ex1", "exit", 1),
+                    mk_node_in("c-ex2", "exit", 1),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        while rx_en.try_recv().is_ok() {}
+
+        let ex1_id_v1 = tun
+            .nodes
+            .iter()
+            .find(|n| n.client_id == "c-ex1")
+            .unwrap()
+            .id as u64;
+        let ex2_id_v1 = tun
+            .nodes
+            .iter()
+            .find(|n| n.client_id == "c-ex2")
+            .unwrap()
+            .id as u64;
+
+        // 1. 非法出口（entry / 不属于隧道的 client）必须返回 4202 拒收
+        let err_entry = create_forward(
+            &state,
+            UpsertForwardReq {
+                tunnel_id: tun.id,
+                name: "bad-entry-as-exit".into(),
+                enabled: true,
+                protocol: "tcp".into(),
+                listen_ip: String::new(),
+                listen_port: 20100,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+                preferred_exit_client_ids: vec!["c-en".into()],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_entry.0, 4202);
+
+        let err_other = create_forward(
+            &state,
+            UpsertForwardReq {
+                tunnel_id: tun.id,
+                name: "bad-other-exit".into(),
+                enabled: true,
+                protocol: "tcp".into(),
+                listen_ip: String::new(),
+                listen_port: 20100,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+                preferred_exit_client_ids: vec!["c-other".into()],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_other.0, 4202);
+
+        // 2. 合法创建：去空白保序去重，视图与单规则推送均正确携带
+        let fwd = create_forward(
+            &state,
+            UpsertForwardReq {
+                tunnel_id: tun.id,
+                name: "us-residential".into(),
+                enabled: true,
+                protocol: "tcp+udp".into(),
+                listen_ip: String::new(),
+                listen_port: 20101,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+                preferred_exit_client_ids: vec![
+                    " c-ex2 ".into(),
+                    "".into(),
+                    "c-ex1".into(),
+                    "c-ex2".into(),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fwd.preferred_exit_client_ids, vec!["c-ex2", "c-ex1"]);
+
+        // 校验 list_forward_views / get_forward_view 透传
+        let listed = list_forward_views(&state, Some(tun.id)).await.unwrap();
+        assert_eq!(listed[0].preferred_exit_client_ids, vec!["c-ex2", "c-ex1"]);
+        let fetched = get_forward_view(&state, fwd.id).await.unwrap().unwrap();
+        assert_eq!(fetched.preferred_exit_client_ids, vec!["c-ex2", "c-ex1"]);
+
+        // 校验 push_single_forward 推送给 c-en 的 TunnelForwardSpec 含准确 node_id 顺序
+        let mut pushed_exits: Option<Vec<u64>> = None;
+        while let Ok(msg) = rx_en.try_recv() {
+            if let ServerMessage::ServiceUpdate(upd) = msg {
+                if let SyncEntity::TunnelForward(spec) = upd.entity {
+                    if spec.id == fwd.id as u64 {
+                        pushed_exits = Some(spec.preferred_exit_node_ids);
+                    }
+                }
+            }
+        }
+        assert_eq!(pushed_exits, Some(vec![ex2_id_v1, ex1_id_v1]));
+
+        // 校验 build_client_sync_entities 全量同步同样编译准确
+        let sync_items = build_client_sync_entities(&state, "c-en").await;
+        let synced_fwd = sync_items
+            .iter()
+            .find_map(|e| match e {
+                SyncEntity::TunnelForward(s) if s.id == fwd.id as u64 => Some(s),
+                _ => None,
+            })
+            .expect("sync entities should contain forward");
+        assert_eq!(
+            synced_fwd.preferred_exit_node_ids,
+            vec![ex2_id_v1, ex1_id_v1]
+        );
+
+        // 3. 诊断接口：转发规则诊断带 node_id 与 preferred_exit_node_ids，隧道级诊断不含 preferred_exit_node_ids
+        // （移除 c-en 在线会话使全部节点立即回报 offline，无需等待超时）
+        state.sessions.remove_if_current("c-en", &sess_en);
+        let diag_fwd = diagnose_forward(&state, fwd.id).await.unwrap();
+        assert_eq!(diag_fwd.preferred_exit_node_ids, vec![ex2_id_v1, ex1_id_v1]);
+        assert_eq!(diag_fwd.nodes.len(), 3);
+        for nd in &diag_fwd.nodes {
+            let expected_id = tun
+                .nodes
+                .iter()
+                .find(|n| n.client_id == nd.client_id)
+                .unwrap()
+                .id;
+            assert_eq!(nd.node_id, expected_id);
+        }
+        let diag_tun = diagnose_tunnel(&state, tun.id, None).await.unwrap();
+        assert!(diag_tun.preferred_exit_node_ids.is_empty());
+        let diag_tun_json = serde_json::to_string(&diag_tun).unwrap();
+        assert!(!diag_tun_json.contains("preferred_exit_node_ids"));
+
+        // 4. 插入 middle 跳使出口 hop_index 变化导致 node_id 重建：client_id 持久保留并正确重映射到新 node_id
+        let (tx_en2, mut rx_en2) = tokio::sync::mpsc::channel(32);
+        state.sessions.register(Session::new_with_meta(
+            "c-en".into(),
+            "s-en-2".into(),
+            2,
+            tokio_util::sync::CancellationToken::new(),
+            tx_en2,
+            vec![
+                "direct_tunnel".into(),
+                CAPABILITY_REVERSE_SHARED_RELAY.into(),
+            ],
+            vec![],
+        ));
+        let tun_mid = update_tunnel(
+            &state,
+            tun.id,
+            UpsertTunnelReq {
+                name: "dt-pref-exits".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    mk_node_in("c-en", "entry", 0),
+                    mk_node_in("c-mid", "middle", 1),
+                    mk_node_in("c-ex1", "exit", 2),
+                    mk_node_in("c-ex2", "exit", 2),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        let ex1_id_v2 = tun_mid
+            .nodes
+            .iter()
+            .find(|n| n.client_id == "c-ex1")
+            .unwrap()
+            .id as u64;
+        let ex2_id_v2 = tun_mid
+            .nodes
+            .iter()
+            .find(|n| n.client_id == "c-ex2")
+            .unwrap()
+            .id as u64;
+        assert_ne!(ex2_id_v2, ex2_id_v1);
+        let mut pushed_v2: Option<Vec<u64>> = None;
+        while let Ok(msg) = rx_en2.try_recv() {
+            if let ServerMessage::ServiceUpdate(upd) = msg {
+                if let SyncEntity::TunnelForward(spec) = upd.entity {
+                    if spec.id == fwd.id as u64 {
+                        pushed_v2 = Some(spec.preferred_exit_node_ids);
+                    }
+                }
+            }
+        }
+        assert_eq!(pushed_v2, Some(vec![ex2_id_v2, ex1_id_v2]));
+
+        // 4b. middle 节点误填为优先出口必须返回 4202 拒收
+        let err_mid = update_forward(
+            &state,
+            fwd.id,
+            UpsertForwardReq {
+                tunnel_id: tun.id,
+                name: "us-residential".into(),
+                enabled: true,
+                protocol: "tcp+udp".into(),
+                listen_ip: String::new(),
+                listen_port: 20101,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+                preferred_exit_client_ids: vec!["c-mid".into()],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_mid.0, 4202);
+
+        // 5. 移除出口 c-ex2：事务内自动清理规则优先列表，并向入口重推仅剩 ex1_id_v2 的规则
+        let _tun_pruned = update_tunnel(
+            &state,
+            tun.id,
+            UpsertTunnelReq {
+                name: "dt-pref-exits".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    mk_node_in("c-en", "entry", 0),
+                    mk_node_in("c-mid", "middle", 1),
+                    mk_node_in("c-ex1", "exit", 2),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        let fwd_after_prune = get_forward_view(&state, fwd.id).await.unwrap().unwrap();
+        assert_eq!(fwd_after_prune.preferred_exit_client_ids, vec!["c-ex1"]);
+        let mut pushed_v3: Option<Vec<u64>> = None;
+        while let Ok(msg) = rx_en2.try_recv() {
+            if let ServerMessage::ServiceUpdate(upd) = msg {
+                if let SyncEntity::TunnelForward(spec) = upd.entity {
+                    if spec.id == fwd.id as u64 {
+                        pushed_v3 = Some(spec.preferred_exit_node_ids);
+                    }
+                }
+            }
+        }
+        assert_eq!(pushed_v3, Some(vec![ex1_id_v2]));
+
+        // 5b. 删除 middle 跳（hop 2 -> 1）使 c-ex1 重建新 node_id：优先列表保留并重映射推送新 node_id
+        let tun_shrunk = update_tunnel(
+            &state,
+            tun.id,
+            UpsertTunnelReq {
+                name: "dt-pref-exits".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    mk_node_in("c-en", "entry", 0),
+                    mk_node_in("c-ex1", "exit", 1),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        let ex1_id_v3 = tun_shrunk
+            .nodes
+            .iter()
+            .find(|n| n.client_id == "c-ex1")
+            .unwrap()
+            .id as u64;
+        assert_ne!(ex1_id_v3, ex1_id_v2);
+        let mut pushed_v4: Option<Vec<u64>> = None;
+        while let Ok(msg) = rx_en2.try_recv() {
+            if let ServerMessage::ServiceUpdate(upd) = msg {
+                if let SyncEntity::TunnelForward(spec) = upd.entity {
+                    if spec.id == fwd.id as u64 {
+                        pushed_v4 = Some(spec.preferred_exit_node_ids);
+                    }
+                }
+            }
+        }
+        assert_eq!(pushed_v4, Some(vec![ex1_id_v3]));
+
+        // 6. update_forward 清空优先出口并验证推送空列表，随后重新设置并验证推送新值
+        let cleared = update_forward(
+            &state,
+            fwd.id,
+            UpsertForwardReq {
+                tunnel_id: tun.id,
+                name: "us-residential".into(),
+                enabled: true,
+                protocol: "tcp+udp".into(),
+                listen_ip: String::new(),
+                listen_port: 20101,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+                preferred_exit_client_ids: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(cleared.preferred_exit_client_ids.is_empty());
+        let mut pushed_clear: Option<Vec<u64>> = None;
+        while let Ok(msg) = rx_en2.try_recv() {
+            if let ServerMessage::ServiceUpdate(upd) = msg {
+                if let SyncEntity::TunnelForward(spec) = upd.entity {
+                    if spec.id == fwd.id as u64 {
+                        pushed_clear = Some(spec.preferred_exit_node_ids);
+                    }
+                }
+            }
+        }
+        assert_eq!(pushed_clear, Some(Vec::new()));
+
+        let reset = update_forward(
+            &state,
+            fwd.id,
+            UpsertForwardReq {
+                tunnel_id: tun.id,
+                name: "us-residential".into(),
+                enabled: true,
+                protocol: "tcp+udp".into(),
+                listen_ip: String::new(),
+                listen_port: 20101,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+                preferred_exit_client_ids: vec!["c-ex1".into()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reset.preferred_exit_client_ids, vec!["c-ex1"]);
+        let mut pushed_reset: Option<Vec<u64>> = None;
+        while let Ok(msg) = rx_en2.try_recv() {
+            if let ServerMessage::ServiceUpdate(upd) = msg {
+                if let SyncEntity::TunnelForward(spec) = upd.entity {
+                    if spec.id == fwd.id as u64 {
+                        pushed_reset = Some(spec.preferred_exit_node_ids);
+                    }
+                }
+            }
+        }
+        assert_eq!(pushed_reset, Some(vec![ex1_id_v3]));
+
+        // 7. 跨隧道迁移：携带旧隧道出口 c-ex1 拒收 4202；切换为目标隧道出口 c-other 成功并推送新 node_id
+        let tun2 = create_tunnel(
+            &state,
+            UpsertTunnelReq {
+                name: "dt-pref-exits-2".into(),
+                enabled: true,
+                protocol: "tls".into(),
+                ip_preference: "auto".into(),
+                use_compression: false,
+                allow_private_targets: false,
+                bandwidth_limit: String::new(),
+                remark: String::new(),
+                nodes: vec![
+                    mk_node_in("c-en", "entry", 0),
+                    mk_node_in("c-other", "exit", 1),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        while rx_en2.try_recv().is_ok() {}
+        let other_exit_id = tun2
+            .nodes
+            .iter()
+            .find(|n| n.client_id == "c-other")
+            .unwrap()
+            .id as u64;
+        let err_cross = update_forward(
+            &state,
+            fwd.id,
+            UpsertForwardReq {
+                tunnel_id: tun2.id,
+                name: "us-residential".into(),
+                enabled: true,
+                protocol: "tcp+udp".into(),
+                listen_ip: String::new(),
+                listen_port: 20101,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+                preferred_exit_client_ids: vec!["c-ex1".into()],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_cross.0, 4202);
+
+        let migrated = update_forward(
+            &state,
+            fwd.id,
+            UpsertForwardReq {
+                tunnel_id: tun2.id,
+                name: "us-residential".into(),
+                enabled: true,
+                protocol: "tcp+udp".into(),
+                listen_ip: String::new(),
+                listen_port: 20101,
+                remote_addrs: vec!["93.184.216.34:443".into()],
+                target_strategy: "fifo".into(),
+                proxy_proto_in: "none".into(),
+                proxy_proto_out: "none".into(),
+                bandwidth_limit: String::new(),
+                max_conns: 0,
+                remark: String::new(),
+                preferred_exit_client_ids: vec!["c-other".into()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(migrated.tunnel_id, tun2.id);
+        assert_eq!(migrated.preferred_exit_client_ids, vec!["c-other"]);
+        let mut pushed_migrated: Option<Vec<u64>> = None;
+        while let Ok(msg) = rx_en2.try_recv() {
+            if let ServerMessage::ServiceUpdate(upd) = msg {
+                if let SyncEntity::TunnelForward(spec) = upd.entity {
+                    if spec.id == fwd.id as u64 {
+                        pushed_migrated = Some(spec.preferred_exit_node_ids);
+                    }
+                }
+            }
+        }
+        assert_eq!(pushed_migrated, Some(vec![other_exit_id]));
     }
 }

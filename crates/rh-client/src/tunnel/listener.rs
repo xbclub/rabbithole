@@ -1878,6 +1878,7 @@ mod tests {
             flags: 0,
             proxy_proto_out: ProxyProto::None,
             hop_ttl: DEFAULT_HOP_TTL,
+            preferred_exit_node_ids: Vec::new(),
         };
         let (mut st, _l1) = route.open_stream_with_retry(&open).await.unwrap();
         let _ = st.write_all(b"hi").await;
@@ -2040,6 +2041,7 @@ mod tests {
             flags: 0,
             proxy_proto_out: ProxyProto::None,
             hop_ttl: DEFAULT_HOP_TTL,
+            preferred_exit_node_ids: Vec::new(),
         };
         let (mut s, _l) = entry_to_mid.open_stream_with_retry(&open_ok).await.unwrap();
         s.write_all(b"multi").await.unwrap();
@@ -2153,6 +2155,7 @@ mod tests {
                 flags: 0,
                 proxy_proto_out: ProxyProto::None,
                 hop_ttl: DEFAULT_HOP_TTL,
+                preferred_exit_node_ids: Vec::new(),
             };
             let mut coalesced = encode_open_frame(&open);
             coalesced.extend_from_slice(b"plain-tcp-prefix");
@@ -2190,6 +2193,7 @@ mod tests {
                 flags: forward_flags::COMPRESSED,
                 proxy_proto_out: ProxyProto::None,
                 hop_ttl: DEFAULT_HOP_TTL,
+                preferred_exit_node_ids: Vec::new(),
             };
             // 先用临时 duplex 生成真实 Snappy 压缩首包字节，与 OPEN 帧拼成一个包一次写入
             let (snappy_in, mut snappy_wire) = tokio::io::duplex(4096);
@@ -2239,6 +2243,7 @@ mod tests {
                 flags: 0,
                 proxy_proto_out: ProxyProto::None,
                 hop_ttl: DEFAULT_HOP_TTL,
+                preferred_exit_node_ids: Vec::new(),
             };
             let udp_payload = udp_packet::encode("127.0.0.1:10003", b"udp-first-dgram");
             let mut coalesced = encode_open_frame(&open);
@@ -2339,6 +2344,7 @@ mod tests {
                 flags: 0,
                 proxy_proto_out: ProxyProto::None,
                 hop_ttl: DEFAULT_HOP_TTL,
+                preferred_exit_node_ids: Vec::new(),
             };
             let mut coalesced = encode_open_frame(&open);
             coalesced.extend_from_slice(b"middle-hop-prefix");
@@ -2352,6 +2358,205 @@ mod tests {
             mid_route.shutdown_all_now().await;
             exit_handle.stop_and_wait().await;
         }
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn middle_hop_forwards_preferred_exit_node_ids_to_selected_exit() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let shutdown = CancellationToken::new();
+        let sec_mid = "3".repeat(64);
+        let sec_ex1 = "4".repeat(64);
+        let sec_ex2 = "5".repeat(64);
+
+        // 启动两个模拟出口：分别在收到 PEER_OPEN_STREAM 后回写自己的标签（b"EX1" / b"EX2"）
+        async fn spawn_tagged_exit(
+            tunnel_id: u64,
+            sec: String,
+            tag: &'static [u8; 3],
+            cancel: CancellationToken,
+        ) -> u16 {
+            let srv_cfg = rh_transport::ServerTransportConfig {
+                protocol: rh_transport::Protocol::Tcp,
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                multiplex: true,
+                tls: rh_transport::TlsServerOptions::default(),
+                alpn: vec![rh_transport::DEFAULT_ALPN.to_string()],
+            };
+            let mut ln = rh_transport::listen(&srv_cfg, Arc::new(AtomicUsize::new(32)))
+                .await
+                .unwrap();
+            let port = ln.local_addr.port();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        res = ln.accept() => {
+                            let Ok(inc) = res else { break };
+                            let s = sec.clone();
+                            let c = cancel.child_token();
+                            tokio::spawn(async move {
+                                let Ok(mut ctrl) = inc.mux.accept().await else { return };
+                                if crate::tunnel::auth::server_handshake(
+                                    &mut ctrl, tunnel_id, TunnelTransport::Tcp, &s, "", None
+                                ).await.is_err() { return; }
+                                tokio::spawn(crate::tunnel::auth::run_server_keepalive(ctrl, c.clone()));
+                                loop {
+                                    tokio::select! {
+                                        _ = c.cancelled() => break,
+                                        st = inc.mux.accept() => {
+                                            let Ok(mut st) = st else { break };
+                                            tokio::spawn(async move {
+                                                let mut buf = BytesMut::with_capacity(256);
+                                                if frame::read_frame(&mut st, &mut buf).await.is_ok() {
+                                                    let _ = st.write_all(tag).await;
+                                                    let _ = st.flush().await;
+                                                    let _ = st.shutdown().await;
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+            port
+        }
+
+        let ex1_port = spawn_tagged_exit(55, sec_ex1.clone(), b"EX1", shutdown.clone()).await;
+        let ex2_port = spawn_tagged_exit(55, sec_ex2.clone(), b"EX2", shutdown.clone()).await;
+        let mid_port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let mid_route = Arc::new(RouteHandle::new(
+            "mid-pref".into(),
+            TunnelRouteSpec {
+                id: 551,
+                tunnel_id: 55,
+                enabled: true,
+                strategy: RouteStrategy::Fifo,
+                fail_timeout_s: 60,
+                max_fails: 1,
+                retries: 1,
+                use_compression: false,
+                bandwidth_limit: None,
+                peers: vec![
+                    PeerTarget {
+                        node_id: 501,
+                        addr: format!("127.0.0.1:{ex1_port}"),
+                        transport: TunnelTransport::Tcp,
+                        auth_secret: sec_ex1,
+                        pool_carriers: 1,
+                        connect_mode: PeerLinkMode::Forward,
+                        auth_secret_old: String::new(),
+                        peer_client_id: String::new(),
+                    },
+                    PeerTarget {
+                        node_id: 502,
+                        addr: format!("127.0.0.1:{ex2_port}"),
+                        transport: TunnelTransport::Tcp,
+                        auth_secret: sec_ex2,
+                        pool_carriers: 1,
+                        connect_mode: PeerLinkMode::Forward,
+                        auth_secret_old: String::new(),
+                        peer_client_id: String::new(),
+                    },
+                ],
+                reverse_listen: None,
+            },
+            shutdown.clone(),
+        ));
+        let mid_route_ref = mid_route.clone();
+        let mid_handle = start_relay_listener(
+            RelayListenerSpec {
+                id: 500,
+                tunnel_id: 55,
+                role: TunnelNodeRole::Middle,
+                enabled: true,
+                listen_addr: "127.0.0.1".into(),
+                listen_port: mid_port,
+                transport: TunnelTransport::Tcp,
+                auth_secret: sec_mid.clone(),
+                auth_secret_old: String::new(),
+                allow_private_targets: false,
+                next_route_id: Some(551),
+                use_shared_relay: false,
+            },
+            Arc::new(move |rid| (rid == 551).then(|| mid_route_ref.clone())),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+
+        let entry_route = RouteHandle::new(
+            "entry-pref-3hop".into(),
+            TunnelRouteSpec {
+                id: 550,
+                tunnel_id: 55,
+                enabled: true,
+                strategy: RouteStrategy::Fifo,
+                fail_timeout_s: 60,
+                max_fails: 1,
+                retries: 0,
+                use_compression: false,
+                bandwidth_limit: None,
+                peers: vec![PeerTarget {
+                    node_id: 500,
+                    addr: format!("127.0.0.1:{mid_port}"),
+                    transport: TunnelTransport::Tcp,
+                    auth_secret: sec_mid,
+                    pool_carriers: 1,
+                    connect_mode: PeerLinkMode::Forward,
+                    auth_secret_old: String::new(),
+                    peer_client_id: String::new(),
+                }],
+                reverse_listen: None,
+            },
+            shutdown.clone(),
+        );
+
+        // 1. 不指定优先出口 -> 中转按 fifo 走 EX1
+        let open_default = PeerOpenStream {
+            tunnel_id: 55,
+            forward_id: 1,
+            proto: StreamProto::Tcp,
+            target_addr: "1.1.1.1:80".into(),
+            src_addr: "127.0.0.1:9001".into(),
+            flags: 0,
+            proxy_proto_out: ProxyProto::None,
+            hop_ttl: DEFAULT_HOP_TTL,
+            preferred_exit_node_ids: Vec::new(),
+        };
+        let (mut s1, _l1) = entry_route
+            .open_stream_with_retry(&open_default)
+            .await
+            .unwrap();
+        let mut tag1 = [0u8; 3];
+        s1.read_exact(&mut tag1).await.unwrap();
+        assert_eq!(&tag1, b"EX1");
+
+        // 2. 指定优先出口 [502] -> 入口跳未命中（下游是 middle=500），透传至中转跳精准命中 EX2
+        let open_ex2 = PeerOpenStream {
+            preferred_exit_node_ids: vec![502],
+            ..open_default
+        };
+        let (mut s2, _l2) = entry_route.open_stream_with_retry(&open_ex2).await.unwrap();
+        let mut tag2 = [0u8; 3];
+        s2.read_exact(&mut tag2).await.unwrap();
+        assert_eq!(
+            &tag2, b"EX2",
+            "3 跳中转必须透传 preferred_exit_node_ids 并命中 EX2"
+        );
+
+        entry_route.shutdown_all_now().await;
+        mid_route.shutdown_all_now().await;
+        mid_handle.stop_and_wait().await;
         shutdown.cancel();
     }
 }

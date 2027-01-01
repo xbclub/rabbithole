@@ -2,6 +2,8 @@ package cli
 
 import (
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -79,6 +81,63 @@ func TestContract_forwards_and_client_network_flags(t *testing.T) {
 			if !strings.Contains(got.Body, want) {
 				t.Errorf("missing %s in body=%s", want, got.Body)
 			}
+		}
+	})
+
+	t.Run("forwards_preferred_exits_create_list_and_update", func(t *testing.T) {
+		gotCreate := captureServer(t, func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(envelopeOK(`{"id":12,"name":"us-home","listen_port":20010,"port_auto":false}`)))
+		})
+		_, err := runCLI(t, cliArgs(gotCreate, "forwards", "create",
+			"--tunnel", "2", "--name", "us-home", "--target", "203.0.113.10:443",
+			"--preferred-exits", " ex-bgw , ex-hk , ex-bgw ")...)
+		if err != nil {
+			t.Fatalf("create err=%v", err)
+		}
+		if !strings.Contains(gotCreate.Body, `"preferred_exit_client_ids":["ex-bgw","ex-hk"]`) {
+			t.Errorf("expected normalized preferred_exit_client_ids, got body=%s", gotCreate.Body)
+		}
+
+		gotList := captureServer(t, func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(envelopeOK(`[{"id":12,"tunnel_id":2,"name":"us-home","protocol":"tcp+udp","listen_port":20010,"remote_addrs":["203.0.113.10:443"],"preferred_exit_client_ids":["ex-bgw","ex-hk"],"enabled":true,"runtime_status":"running","bytes_in":10,"bytes_out":20},{"id":13,"tunnel_id":2,"name":"plain","protocol":"tcp","listen_port":20011,"remote_addrs":["1.1.1.1:443"],"preferred_exit_client_ids":[],"enabled":true,"runtime_status":"running","bytes_in":0,"bytes_out":0}]`)))
+		})
+		listOut, err := runCLI(t, cliArgs(gotList, "forwards", "list", "--tunnel", "2")...)
+		if err != nil {
+			t.Fatalf("list err=%v", err)
+		}
+		for _, want := range []string{"preferred_exits", "ex-bgw,ex-hk", "plain"} {
+			if !strings.Contains(listOut, want) {
+				t.Errorf("missing %q in list output:\n%s", want, listOut)
+			}
+		}
+		var plainLine string
+		for _, line := range strings.Split(listOut, "\n") {
+			if strings.Contains(line, "plain") {
+				plainLine = line
+				break
+			}
+		}
+		plainCols := strings.Fields(plainLine)
+		if len(plainCols) < 7 || plainCols[6] != "-" {
+			t.Errorf("expected plain row preferred_exits column to be '-', got cols=%q line=%q", plainCols, plainLine)
+		}
+
+		specFile := filepath.Join(t.TempDir(), "fwd-update.json")
+		specJSON := `{"tunnel_id":2,"name":"us-home","enabled":true,"protocol":"tcp+udp","listen_port":20010,"remote_addrs":["203.0.113.10:443"],"preferred_exit_client_ids":["ex-hk"]}`
+		if err := os.WriteFile(specFile, []byte(specJSON), 0o600); err != nil {
+			t.Fatalf("write spec file: %v", err)
+		}
+		gotUpd := captureServer(t, func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(envelopeOK(`{"id":12,"name":"us-home","listen_port":20010}`)))
+		})
+		if _, err := runCLI(t, cliArgs(gotUpd, "forwards", "update", "12", "-f", specFile)...); err != nil {
+			t.Fatalf("update err=%v", err)
+		}
+		if gotUpd.Method != http.MethodPut || gotUpd.Path != "/api/direct-forwards/12" {
+			t.Errorf("got %s %s", gotUpd.Method, gotUpd.Path)
+		}
+		if !strings.Contains(gotUpd.Body, `"preferred_exit_client_ids":["ex-hk"]`) {
+			t.Errorf("expected preferred_exit_client_ids in update body=%s", gotUpd.Body)
 		}
 	})
 }

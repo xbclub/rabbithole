@@ -79,19 +79,20 @@ type UpsertDirectTunnelReq struct {
 
 // UpsertDirectForwardReq 对齐 api.rs direct_tunnel::UpsertForwardReq。
 type UpsertDirectForwardReq struct {
-	TunnelID       int64    `json:"tunnel_id"`
-	Name           string   `json:"name"`
-	Enabled        bool     `json:"enabled"`
-	Protocol       string   `json:"protocol"`
-	ListenIP       string   `json:"listen_ip,omitempty"`
-	ListenPort     uint16   `json:"listen_port"`
-	RemoteAddrs    []string `json:"remote_addrs"`
-	TargetStrategy string   `json:"target_strategy,omitempty"`
-	ProxyProtoIn   string   `json:"proxy_proto_in,omitempty"`
-	ProxyProtoOut  string   `json:"proxy_proto_out,omitempty"`
-	BandwidthLimit string   `json:"bandwidth_limit,omitempty"`
-	MaxConns       uint32   `json:"max_conns,omitempty"`
-	Remark         string   `json:"remark,omitempty"`
+	TunnelID               int64    `json:"tunnel_id"`
+	Name                   string   `json:"name"`
+	Enabled                bool     `json:"enabled"`
+	Protocol               string   `json:"protocol"`
+	ListenIP               string   `json:"listen_ip,omitempty"`
+	ListenPort             uint16   `json:"listen_port"`
+	RemoteAddrs            []string `json:"remote_addrs"`
+	TargetStrategy         string   `json:"target_strategy,omitempty"`
+	ProxyProtoIn           string   `json:"proxy_proto_in,omitempty"`
+	ProxyProtoOut          string   `json:"proxy_proto_out,omitempty"`
+	BandwidthLimit         string   `json:"bandwidth_limit,omitempty"`
+	MaxConns               uint32   `json:"max_conns,omitempty"`
+	Remark                 string   `json:"remark,omitempty"`
+	PreferredExitClientIDs []string `json:"preferred_exit_client_ids,omitempty"`
 }
 
 // ServicesBatchReq 对齐 api.rs batch_services:{ids, action}。

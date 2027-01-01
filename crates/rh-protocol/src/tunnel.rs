@@ -387,6 +387,9 @@ pub struct TunnelForwardSpec {
     pub bandwidth_limit: Option<String>,
     #[serde(default)]
     pub max_conns: u32,
+    /// 规则级有序优先出口节点 ID 列表（为空时沿用隧道默认选路策略；非空时出口跳按序优选，全不可用自动故障转移）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferred_exit_node_ids: Vec<u64>,
 }
 
 // ============ 控制面上报与诊断消息 ============
@@ -519,6 +522,9 @@ pub struct PeerOpenStream {
     pub proxy_proto_out: ProxyProto,
     #[serde(default = "default_hop_ttl")]
     pub hop_ttl: u8,
+    /// 规则级有序优先出口节点 ID 列表（沿多跳链路透传至出口跳选路）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferred_exit_node_ids: Vec<u64>,
 }
 
 fn default_hop_ttl() -> u8 {
@@ -554,10 +560,41 @@ mod tests {
             flags: crate::forward_flags::COMPRESSED,
             proxy_proto_out: ProxyProto::V2,
             hop_ttl: DEFAULT_HOP_TTL,
+            preferred_exit_node_ids: Vec::new(),
         };
         let raw = serde_json::to_string(&open).unwrap();
+        assert!(
+            !raw.contains("preferred_exit_node_ids"),
+            "empty preferred_exit_node_ids must be omitted on wire: {raw}"
+        );
         let back: PeerOpenStream = serde_json::from_str(&raw).unwrap();
         assert_eq!(open, back);
+
+        // 非空 preferred_exit_node_ids 往返与老 JSON 缺省反序列化兼容
+        let open_pref = PeerOpenStream {
+            preferred_exit_node_ids: vec![201, 202],
+            ..open.clone()
+        };
+        let raw_pref = serde_json::to_string(&open_pref).unwrap();
+        assert!(raw_pref.contains("\"preferred_exit_node_ids\":[201,202]"));
+        let back_pref: PeerOpenStream = serde_json::from_str(&raw_pref).unwrap();
+        assert_eq!(open_pref, back_pref);
+
+        let legacy_open =
+            r#"{"tunnel_id":7,"forward_id":12,"proto":"tcp","target_addr":"example.com:443"}"#;
+        let parsed_open: PeerOpenStream = serde_json::from_str(legacy_open).unwrap();
+        assert!(parsed_open.preferred_exit_node_ids.is_empty());
+
+        let legacy_fwd = r#"{"id":1,"tunnel_id":2,"route_id":3,"name":"f","enabled":true,"bind_addr":"0.0.0.0","bind_port":8080,"remote_addrs":["1.1.1.1:80"]}"#;
+        let parsed_fwd: TunnelForwardSpec = serde_json::from_str(legacy_fwd).unwrap();
+        assert!(parsed_fwd.preferred_exit_node_ids.is_empty());
+        let raw_fwd_empty = serde_json::to_string(&parsed_fwd).unwrap();
+        assert!(!raw_fwd_empty.contains("preferred_exit_node_ids"));
+        let mut fwd_pref = parsed_fwd;
+        fwd_pref.preferred_exit_node_ids = vec![11, 12];
+        let raw_fwd_pref = serde_json::to_string(&fwd_pref).unwrap();
+        let back_fwd: TunnelForwardSpec = serde_json::from_str(&raw_fwd_pref).unwrap();
+        assert_eq!(back_fwd.preferred_exit_node_ids, vec![11, 12]);
     }
 
     #[test]
